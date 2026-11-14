@@ -127,12 +127,38 @@ struct NativeSurface {
 // ---------------------------------------------------------------- 渲染目标(D4)
 
 // WindowTarget 与 OffscreenTarget 是同一种对象(spec D4)。
+//
+// ⚠️ `with_depth` 的默认值是 **false**,与管线侧 `AttachmentShape::has_depth`
+//    (resources/pipeline.h)的默认值**一致**。这两处必须同向,历史上它们反着,
+//    吃过的两笔真实代价:
+//
+//    (a) 位置聚合初始化 `TargetDesc{Kind::Offscreen, {w,h}, false}` 会把那个
+//        false 落进 **samples**(成员顺序是 kind, extent, samples, with_depth,
+//        ...),`with_depth` 于是保持旧默认的 true —— 目标悄悄带深度附件、管线
+//        不带,每条 vkCmdDraw 都是 VUID-vkCmdDraw-renderPass-02684,而用例照样
+//        绿(像素判据不受影响),只有校验层才发现。
+//    (b) 管线侧漏关 `depthConstWrite` 时 shape.has_depth 仍为 true,目标侧是
+//        with_depth=false —— 同一形状不兼容,实测单条用例就贡献了 11 条该 VUID。
+//
+//    用户的第三条工程规则是「管线要记得带 MSAA,depth 不需要带上」。默认值
+//    与它相反时,「忘记显式写」会落到**危险**的一侧(多一个深度附件);改成
+//    false 之后,忘记写会落到安全的一侧 —— 没有深度附件,最多是深度测试不生效
+//    (画面穿帮,肉眼立刻可见),而不是一条静默的 VUID。
+//
+//    **不要把它改回 true。** 真要带深度就显式写 `with_depth = true`,并在
+//    那一行注释里说明这个目标为什么需要深度(见 l3_cli / fsk_cli / model_cli /
+//    ui_cli 的各个 3D 目标)。连带地,`RenderPassDesc::clear_depth` 常按
+//    `desc.with_depth` 联动(如 ui_cli/render_backend.cpp),默认值一改,那些
+//    联动点会自动跟着变成 false,这正是期望行为。
+//
+// 需要深度的调用方必须**显式**写 true —— 这是刻意的:深度附件是有成本的
+// (多一张 VkImage + 每帧的 layout 转换),不该由"没写"来免费获得。
 struct TargetDesc {
   enum class Kind : std::uint8_t { Window = 0, Offscreen = 1 };
   Kind kind = Kind::Offscreen;
   Extent2D extent{};
   u32 samples = 1;               // MSAA 采样数,1=不开启
-  bool with_depth = true;
+  bool with_depth = false;       // 默认不带深度(见上面 ⚠️);要深度必须显式写 true
   bool with_stencil = false;
   Format format = Format::RGBA8_UNORM;
   NativeSurface surface{};       // kind==Window 时有效

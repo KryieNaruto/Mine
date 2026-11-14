@@ -204,6 +204,8 @@ std::string render_model(dev::IRenderDevice& device, const Args& a, const std::s
   dev::TargetDesc td;
   td.kind = dev::TargetDesc::Kind::Offscreen;
   td.extent = {static_cast<dev::u32>(w), static_cast<dev::u32>(h)};
+  // 显式要深度:加载的模型是有厚度的实体网格,自遮挡/相互遮挡都要靠深度测试裁决。
+  // TargetDesc 默认已改成 false,这里不写就落到"无深度附件"的一侧(背面穿到正面)。
   td.with_depth = true;
   td.format = dev::Format::RGBA8_UNORM;
   if (a.msaa > 1) td.samples = static_cast<dev::u32>(a.msaa);

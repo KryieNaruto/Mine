@@ -1631,6 +1631,8 @@ int cmd_gizmo(const Args& args) {
   dev::TargetDesc td;
   td.kind = dev::TargetDesc::Kind::Offscreen;
   td.extent = {static_cast<dev::u32>(w), static_cast<dev::u32>(h)};
+  // 显式要深度:gizmo 是 3D 几何(轴/环/面片),要和实体一起做深度裁决才有正确遮挡。
+  // TargetDesc 默认已改成 false,这里不写就落到"无深度附件"的一侧。
   td.with_depth = true;
   if (!apply_msaa(*device, args.msaa, &td)) return 2;
   auto tgt_r = device->create_offscreen_target(td);
@@ -3430,6 +3432,8 @@ int cmd_blocks_sim(const Args& args) {
   dev::TargetDesc td;
   td.kind = dev::TargetDesc::Kind::Offscreen;
   td.extent = {static_cast<dev::u32>(w), static_cast<dev::u32>(h)};
+  // 显式要深度:模拟回放的积木是实体,相邻面必须按深度裁决,否则穿透顺序全错。
+  // TargetDesc 默认已改成 false,这里不写就落到"无深度附件"的一侧。
   td.with_depth = true;
   if (!apply_msaa(*device, args.msaa, &td)) return 2;
   auto tgt_r = device->create_offscreen_target(td);
