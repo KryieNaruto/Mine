@@ -601,8 +601,15 @@ Status VulkanPipeline::create_descriptor_objects() {
   //    合成一个数组 binding 会让 cube 与 2D 抢同一个 binding —— 驱动侧采样必错。
   //    旧模型经 init() 合成后同样是"一个 binding 一个槽位"，两条路径由此合流。
   //
-  //    descriptorType 一律 COMBINED_IMAGE_SAMPLER：本轮不支持 storage image /
-  //    uniform buffer 这类别的描述符类型（需要时再加，不预留）。
+  //    descriptorType 跟着槽位种类走：采样器（2D / cube）用
+  //    COMBINED_IMAGE_SAMPLER，StorageBuffer 用 STORAGE_BUFFER。
+  //
+  //    以前这里一律 COMBINED_IMAGE_SAMPLER，而 L1 也没有 StorageBuffer 这个
+  //    种类 —— 两边的"暂不支持"正好互相掩盖：反射把 uiOverlayVS 的
+  //    StructuredBuffer 报成 descriptor_type=7，here 建出来的却是采样器
+  //    binding，于是校验层报 VUID-VkGraphicsPipelineCreateInfo-layout-07988
+  //    （"uses descriptor ... but the binding was not declared"），
+  //    而 vkCreateGraphicsPipelines 依然返回成功，UI 覆盖层画出来是空的。
   std::vector<VkDescriptorSetLayoutBinding> bindings;
   bindings.reserve(descriptor_slots_.size());
   u32 max_binding = 0;
@@ -611,14 +618,29 @@ Status VulkanPipeline::create_descriptor_objects() {
     // 说明调用方按多集合写了 desc，而 layout/pool/分配都还没跟上 —— 明确报错,
     // 不静默把它塞进 set0（那会让 set1.b0 与 set0.b0 抢同一个槽）。
     if (s.set != 0) {
-      return Status::Unsupported("VulkanPipeline: 鎻忚堪绗?set=" + std::to_string(s.set) +
+      return Status::Unsupported("VulkanPipeline: 描述符 set=" + std::to_string(s.set) +
                                  " 暂不支持（本轮只有 set=0）");
     }
     // stage 位直接取槽位声明：移动端驱动会把不可见阶段的 binding 从常量表里剔掉，
     // 全给 V|F 等于替 shader 多声明了一份可见性。
+    VkDescriptorType dtype = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+    switch (s.kind) {
+      case resources::DescriptorKind::Texture2D:
+      case resources::DescriptorKind::Cube:
+        dtype = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        break;
+      case resources::DescriptorKind::StorageBuffer:
+        dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        break;
+    }
+    if (dtype == VK_DESCRIPTOR_TYPE_MAX_ENUM) {
+      return Status::Invalid("VulkanPipeline: 槽位种类 " +
+                             std::to_string(static_cast<int>(s.kind)) +
+                             " 没有对应的描述符类型");
+    }
     VkDescriptorSetLayoutBinding b{};
     b.binding = s.binding;
-    b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    b.descriptorType = dtype;
     b.descriptorCount = 1;
     b.stageFlags = s.stage_mask;
     b.pImmutableSamplers = nullptr;  // 采样器运行期通过 bind_sampled_texture 写
@@ -636,15 +658,36 @@ Status VulkanPipeline::create_descriptor_objects() {
     return Status::InitFailed(fmt_err("vkCreateDescriptorSetLayout", r));
   }
 
-  // 2) pool：一个 layout、一个 set、与槽位数相同的 combined image sampler。
-  VkDescriptorPoolSize ps{};
-  ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-  ps.descriptorCount = static_cast<u32>(bindings.size());
+  // 2) pool：一个 layout、一个 set；**每种描述符类型各一行**，数量 = 该类型
+  //    在 layout 里的元素数。只报采样器那一行时，SSBO 槽位无处分配 ——
+  //    vkAllocateDescriptorSets 返回 VK_ERROR_OUT_OF_POOL_MEMORY，报错看起来
+  //    像是"池太小"，而实际是池里根本没有那个类型。
+  u32 sampler_elements = 0;
+  u32 storage_elements = 0;
+  for (const VkDescriptorSetLayoutBinding& b : bindings) {
+    if (b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+      storage_elements += b.descriptorCount;
+    } else {
+      sampler_elements += b.descriptorCount;
+    }
+  }
+  VkDescriptorPoolSize pss[2]{};
+  u32 ps_count = 0;
+  if (sampler_elements != 0) {
+    pss[ps_count].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pss[ps_count].descriptorCount = sampler_elements;
+    ++ps_count;
+  }
+  if (storage_elements != 0) {
+    pss[ps_count].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pss[ps_count].descriptorCount = storage_elements;
+    ++ps_count;
+  }
   VkDescriptorPoolCreateInfo dpci{};
   dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   dpci.maxSets = 1;
-  dpci.poolSizeCount = 1;
-  dpci.pPoolSizes = &ps;
+  dpci.poolSizeCount = ps_count;
+  dpci.pPoolSizes = pss;
   r = vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &desc_pool_);
   if (r != VK_SUCCESS) {
     desc_pool_ = VK_NULL_HANDLE;
@@ -708,6 +751,12 @@ Status VulkanPipeline::write_sampled_texture(u32 slot, VkImageView view, VkSampl
                              std::to_string(slot) +
                              " 未在 descriptorSlots 里声明（写未声明的 binding 是"
                              "VUID-VkWriteDescriptorSet-dstBinding-00315");
+    }
+    if (ds->kind == resources::DescriptorKind::StorageBuffer) {
+      return Status::Invalid(
+          "VulkanPipeline::write_sampled_texture: binding " + std::to_string(slot) +
+          " 声明为 StorageBuffer，不能用采样纹理入口写它"
+          "(写进去的描述符类型与 layout 不符 = VUID-VkWriteDescriptorSet-descriptorType-00324)");
     }
     // 绑的东西必须与声明的 DescriptorKind 一致。
     // 把 samplerCube 绑到 Texture2D 槽（或反之）驱动不会报错，只会采样出垃圾,

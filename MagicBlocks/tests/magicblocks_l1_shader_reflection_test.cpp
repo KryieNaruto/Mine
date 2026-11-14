@@ -640,7 +640,7 @@ TEST(ShaderReflection, DescriptorTableMirrorsShaderDeclarations) {
   // 这条是踩过的：第一版表为了让 make_descriptor_slots 的 "count==1" 约束
   // 通过，把 `uPrefiltered[5]` 展开成 binding 1..5 写进了表里。结果是表和
   // 源对不上 —— 用实现倒推事实。现在表按源写（单 binding + count=5），
-  // 展开只在消费侧发生。
+  // 消费侧的 DescriptorSlot 也用 count 承载数组长度，**两侧都不展开**。
   auto spec = rfl::find_descriptors(key_of("pbr_scene.frag"));
   ASSERT_TRUE(spec.ok()) << msg(spec);
   const auto& d = *spec.value();
@@ -663,28 +663,55 @@ TEST(ShaderReflection, DescriptorTableMirrorsShaderDeclarations) {
   EXPECT_FALSE(d.bindings[2].is_cube) << "BRDF LUT 是 2D 纹理";
 }
 
-TEST(ShaderReflection, DescriptorSlotsExpandArraysForL1) {
-  // 消费侧（make_descriptor_slots）才负责把数组展开成连续独立槽位，
-  // 因为 L1 的 DescriptorSlot 只有 binding 号、没有数组概念，
-  // 而 ICubeMap 的 mipLevels 写死 1，5 级 roughness 必须落成 5 张独立 cube map。
+// ============================================================================
+// ★ 本条用例曾名 DescriptorSlotsExpandArraysForL1，断言"数组展开成 5 个独立槽位"。
+//   那个断言**本身是错的**，这里把错在哪写清楚，不要当成"为了配合新实现改了断言"。
+//
+//   它守的是一个错误的近似，不是契约：
+//     * shader 里 `uPrefiltered[5]` 是**一个** binding 上的 **5 元素数组**；
+//     * 展开成 binding 1..5 等于说"这个管线有 5 个不相干的 binding"——
+//       那是**改写 shader 的事实**，不是对它的表达；
+//     * 更要命的是展开之后每条 descriptorCount 仍然是 1，
+//         VUID-VkGraphicsPipelineCreateInfo-layout-07991
+//         "binding 1 ... has an array size of 5 in the SPIR-V but
+//          VkDescriptorSetLayoutBinding::descriptorCount of 1"
+//       照样报 —— 只是把错误从"没表达数组"搬到了"表达成了别的东西"。
+//
+//   现在 DescriptorSlot 用 count 承载数组长度：一条槽位对应一条声明，count 就是
+//   shader 里 [N] 的 N。本用例据此重写，并把 count 写进断言 ——
+//   只比 set/binding/kind 的话，"数组长度被写成 1"这个 07991 的成因根本查不出来。
+// ============================================================================
+TEST(ShaderReflection, DescriptorSlotsKeepArrayLengthAsCount) {
   auto slots = rfl::make_descriptor_slots(key_of("pbr_scene.frag"));
   ASSERT_TRUE(slots.ok()) << msg(slots);
   const auto& s = slots.value();
-  ASSERT_EQ(s.size(), 7u) << "辐照度(0) + 预滤波展开 5 级(1..5) + BRDF LUT(6) = 7 个槽位";
+  // 三条声明 → 三个槽位。数字 3 来自 .frag 源里的三行 layout 声明，
+  // 不是"渲染器要绑几次"（那是 1 + 5 + 1 = 7 次，属于执行细节）。
+  ASSERT_EQ(s.size(), 3u) << "辐照度(0) + 预滤波数组(1,count=5) + BRDF LUT(6) = 3 条槽位";
 
   auto irr = mbr::find_descriptor_slot_in_set(s, 0, 0);
   ASSERT_NE(irr, nullptr);
   EXPECT_EQ(irr->kind, mbr::DescriptorKind::Cube);
+  EXPECT_EQ(irr->count, 1u) << "标量声明必须是 count=1";
 
-  for (mbr::u32 b = 1; b <= 5; ++b) {
-    auto pre = mbr::find_descriptor_slot_in_set(s, 0, b);
-    ASSERT_NE(pre, nullptr) << "预滤波第 " << (b - 1) << " 级应当展开到 binding " << b;
-    EXPECT_EQ(pre->kind, mbr::DescriptorKind::Cube);
+  // 预滤波：**一条**槽位，binding=1，count=5。
+  auto pre = mbr::find_descriptor_slot_in_set(s, 0, 1);
+  ASSERT_NE(pre, nullptr) << "预滤波数组应当在 binding 1";
+  EXPECT_EQ(pre->kind, mbr::DescriptorKind::Cube);
+  EXPECT_EQ(pre->count, 5u)
+      << "uPrefiltered[5] 的数组长度必须原样记进 count；写成 1 就是 07991 的成因";
+
+  // 反过来钉住"不再展开"：binding 2..5 **不能**各自出现一条槽位。
+  // 这一条是本用例改名后新增的核心断言 —— 它把旧行为明确钉成错误。
+  for (mbr::u32 b = 2; b <= 5; ++b) {
+    EXPECT_EQ(mbr::find_descriptor_slot_in_set(s, 0, b), nullptr)
+        << "binding " << b << " 属于预滤波数组覆盖的区间，不应再单独成槽位（数组不再展开）";
   }
 
   auto lut = mbr::find_descriptor_slot_in_set(s, 0, 6);
   ASSERT_NE(lut, nullptr) << "BRDF LUT 应当在 binding 6";
   EXPECT_EQ(lut->kind, mbr::DescriptorKind::Texture2D);
+  EXPECT_EQ(lut->count, 1u);
 
   std::string why;
   EXPECT_TRUE(mbr::validate_descriptor_slots(s, &why)) << "槽位表不合法: " << why;

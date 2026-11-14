@@ -832,14 +832,18 @@ Status VulkanCommandList::record_sampled_binding(CommandOp op, const char* what,
                              " 没有在 PipelineDesc::descriptorSlots 里声明"
                              "(命名槽位表按 binding 号寻址,不是数组下标)");
     }
-    // 布局契约先于设备态:布局说这里是 Cube,就不能绑 2D 纹理(反之亦然)。
+    // 布局契约先于设备态:布局说这里是 Cube,就不能绑 2D 纹理(反之亦然);
+    // 说这里是 StorageBuffer,就不能用采样器绑定入口写它。
     const DescriptorKind want = slot_desc->kind;
     const DescriptorKind got =
         side == BindSide::Cube ? DescriptorKind::Cube : DescriptorKind::Texture2D;
     if (want != got) {
+      const char* want_name = want == DescriptorKind::Cube
+                                  ? "Cube"
+                                  : (want == DescriptorKind::StorageBuffer ? "StorageBuffer"
+                                                                           : "Texture2D");
       return Status::Invalid(std::string("ICommandList::") + what + ": binding " +
-                             std::to_string(binding) + " 声明为 " +
-                             (want == DescriptorKind::Cube ? "Cube" : "Texture2D") + ",但这里绑的是 " +
+                             std::to_string(binding) + " 声明为 " + want_name + ",但这里绑的是 " +
                              (got == DescriptorKind::Cube ? "Cube(立方体贴图)" : "Texture2D(2D 纹理)"));
     }
   } else if (side == BindSide::Cube) {

@@ -10,6 +10,7 @@
 #include "backend/vulkan/vulkan_frame_sync.h"
 #include "backend/vulkan/vulkan_instance.h"
 #include "backend/vulkan/vulkan_pipeline.h"
+#include "backend/vulkan/vulkan_program.h"
 #include "backend/vulkan/vulkan_sync_core.h"
 #include "backend/vulkan/vulkan_target.h"
 #include "magicblocks/device/render_device.h"
@@ -90,7 +91,22 @@ class VulkanRenderDevice final : public device::IRenderDevice {
   // （库内是 @73 = resources::,测试侧请求 @23 = backend::）。
   device::Result<std::unique_ptr<resources::IPipeline>> create_pipeline_for_shape(
       const resources::PipelineDesc& desc, const resources::AttachmentShape& shape);
-  device::Result<std::unique_ptr<resources::ICommandList>> create_command_list() override;
+
+  // L1 t2:按 ShaderProgramDesc 建 管线布局 + 描述符集布局 + 管线三件套。
+  //
+  // 与 create_pipeline_for_shape 的区别:
+  //   * 本入口建的是**不带 pass** 的管线(VkGraphicsPipelineCreateInfo::renderPass 为
+  //     空),由设备帧提交按目标形状复用/新建 pass —— 见 vulkan_program.cpp 的长注释;
+  //   * 描述符集**按 in-flight 槽位建 ring_slots 份**(R2),不是一份复用;
+  //   * 形状恒为 has_depth=false(R3),由 validate_shader_program_desc 拒绝带深度的描述。
+  //
+  // 为什么要开一个成员而不是改 create_pipeline:* 既有 create_pipeline 是实体渲染路径
+  // (l3_cli / fsk_cli / model_cli / ui_cli)在用的,不在 t2 范围内。
+  //
+  // 计划必须与设备态复算一致:pass 进来的 plan 会被 plan_shader_program(desc, caps_, ring)
+  // 复算一遍并要求逐项相等 —— 纯计划与实现同源,不许上层自己编一个环数。
+  device::Result<std::unique_ptr<resources::IShaderProgram>> create_shader_program(
+      const resources::ShaderProgramDesc& desc, const resources::ProgramPlan& plan);  device::Result<std::unique_ptr<resources::ICommandList>> create_command_list() override;
 
   // L0→L1:把已录制完成的命令列表真正编码成 vkCmd* 并提交。
   // 内部转调 submit_device_frame()(那条通路早就实现完整,只是从来没接到

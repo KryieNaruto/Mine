@@ -9,6 +9,7 @@
 #include "backend/vulkan/vulkan_buffer.h"
 #include "backend/vulkan/vulkan_command.h"
 #include "backend/vulkan/vulkan_device_frame.h"
+#include "backend/vulkan/vulkan_pass.h"
 #include "backend/vulkan/vulkan_pipeline.h"
 #include "backend/vulkan/vulkan_resource_common.h"  // is_power_of_two_u32 / is_depth_format_of
 #include "backend/vulkan/vulkan_swapchain.h"
@@ -181,6 +182,10 @@ VulkanRenderDevice::~VulkanRenderDevice() {  // 【白名单第 1 处 / 全仓�
     // Sky 套件 8 条用例各漏 1 个,正好 8 条 vk-ERROR。
     // 顺序仍在 vkDestroyDevice 之前:VkSampler 是 VkDevice 的子对象。
     destroy_cube_samplers(ctx_.device);
+    // t2:共享 render pass 缓存也按 VkDevice 持有句柄。必须在这里真正销毁 ——
+    // 否则每条用例漏掉 N 张 VkRenderPass(VUID-vkDestroyDevice-device-05137)。
+    // 上面的 vkDeviceWaitIdle 已保证没有在飞的 pass 引用。
+    release_device_pass_cache(ctx_.device);
     vkDestroyDevice(ctx_.device, nullptr);
   }
   destroy_instance(&inst_);
@@ -1126,6 +1131,10 @@ Result<std::unique_ptr<IRenderDevice>> create_vulkan_device(const DeviceDesc& de
   // G8 / t13: publish the shaped-pipeline resolver to L1 exactly once.
   // Idempotent: register_pipeline_factory() just stores the function pointer.
   resources::register_pipeline_factory(&resolve_vulkan_pipeline_factory);
+  // t2:同一份单向注入,这次交出去的是 ShaderProgram 的创建入口。
+  // resources::create_shader_program(device, desc) 内部只经由这个指针转到 Vulkan
+  // 实现,所以 L1 的公共面不需要任何 Vk* 或 backend 类型(G3)。
+  resources::register_shader_program_factory(&vulkan_create_shader_program);
   return std::unique_ptr<IRenderDevice>(std::move(dev));
 }
 

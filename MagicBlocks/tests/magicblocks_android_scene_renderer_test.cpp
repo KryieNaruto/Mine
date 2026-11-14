@@ -755,43 +755,73 @@ TEST(SceneRendererPbrPipeline, EveryVertexEntryMatchesItsOwnSpirv) {
                                << " 个契约与产物不一致";
 }
 
-// IBL 槽位：辐照度（Cube）+ **5 张**预滤波（Cube，每级粗糙度一张）+ BRDF LUT（2D）。
-// 类型错了 Vulkan 会在 update_descriptor_sets 时报 validation error，
-// 但游戏里只会看到"金属全黑"。
-TEST(SceneRendererPbrPipeline, DescriptorSlotsAreTrueCubeAnd2D) {  const res::PipelineDesc pbr = mba::pbr_pipeline_desc(1, true, false);
+// IBL 槽位：辐照度（Cube, count=1）+ 预滤波数组（Cube, binding 1, count=5）
+// + BRDF LUT（2D, count=1）。
+// 类型或数组长度错了，Vulkan 在 update_descriptor_sets / 建 layout 时报
+// validation error（数组长度错就是 07991），但游戏里只会看到"金属全黑"。
+//
+// ★ 本用例原先断言 7 条槽位（把 uPrefiltered 展开成 binding 1..5）。那个断言
+//   守的是错误的近似：shader 声明的是**一个 5 元素数组**，不是 5 个 binding；
+//   且展开后每条 descriptorCount 仍是 1，07991 照样报。现在按声明对账，
+//   数组长度用 count 比，并额外钉住"不再展开"。
+TEST(SceneRendererPbrPipeline, DescriptorSlotsAreTrueCubeAnd2D) {
+  const res::PipelineDesc pbr = mba::pbr_pipeline_desc(1, true, false);
 
-  // 1 + 5 + 1 = 7。**不是 3**：ICubeMap 的 mipLevels 恒为 1，桌面版用一张
-  // 带 mip 链的立方体表达"按粗糙度低通"，这里只能摊成 5 个 binding。
-  ASSERT_EQ(pbr.descriptorSlots.size(), 7u)
-      << "PBR 管线必须声明 7 个具名槽位（辐照度 + 预滤波×5 + BRDF LUT）";
+  // 三条声明 → 三个槽位（辐照度 + 预滤波数组 + BRDF LUT）。
+  ASSERT_EQ(pbr.descriptorSlots.size(), 3u)
+      << "PBR 管线必须声明 3 个具名槽位（辐照度 + 预滤波数组 + BRDF LUT）";
   EXPECT_FALSE(pbr.uses_legacy_texture_slots())
       << "PBR 管线不能用旧的 sampled_texture_slots 数组（槽位类型必须可区分）";
 
-  const res::DescriptorSlot* irr = res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingIrradiance);
+  const res::DescriptorSlot* irr =
+      res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingIrradiance);
   ASSERT_NE(irr, nullptr);
   EXPECT_EQ(irr->kind, res::DescriptorKind::Cube);
+  EXPECT_EQ(irr->count, 1u) << "辐照度是标量声明";
   EXPECT_EQ(irr->stage_mask & 0x10u, 0x10u) << "辐照度必须在片元阶段可见";
 
-  for (res::u32 i = 0; i < mba::kPbrPrefilterLevels; ++i) {
-    const res::DescriptorSlot* pre = res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingPrefilteredBase + i);
-    ASSERT_NE(pre, nullptr) << "缺少第 " << i << " 级预滤波槽位";
-    EXPECT_EQ(pre->kind, res::DescriptorKind::Cube) << "第 " << i << " 级";
-    EXPECT_EQ(pre->stage_mask & 0x10u, 0x10u) << "第 " << i << " 级必须在片元阶段可见";
+  // 预滤波：一条槽位，count 必须等于粗糙度级数。
+  const res::DescriptorSlot* pre = res::find_descriptor_slot_in_set(
+      pbr.descriptorSlots, 0, mba::kPbrBindingPrefilteredBase);
+  ASSERT_NE(pre, nullptr) << "缺少预滤波数组槽位（binding " << mba::kPbrBindingPrefilteredBase
+                          << "）";
+  EXPECT_EQ(pre->kind, res::DescriptorKind::Cube);
+  EXPECT_EQ(pre->count, mba::kPbrPrefilterLevels)
+      << "预滤波数组的 count 必须等于 " << mba::kPbrPrefilterLevels
+      << " 级粗糙度；写成 1 会让 layout 的 descriptorCount 与 SPIR-V 的数组大小不符（07991）";
+  EXPECT_EQ(pre->stage_mask & 0x10u, 0x10u) << "预滤波数组必须在片元阶段可见";
+
+  // 不再展开：binding 2..5 属数组覆盖区间，不该各自成槽位。
+  for (res::u32 i = 1; i < mba::kPbrPrefilterLevels; ++i) {
+    EXPECT_EQ(res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0,
+                                               mba::kPbrBindingPrefilteredBase + i),
+              nullptr)
+        << "binding " << (mba::kPbrBindingPrefilteredBase + i)
+        << " 属于预滤波数组覆盖的区间，不应再单独成槽位（数组不再展开）";
   }
 
-  const res::DescriptorSlot* lut = res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingBrdfLut);
+  const res::DescriptorSlot* lut =
+      res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingBrdfLut);
   ASSERT_NE(lut, nullptr);
   EXPECT_EQ(lut->kind, res::DescriptorKind::Texture2D);
+  EXPECT_EQ(lut->count, 1u) << "BRDF LUT 是标量声明";
   EXPECT_EQ(lut->stage_mask & 0x10u, 0x10u) << "BRDF LUT 必须在片元阶段可见";
 
-  // binding 号必须**连续且从 0 开始**：中间留洞时 L1 仍能用，但驱动会按
-  // 稀疏 binding 建 layout，浪费描述符池且拿不到任何好处。
-  std::vector<res::u32> bindings;
-  for (const res::DescriptorSlot& s : pbr.descriptorSlots) bindings.push_back(s.binding);
-  std::sort(bindings.begin(), bindings.end());
-  for (res::u32 i = 0; i < bindings.size(); ++i) {
-    EXPECT_EQ(bindings[i], i) << "PBR 槽位 binding 必须从 0 连续编号";
+  // binding 号**不能再要求从 0 连续**：binding 1 是长度 5 的数组，
+  // 它合法地占掉 1..5，于是 BRDF LUT 落在 6 —— 中间的空档是数组覆盖的，
+  // 不是"留洞"。这里改为检查数组区间不重叠、且 BRDF LUT 紧接数组之后。
+  for (const res::DescriptorSlot& s : pbr.descriptorSlots) {
+    for (const res::DescriptorSlot& o : pbr.descriptorSlots) {
+      if (&s == &o) continue;
+      const bool overlap =
+          s.set == o.set && s.binding < o.binding + o.count && o.binding < s.binding + s.count;
+      EXPECT_FALSE(overlap) << "binding " << s.binding << "(count " << s.count << ") 与 binding "
+                            << o.binding << "(count " << o.count << ") 覆盖了同一段 binding 号";
+    }
   }
+  EXPECT_EQ(lut->binding, pre->binding + pre->count)
+      << "BRDF LUT 必须紧接在预滤波数组之后（binding " << pre->binding << " + count "
+      << pre->count << "）";
 }
 
 // 透明材质必须用**另一条**管线：混合状态是管线状态，改不了。
@@ -1694,23 +1724,28 @@ TEST(SceneRendererPbrPipeline, DescriptorSlotsComeFromReflectionAndMatchBindingC
   // device::Result<T>::value() 返回 T&（不是指针），所以这里直接拿引用。
   const std::vector<res::DescriptorSlot>& slots = slots_res.value();
 
-  // 期望表：一条辐照度 + 5 条预滤波 + 一条 BRDF LUT = 7。
-  // 其中 5 条来自反射里 `uPrefiltered` 的 `binding=1 count=5` 展开。
+  // 期望表按 **shader 声明**写：一条辐照度 + 一条预滤波数组(count=5)
+  // + 一条 BRDF LUT = 3 条槽位。
+  //
+  // ★ 这里曾经期望 7 条（把 `uPrefiltered` 展开成 binding 1..5），那个期望
+  //   守的是一个**错误的近似**：shader 声明的是一个 5 元素数组，展开成 5 个
+  //   独立 binding 是在改写 shader 的事实；而且展开后每条 descriptorCount
+  //   仍是 1，VUID-VkGraphicsPipelineCreateInfo-layout-07991 照样报。
+  //   所以现在按声明对账，数组长度用 count 比。
   struct Want {
     const char* what;
     res::u32 binding;
     res::DescriptorKind kind;
+    res::u32 count;  // shader 里 [N] 的 N；标量声明为 1
   };
   std::vector<Want> want;
-  want.push_back({"irradiance", mba::kPbrBindingIrradiance, res::DescriptorKind::Cube});
-  for (res::u32 i = 0; i < mba::kPbrPrefilterLevels; ++i) {
-    want.push_back({"prefiltered", mba::kPbrBindingPrefilteredBase + i,
-                    res::DescriptorKind::Cube});
-  }
-  want.push_back({"brdf_lut", mba::kPbrBindingBrdfLut, res::DescriptorKind::Texture2D});
+  want.push_back({"irradiance", mba::kPbrBindingIrradiance, res::DescriptorKind::Cube, 1});
+  want.push_back({"prefiltered", mba::kPbrBindingPrefilteredBase, res::DescriptorKind::Cube,
+                  mba::kPbrPrefilterLevels});
+  want.push_back({"brdf_lut", mba::kPbrBindingBrdfLut, res::DescriptorKind::Texture2D, 1});
 
   ASSERT_EQ(slots.size(), want.size())
-      << "反射展开出的槽位数与绑定侧约定不一致：少一条就是少绑一张图，"
+      << "反射产出的槽位数与绑定侧约定不一致：少一条就是少绑一张图，"
          "多一条就是 layout 里有没人绑的槽位（Vulkan 不报错，但采样结果是废值）";
 
   for (std::size_t i = 0; i < want.size(); ++i) {
@@ -1721,19 +1756,22 @@ TEST(SceneRendererPbrPipeline, DescriptorSlotsComeFromReflectionAndMatchBindingC
            "绑定代码会把图绑到 shader 不读的槽位上";
     EXPECT_EQ(static_cast<int>(got.kind), static_cast<int>(want[i].kind))
         << want[i].what << ": 槽位类型不一致（Cube 绑成 2D 会让采样器类型不匹配）";
+    // ★ count 必须一起比。只比 set/binding/kind 的话，"数组长度被写成 1"
+    //   这种错完全查不出来，而它正是 07991 的成因。
+    EXPECT_EQ(got.count, want[i].count)
+        << want[i].what << ": 数组长度与 shader 声明不一致（descriptorCount 对不上 → 07991）";
     // stage_mask 必须只含片元：VS 相位声明采样器会让 layout 多一个无效阶段。
     EXPECT_EQ(got.stage_mask, res::kDescriptorStageFragment)
         << want[i].what << ": 只有片元阶段使用这张图";
   }
 
-  // 反过来再钉一次"预滤波确实是 5 个独立槽位"这件事：
-  // 反射里它是一条 binding=1 count=5，展开成 1..5 是 L1 的展开口径。
-  // 若哪天有人把展开挪回烘焙表，binding 号就会变成反射原值的重复，
-  // 上面那条 binding 断言会红 —— 这里额外确认展开是**连续递增**的。
-  for (res::u32 i = 0; i < mba::kPbrPrefilterLevels; ++i) {
-    EXPECT_EQ(slots[1 + i].binding, mba::kPbrBindingPrefilteredBase + i)
-        << "预滤波槽位必须是连续的 binding " << mba::kPbrBindingPrefilteredBase
-        << ".." << (mba::kPbrBindingPrefilteredBase + mba::kPbrPrefilterLevels - 1);
+  // 反过来钉住"数组不再展开"：预滤波数组覆盖 binding 1..5，其中 2..5
+  // **不能**各自出现一条槽位。旧口径正是在这里展开成 5 条独立槽位。
+  for (res::u32 i = 1; i < mba::kPbrPrefilterLevels; ++i) {
+    EXPECT_EQ(res::find_descriptor_slot_in_set(slots, 0, mba::kPbrBindingPrefilteredBase + i),
+              nullptr)
+        << "binding " << (mba::kPbrBindingPrefilteredBase + i)
+        << " 属于预滤波数组覆盖的区间，不应再单独成槽位（数组不再展开）";
   }
 }
 
@@ -1758,6 +1796,9 @@ TEST(SceneRendererPbrPipeline, PipelineDescSlotsEqualReflectionOutput) {
     EXPECT_EQ(a.binding, b.binding) << "槽位 #" << i;
     EXPECT_EQ(static_cast<int>(a.kind), static_cast<int>(b.kind)) << "槽位 #" << i;
     EXPECT_EQ(a.stage_mask, b.stage_mask) << "槽位 #" << i;
+    // count 也必须逐项比：漏掉它时「管线描述把数组长度改成 1」检测不到，
+    // 而那正是 07991 的成因。
+    EXPECT_EQ(a.count, b.count) << "槽位 #" << i << " 的数组长度不一致";
   }
   // 与 sampled_texture_slots 互斥：同时非空会被 L1 校验拒绝。
   EXPECT_EQ(desc.sampled_texture_slots, 0u);

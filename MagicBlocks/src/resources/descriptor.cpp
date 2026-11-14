@@ -24,9 +24,23 @@ bool validate_descriptor_slots(const std::vector<DescriptorSlot>& slots, std::st
                   std::to_string(s.binding) + " 超出上限 " +
                   std::to_string(kMaxDescriptorSlotsPerSet));
     }
-    if (s.kind != DescriptorKind::Texture2D && s.kind != DescriptorKind::Cube) {
+    if (s.kind != DescriptorKind::Texture2D && s.kind != DescriptorKind::Cube &&
+        s.kind != DescriptorKind::StorageBuffer) {
       return fail("descriptorSlots[" + std::to_string(i) + "].kind 不是合法枚举值(" +
                   std::to_string(static_cast<int>(s.kind)) + ")");
+    }
+    // count = shader 里声明的数组长度。0 是"占位符但什么都不绑",建出来
+    // descriptorCount=0 —— Vulkan 允许但采样必得垃圾,没有正当用途。
+    if (s.count == 0) {
+      return fail("descriptorSlots[" + std::to_string(i) + "].count == 0:数组长度至少为 1");
+    }
+    // 数组占掉的是它覆盖的那几个 binding 号,所以上界要按 binding+count 判,
+    // 不能只看 binding。越界会让后端建出一个 binding 号超上限的 layout。
+    if (s.binding + s.count > kMaxDescriptorSlotsPerSet) {
+      return fail("descriptorSlots[" + std::to_string(i) + "]: binding " +
+                  std::to_string(s.binding) + " + count " + std::to_string(s.count) + " = " +
+                  std::to_string(s.binding + s.count) + " 越过一个 set 的上限 " +
+                  std::to_string(kMaxDescriptorSlotsPerSet));
     }
     if (s.stage_mask == 0) {
       return fail("descriptorSlots[" + std::to_string(i) +
@@ -39,6 +53,18 @@ bool validate_descriptor_slots(const std::vector<DescriptorSlot>& slots, std::st
         return fail("descriptorSlots 里 set " + std::to_string(s.set) + " 的 binding " +
                     std::to_string(s.binding) +
                     " 重复声明(同一 set 内同一 binding 不能有两套布局)");
+      }
+      // ★ 数组会**占掉**它覆盖的 binding 号区间 [binding, binding+count)。
+      // 写了 Cube[5] @ binding=1 之后,再声明 binding=3 就是两份布局抢同一个号 ——
+      // Vulkan 侧表现为后写的那份把数组元素盖掉,采样读到别人的图。
+      const DescriptorSlot& o = slots[j];
+      const bool overlaps =
+          s.set == o.set && s.binding < o.binding + o.count && o.binding < s.binding + s.count;
+      if (overlaps) {
+        return fail("descriptorSlots[" + std::to_string(i) + "] 的 binding " +
+                    std::to_string(s.binding) + "(count " + std::to_string(s.count) +
+                    ") 与 [" + std::to_string(j) + "] 的 binding " + std::to_string(o.binding) +
+                    "(count " + std::to_string(o.count) + ") 覆盖了同一段 binding 号");
       }
     }
   }

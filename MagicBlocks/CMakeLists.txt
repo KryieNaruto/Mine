@@ -404,6 +404,14 @@ add_library(magicblocks STATIC
   src/backend/vulkan/vulkan_cubemap.cpp
   src/backend/vulkan/vulkan_pipeline.h
   src/backend/vulkan/vulkan_pipeline.cpp
+  # L1 t2:Shader 抽象的后端落点(不带 render pass 的管线 + 按 in-flight 槽位的描述符环)。
+  # 头文件对上层只暴露 create_shader_program / shader_program_hash 两个不透明入口。
+  src/backend/vulkan/vulkan_program.h
+  src/backend/vulkan/vulkan_program.cpp
+  # t2:render pass 形状/创建/共享缓存(原先藏在 vulkan_device_frame.cpp 的匿名命名空间里)。
+  # 提出来是因为管线创建期也必须拿到提交期会用的**同一张** pass(见该头说明)。
+  src/backend/vulkan/vulkan_pass.h
+  src/backend/vulkan/vulkan_pass.cpp
   src/backend/vulkan/vulkan_command.h
   src/backend/vulkan/vulkan_command.cpp
   src/backend/vulkan/vulkan_frame_sync.h
@@ -440,6 +448,9 @@ add_library(magicblocks STATIC
   # 表本体在 src/resources/shader_reflection_table.h(与 .cpp 同目录的私有头)。
   # 这一层是"顶点布局的机器可对账来源",取代各处手写 VertexLayout。
   src/resources/shader_reflection.cpp
+  # L1 t2:Shader 抽象的纯逻辑部分(描述校验 / 计划 / 反射构建器 / 后端注入表)。
+  # 零 Vk* —— G3 会扫这一层,任何 Vk 符号漏进去都会判红。
+  src/resources/shader_program.cpp
   # UI 消费层本体(不含任何 Vk* 符号)
   src/ui/overlay_impl.h
   src/ui/overlay_renderer.cpp
@@ -784,6 +795,10 @@ add_executable(magicblocks_test
   # 同一起"手写 location 漂移"事故在 src/ 与 tests/ 各复发过一次，两次都没有
   # 自动化对账兜着；本文件把"布局 == 反射"变成可执行的红线。
   tests/magicblocks_l1_vertex_layout_gate_test.cpp
+  # 2026-11-14：L1 t2 —— Shader 抽象(描述/校验/计划/查询)。
+  # 钉住 R1(创建路径零 waitidle)、R2(环数 ∈ {2,3},绝不为 1)、
+  # R3(attachments.has_depth 一律 Unsupported)与 I1(payload 不进管线键)。
+  tests/magicblocks_l1_shader_program_test.cpp
   tests/ui_test.cpp
   tests/magicblocks_l2_test.cpp
   tests/magicblocks_l3_test.cpp
