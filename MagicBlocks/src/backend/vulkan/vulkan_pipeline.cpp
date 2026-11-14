@@ -594,12 +594,15 @@ Status VulkanPipeline::create_descriptor_objects() {
   if (descriptor_slots_.empty()) return Status::Ok_();  // 幂等:无事可做
   if (set_layouts_ != VK_NULL_HANDLE) return Status::Ok_();     // 宸插缓杩?
 
-  // 1) layout：按 descriptor_slots_ **逐个 binding** 建，每个 descriptorCount 恒 1。
+  // 1) layout：按 descriptor_slots_ **逐个 binding** 建，descriptorCount 取槽位的 count。
   //
-  //    为什么不再写"单个 binding + descriptorCount = N"：新模型（descriptorSlots）
-  //    里每个 binding 是**各自独立**的槽位（samplerCube 与 sampler2D 混用），
+  //    两条必须是不同 binding 的情形：samplerCube 与 sampler2D 混用，
   //    合成一个数组 binding 会让 cube 与 2D 抢同一个 binding —— 驱动侧采样必错。
-  //    旧模型经 init() 合成后同样是"一个 binding 一个槽位"，两条路径由此合流。
+  //    但**同一条声明**里的数组（`uniform samplerCube uPrefiltered[5]`）是一个
+  //    binding + 长度 5，不能拆成 5 个独立 binding：拆开后每条 descriptorCount
+  //    又变回 1，VUID-VkGraphicsPipelineCreateInfo-layout-07991 照报，而且
+  //    vkCreateGraphicsPipelines 返回成功，画面上只是暗一点。
+  //    所以 descriptorCount 直接取 s.count（数组长度），标量声明 count=1。
   //
   //    descriptorType 跟着槽位种类走：采样器（2D / cube）用
   //    COMBINED_IMAGE_SAMPLER，StorageBuffer 用 STORAGE_BUFFER。
@@ -641,7 +644,7 @@ Status VulkanPipeline::create_descriptor_objects() {
     VkDescriptorSetLayoutBinding b{};
     b.binding = s.binding;
     b.descriptorType = dtype;
-    b.descriptorCount = 1;
+    b.descriptorCount = s.count;  // ★ 数组长度,不是恒 1(见上面 07991 的说明)
     b.stageFlags = s.stage_mask;
     b.pImmutableSamplers = nullptr;  // 采样器运行期通过 bind_sampled_texture 写
     bindings.push_back(b);
