@@ -394,18 +394,20 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   }
   // ---- 把 feats / feats11 挂成一条 pNext 链交给 vkCreateDevice ----
   //
-  // ★ 为什么必须这么写（VUID-VkDeviceCreateInfo-pNext-00373）
+  // ★ 先把一个**不成立的说法**撇清（这条注释曾经写错过，留档防止再被传抄）
   //
-  //   规范：VkPhysicalDeviceFeatures2 出现在 VkDeviceCreateInfo::pNext 链里时，
-  //   pEnabledFeatures **必须为 NULL** —— 两者的 VkPhysicalDeviceFeatures 部分
-  //   会互相冲突，规范不允许同时给。旧代码正是同时给了：
+  //   旧写法：
   //       dci.pEnabledFeatures = &feats;   // 1.0 的老字段
   //       dci.pNext           = &feats11;  // 1.1 的核心结构
+  //   它**并不违反任何 VUID**。VUID-VkDeviceCreateInfo-pNext-00373 的触发条件是
+  //   「pNext 链里出现 VkPhysicalDeviceFeatures2」——
+  //   而旧链里只有 VkPhysicalDeviceVulkan11Features。两者功能等价，
+  //   **shaderDrawParameters 在旧写法下同样是开启的**。
   //
-  //   这条一直没炸，是因为旧写法把 feats11 直接挂 pNext、却没把 1.0 的 feats
-  //   也纳入 pNext 链 —— 驱动只看到 pEnabledFeatures 里的那 6 项，
-  //   **shaderDrawParameters 实际上从来没有真正启用过**（虽然上面的注释
-  //   断言它必须打开）。这又是一处「注释说 A、代码做 B」的静默偏差。
+  //   改成现在这个形状的理由**不是**修 bug，而是「1.0 与 1.1 特性走同一条链」：
+  //   以后要追加 1.2/1.3 的 *Features 结构时，直接接到链尾即可，
+  //   不必在「pEnabledFeatures 传 1.0、pNext 传 1.1」和「全部走 pNext」
+  //   两种传法之间做选择，也不会因为漏改一处而让某层特性静默不生效。
   //
   //   现在的形状（1.0 与 1.1 都走 pNext，pEnabledFeatures 置空）：
   //       VkPhysicalDeviceFeatures2  features2 { .pNext = &feats11 }
@@ -427,12 +429,13 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   r = vkCreateDevice(chosen, &dci, nullptr, &ctx_.device);
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateDevice", r));
 
-  // ---- 实测确认 shaderDrawParameters 的启用链路 ----
+  // ---- 把「设备支持」与「我们请求了」钉成可判定的不变式 ----
   //
-  // 这一步把上面那条注释断言变成可判定的观测：旧代码把 feats11 挂在 pNext、
-  // 把 1.0 的特性留在 pEnabledFeatures 上，违反 pNext-00373，驱动只认
-  // pEnabledFeatures —— shaderDrawParameters 从未真正启用，而注释一直说它开着。
-  // 这种「注释与实现相反」的偏差在 Vulkan 里没有任何报错，只能靠读回能力发现。
+  // feats11.shaderDrawParameters 是上面从 supported11 抄过来的，正常情况下两者
+  // 恒相等。这个检查是**防回归的护栏**：将来若有人改查询/启用链路（比如换了
+  // 特性结构的层级、或把 supported11 的填充改掉），出现「设备支持却没请求」
+  // 时立刻硬失败，而不是让顶点着色器带着 OpCapability DrawParameters
+  // 静默不产生覆盖（整帧纯清屏色、无任何报错，是最难查的那类失效）。
   //
   // 判据：物理设备支持 && 我们请求了，必须同时成立；只支持没请求 = 硬失败。
   // 设备本身不支持时保持关闭（与改动前一致），但要把话说清楚。
