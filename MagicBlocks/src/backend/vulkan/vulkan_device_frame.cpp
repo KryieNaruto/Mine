@@ -439,7 +439,7 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         shape.color_format = vk_format_of(target->color_format());
         // 深度:只有当目标真的带深度附件时才挂。
         shape.has_depth = target->depth_attachment().valid;
-        shape.depth_format = VK_FORMAT_D16_UNORM; // PROBE-D1
+        shape.depth_format = VK_FORMAT_D16_UNORM;
         shape.samples = target->samples() == 0 ? 1u : target->samples();
         shape.from_swapchain = from_swapchain;
         // clear 标志来自录制流的 f[5] / f[6]（见下方 clears 注释里的编码口径）。

@@ -1670,11 +1670,6 @@ TEST(SyncModel, BufferLifecycleAcrossFrameRing) {
   res::PageDesc after{};
   // 收尾:这块缓冲已销毁,它所在的页在充分出清后必须被回收。
   if (a->page_desc(vb_page, &after)) {
-    std::fprintf(stderr,
-                 "[diag] page=%u live=%llu in_flight=%d idle=%llu freeblocks=%u bytes_in_use=%llu\n",
-                 vb_page, static_cast<unsigned long long>(after.live_allocations),
-                 after.in_flight ? 1 : 0, static_cast<unsigned long long>(after.idle_frames),
-                 after.free_block_count, static_cast<unsigned long long>(after.bytes_in_use));
     EXPECT_FALSE(after.in_flight)
         << "缓冲已销毁且帧环已转够,页上不应再有任何在途引用"
         << "(in_flight 标记泄漏 = 该页永远无法回收)";

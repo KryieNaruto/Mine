@@ -66,58 +66,10 @@ VkShaderModule make_module(VkDevice dev, const std::uint32_t* code, std::size_t 
   ci.codeSize = words * sizeof(std::uint32_t);
   ci.pCode = code;
   VkShaderModule m = VK_NULL_HANDLE;
-  // 存在性痕迹：**成功也打**。
-  //
-  // 这不是调试残留。一次真实排查里，日志出现了
-  // `vkCreateShaderModule(): ... Missing OpFunctionEnd`，而所有失败探针一个都没打，
-  // 于是"报错来自一个没有探针的调用点"这个假设被当成事实，方向整轮跑偏。
-  // 一条"我执行到这里了"的日志，是区分"没执行"和"执行了但没打印"的唯一手段。
-  {
-    // ★ 把**首尾字与 WordCount 链自洽性**在建模块前先打出来，而不是等失败。
-    //
-    //   一次真实排查里，校验层说 "Missing OpFunctionEnd at end of module"，
-    //   而这份字节单独拿去 spirv-val / 独立程序里 vkCreateShaderModule 都是好的。
-    //   两者同时成立时，最可能的是"进程内这份字节和我在外面看的不是同一份" ——
-    //   所以必须在**调用点这一侧**把实际交出去的字节落进日志，才能对齐比较。
-    std::fprintf(stderr, "t=%lld [vk][ui_overlay] make_module(%s) enter words=%zu codeSize=%zu\n",
-                 static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
-                     std::chrono::steady_clock::now().time_since_epoch()).count()),
-                 tag != nullptr ? tag : "?", words,
-                 static_cast<std::size_t>(words * sizeof(std::uint32_t)));
-    if (code != nullptr && words >= 5) {
-      std::fprintf(stderr, "    [blob] head:");
-      for (std::size_t i = 0; i < 6 && i < words; ++i) std::fprintf(stderr, " %08X", code[i]);
-      std::fprintf(stderr, " tail:");
-      for (std::size_t i = (words > 4 ? words - 4 : 0); i < words; ++i) {
-        std::fprintf(stderr, " %08X", code[i]);
-      }
-      // WordCount 链：从第 5 个字起每条指令占 (word>>16) 个字，必须恰好走到末尾。
-      // 走不到末位 = 模块确实被截断；走到了却仍报 Missing OpFunctionEnd，
-      // 说明问题不在"长度"，而在别处（那时再去查 pCode 指针是否被释放/覆盖）。
-      std::size_t off = 5;
-      bool chain_ok = true;
-      while (off < words) {
-        const std::uint32_t wc = code[off] >> 16;
-        if (wc == 0) { chain_ok = false; break; }
-        off += wc;
-      }
-      std::fprintf(stderr, " chain_end=%zu(want %zu, %s) pCode=%p\n", off, words,
-                   (chain_ok && off == words) ? "OK" : "BROKEN",
-                   reinterpret_cast<const void*>(code));
-    } else {
-      std::fprintf(stderr, "    [blob] pCode=%p words=%zu —— 块不足以判定\n",
-                   reinterpret_cast<const void*>(code), words);
-    }
-  }
   const VkResult r = vkCreateShaderModule(dev, &ci, nullptr, &m);
-  std::fprintf(stderr, "t=%lld [vk][ui_overlay] make_module(%s) -> result=%d module=%p\n",
-               static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch()).count()),
-               tag != nullptr ? tag : "?", static_cast<int>(r), reinterpret_cast<const void*>(m));
   if (r != VK_SUCCESS) {
-    // 把交进去的字节摊开：魔数/版本/schema 之后按 SPIR-V 规范走，
-    // 但最小可判据只需要「前后各若干字 + 长度」——能立刻区分
-    //   (a) 传了个空块 / (b) 长度被截断 / (c) 内容不是我们以为的那份 SPIR-V。
+    // 失败必须落一行可定位的日志：校验层只会说"pCode 不合法"，
+    // 而"哪一份、多长、首尾是什么"才是能直接指向根因的三样东西。
     std::fprintf(stderr,
                  "t=%lld [vk][ui_overlay] vkCreateShaderModule(%s) 失败 vkResult=%d words=%zu "
                  "codeSize=%zu\n    head:",
@@ -261,12 +213,6 @@ Status UiOverlayPass::ensure_pipeline() {
   push.size = ui_push_bytes;
   // 存成成员：推送端读同一个数（见 render_offscreen）。
   push_bytes_ = ui_push_bytes;
-  // 探针：把反射出的 push 契约原样打出来。它与下面 vkCmdPushConstants 推的字节数
-  // 必须**相等**，否则就是"声明 8 推 8、声明 16 推 8"这类静默缺口。
-  std::fprintf(stderr,
-               "[vk][ui_overlay] pushRange from reflection: entry=%s bytes=%u stageFlags=0x%X\n",
-               ui_vs_entry_pc != nullptr ? ui_vs_entry_pc : "(null)", ui_push_bytes,
-               ui_push_stages);
 
   VkPipelineLayoutCreateInfo plci{};
   plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -276,17 +222,6 @@ Status UiOverlayPass::ensure_pipeline() {
   plci.pushConstantRangeCount = ui_push_bytes > 0 ? 1u : 0u;
   plci.pPushConstantRanges = ui_push_bytes > 0 ? &push : nullptr;
   r = vkCreatePipelineLayout(ctx_.device, &plci, nullptr, &pipeline_layout_);
-  // 探针：这里曾经是**唯一没有埋探针的 Vulkan 调用**，代价是排查一次
-  // "spirv-val: Missing OpFunctionEnd" 时多花了一整轮 —— 日志里
-  // 上一条是 vkCreateRenderPass、下一条是校验层报错，中间的
-  // vkCreatePipelineLayout 完全不可见，于是错误被错误地归到了建模块上。
-  std::fprintf(stderr,
-               "t=%lld [vk][ui_overlay] vkCreatePipelineLayout setLayouts=%u pushRanges=%u "
-               "pushBytes=%u -> %d\n",
-               static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch()).count()),
-               plci.setLayoutCount, plci.pushConstantRangeCount, push.size,
-               static_cast<int>(r));
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreatePipelineLayout", r));
 
   // --- render pass:LoadOp::Load(旁路, spec §5.2 Pass 2)---
@@ -360,18 +295,6 @@ Status UiOverlayPass::ensure_pipeline() {
   rpci.dependencyCount = 1;
   rpci.pDependencies = &dep;
   r = vkCreateRenderPass(ctx_.device, &rpci, nullptr, &render_pass_);
-  // 探针：把 pass 的形状原样打出来。目标和管线自带的 pass 只要有一项不一致，
-  // vkCmdDraw 就是 VUID-vkCmdDraw-renderPass-02684，而错误点远在别处。
-  {
-    std::fprintf(stderr, "[vk][ui_overlay] createRenderPass atts=%u [", rpci.attachmentCount);
-    for (std::uint32_t ai = 0; ai < rpci.attachmentCount; ++ai) {
-      std::fprintf(stderr, " fmt=%d layout=%d samples=%d;", static_cast<int>(atts[ai].format),
-                   static_cast<int>(atts[ai].finalLayout), static_cast<int>(atts[ai].samples));
-    }
-    std::fprintf(stderr, "] sub.pipelineBindPoint=%d sub.colorCount=%u sub.depth=%p\n",
-                 static_cast<int>(sub.pipelineBindPoint), sub.colorAttachmentCount,
-                 static_cast<const void*>(sub.pDepthStencilAttachment));
-  }
   if (r != VK_SUCCESS) {
     return Status::InitFailed(fmt_err(
         ("vkCreateRenderPass(ui, samples=" + std::to_string(nsamp) + ")").c_str(), r));
@@ -385,20 +308,6 @@ Status UiOverlayPass::ensure_pipeline() {
   //   若 vs 建失败(= VK_NULL_HANDLE = 0)，代码仍会去建 fs；此时校验层报一次
   //   `pCode 不合法`，但出错的究竟是 VS 还是 FS 从日志上分不出来。
   //   现在每个模块自己带 tag，失败就把 words / codeSize / 首尾字一起打出来。
-  //
-  // ★ 每次建模块**无条件留一行痕迹**（不只失败时打）。
-  //
-  //   这条不是调试残留，是被一次真实的排查逼出来的：日志里出现
-  //   `vkCreateShaderModule(): ... Missing OpFunctionEnd`，而两个模块的
-  //   失败探针、以及全部 Vulkan 调用前后的探针都**一个没打**。看起来像
-  //   "报错来自第四个调用点"，于是排查方向整个跑偏 —— 实际原因是本函数
-  //   中途 return 过一次、第二次进来时探针以别的形式被跳过。
-  //   一条"我到这里了"的存在性日志，就是区分"没执行"和"执行了但没打印"的唯一手段。
-  std::fprintf(stderr, "t=%lld [vk][ui_overlay] ensure_pipeline: 建模块 uiOverlayVS(%zuB) / uiOverlayFS(%zuB)\n",
-               static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch()).count()),
-               static_cast<std::size_t>(shaders::kUiOverlayVSSize),
-               static_cast<std::size_t>(shaders::kUiOverlayFSSize));
   VkShaderModule vs = make_module(ctx_.device, shaders::kUiOverlayVS,
                                   shaders::kUiOverlayVSSize / sizeof(std::uint32_t), "uiOverlayVS");
   if (!vs) {
@@ -457,28 +366,6 @@ Status UiOverlayPass::ensure_pipeline() {
     if (fs) vkDestroyShaderModule(ctx_.device, fs, nullptr);
     return Status::Invalid("UiOverlay: 顶点输入布局无法从反射契约生成: " +
                            ui_layout.message());
-  }
-  // 探针：反射布局与模块内容原样打出来。两者任一为空都会让下面走进
-  // "pVertexAttributeDescriptions == nullptr"，而校验层的报错点在别处。
-  {
-    std::fprintf(stderr, "[vk][ui_overlay] layout bindings=%zu attrs=%zu; VS words=%zu FS words=%zu\n",
-                 ui_layout.value().bindings.size(), ui_layout.value().attributes.size(),
-                 shaders::kUiOverlayVSSize / sizeof(std::uint32_t),
-                 shaders::kUiOverlayFSSize / sizeof(std::uint32_t));
-    std::fprintf(stderr, "[vk][ui_overlay] VS head:");
-    for (std::size_t i = 0; i < 6 && i < shaders::kUiOverlayVSSize / sizeof(std::uint32_t); ++i)
-      std::fprintf(stderr, " %08X", shaders::kUiOverlayVS[i]);
-    std::fprintf(stderr, " tail:");
-    const std::size_t vn = shaders::kUiOverlayVSSize / sizeof(std::uint32_t);
-    for (std::size_t i = (vn > 4 ? vn - 4 : 0); i < vn; ++i)
-      std::fprintf(stderr, " %08X", shaders::kUiOverlayVS[i]);
-    std::fprintf(stderr, "\n[vk][ui_overlay] FS head:");
-    const std::size_t fn = shaders::kUiOverlayFSSize / sizeof(std::uint32_t);
-    for (std::size_t i = 0; i < 6 && i < fn; ++i) std::fprintf(stderr, " %08X", shaders::kUiOverlayFS[i]);
-    std::fprintf(stderr, " tail:");
-    for (std::size_t i = (fn > 4 ? fn - 4 : 0); i < fn; ++i)
-      std::fprintf(stderr, " %08X", shaders::kUiOverlayFS[i]);
-    std::fprintf(stderr, "\n");
   }
   std::vector<VkVertexInputBindingDescription> vi_bindings;
   std::vector<VkVertexInputAttributeDescription> vi_attrs;

@@ -2617,7 +2617,7 @@ std::string SceneRenderer::status_text() const {
   std::string s = "frames=" + std::to_string(frame_count_);
   s += " size=" + std::to_string(width_) + "x" + std::to_string(height_);
   s += swapchain_ ? " surface=ok" : " surface=none";
-  s += " rot=" + std::to_string(rotation_deg_);  // 调试用：验证手势轴向时要看它
+  s += " rot=" + std::to_string(rotation_deg_);
   s += " model=" + (model_ ? model_name_ : std::string("cube"));
   s += " play=" + play_mode_;
   // IBL 来源必须能在现场一眼看到：用户报"金属不对"时，第一个要排除的就是

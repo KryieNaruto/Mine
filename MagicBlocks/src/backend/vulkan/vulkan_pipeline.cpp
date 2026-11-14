@@ -1010,22 +1010,6 @@ Status VulkanPipeline::build_graphics() {
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smci.codeSize = m.size_bytes;
     smci.pCode = reinterpret_cast<const std::uint32_t*>(m.spirv);
-    // PROBE-PIPE: 把这次真正要交给驱动的字节摊开。
-    // 校验层只报 "pCode 不合法 / 缺 OpFunctionEnd"，不说是哪一份、多长 ——
-    // 而"长度与末字"恰好是区分「块被截断」和「根本不是那份 SPIR-V」的唯一判据。
-    std::fprintf(stderr, "t=%lld [vk][pipeline] stage=%d entry=%s bytes=%zu head=",
-                 static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
-                     std::chrono::steady_clock::now().time_since_epoch()).count()),
-                 static_cast<int>(m.stage), m.entry_point ? m.entry_point : "(null)",
-                 static_cast<std::size_t>(m.size_bytes));
-    if (m.spirv != nullptr) {
-      const std::uint32_t* w = reinterpret_cast<const std::uint32_t*>(m.spirv);
-      const std::size_t n = static_cast<std::size_t>(m.size_bytes) / 4u;
-      for (std::size_t i = 0; i < 6 && i < n; ++i) std::fprintf(stderr, " %08X", w[i]);
-      std::fprintf(stderr, " tail=");
-      for (std::size_t i = (n > 4 ? n - 4 : 0); i < n; ++i) std::fprintf(stderr, " %08X", w[i]);
-    }
-    std::fprintf(stderr, "\n");
     VkShaderModule mod = VK_NULL_HANDLE;
     const VkResult r = vkCreateShaderModule(ctx_.device, &smci, nullptr, &mod);
     if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateShaderModule", r));
@@ -1273,5 +1257,3 @@ Status VulkanPipeline::build_compute() {
 }
 
 }  // namespace magicblocks::backend
-
-// WATCHER_PROBE_182532

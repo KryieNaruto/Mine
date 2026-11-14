@@ -34,7 +34,7 @@ VkShaderModule make_module(VkDevice device, const std::uint32_t* code, std::size
     // 失败必须落一行可定位的日志：校验层只会说"pCode 不合法"，
     // 而"哪一份、多长、首尾是什么"才是能直接指向根因的三样东西。
     std::fprintf(stderr,
-                 "t=%lld [vk][SELFTESTPROBE] vkCreateShaderModule(%s) 失败 vkResult=%d words=%zu codeSize=%zu\n"
+                 "t=%lld [vk][selftest] vkCreateShaderModule(%s) 失败 vkResult=%d words=%zu codeSize=%zu\n"
                  "    head:",
                  static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
                      std::chrono::steady_clock::now().time_since_epoch()).count()),
