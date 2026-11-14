@@ -28,6 +28,7 @@
 
 #include "magicblocks/device/result.h"
 #include "magicblocks/device/types.h"
+#include "magicblocks/resources/descriptor.h"
 #include "magicblocks/resources/handles.h"
 
 // IPipelineFactory 用到 device::IRenderDevice&,这里只声明指针/引用,前向声明即可,
@@ -56,6 +57,15 @@ enum class VertexFormat : std::uint8_t {
   UByte4Norm = 4,
   Short2 = 5,
   Short4 = 6,
+  // 单个无符号 32 位整数(R32_UINT)。
+  //
+  // 为规则 I 而加:GLSL 的 gl_VertexIndex / gl_InstanceIndex 在 Slang 里**不能**
+  // 落成 SV_VertexID/SV_InstanceID(会带上 OpCapability DrawParameters,SwiftShader
+  // 直接拒收),也**不能**走 push constant(逐 draw 的容器装不下逐顶点的值)。
+  // 唯一可行的载体是顶点属性,于是把这两个内建名原样注入成顶点输入,类型 uint。
+  // 引擎侧喂一个内容为 0,1,2,… 的 uint32 缓冲即可,格式必须原样是 R32_UINT
+  // (不是归一化,也不是 float —— 类型对不上会让 shader 读到错误的索引值)。
+  UInt = 7,
 };
 
 // VertexFormat → 字节数(布局校验与 stride 计算用)。
@@ -75,12 +85,30 @@ inline u32 vertex_format_size(VertexFormat f) {
       return 4;
     case VertexFormat::Short4:
       return 8;
+    case VertexFormat::UInt:
+      return 4;
   }
   return 0;
 }
 
-// 一个属性。location 与 GLSL 的 layout(location = N) 一一对应,
-// **不允许跳号**(跳号在移动端驱动上是性能陷阱,创建时直接 InvalidArgument)。
+// 一个属性。location 与 GLSL/Slang 的 layout(location = N) 一一对应。
+//
+// ★ location 的唯一硬约束是**不重复**，不是"从 0 起连续"。
+//
+//   历史上这里写过两版更严的规则，都被实测推翻：
+//     v1 "全局必须 0..N-1 密集"   —— 0..3 + 8..14 被判"缺 location=4"；
+//     v2 "同一条绑定内部必须连续" —— 实例流 8..14 内部不连续，同样被拒。
+//   真正的事实是：slangc 对多参数 vertex entry point 按"前面所有参数的
+//   字段数 + 本参数声明值"重排 location（`l3SceneVS(MeshVert v /*0..3*/,
+//   InstAttr i /*源码声明 4..10*/)` → 产物 0..3 加 8..14）。位移量随参数
+//   形状变化，不是常量，所以**任何**手写的连续性规则都会和编译器产出打架。
+//
+//   校验层因此只守两条真不变量：location 不重复（两个属性抢同一个 location
+//   → 驱动只喂其中一个，另一个恒为 0，静默错值）、offset + 宽度不越 stride。
+//   "从哪开始、中间有没有洞"是 shader 的事实，以反射（真实 SPIR-V）为准。
+//
+//   2026-11-14 的"画面全空"事故里，错位正是靠 v1 之外的另一层（手写反射表
+//   说 4..10、SPIR-V 实际 8..14）发生的，症状是零报错。
 struct VertexAttribute {
   u32 location = 0;
   u32 binding = 0;                       // 属于哪个 VertexInputBinding
@@ -105,16 +133,57 @@ struct VertexLayout {
 
 // ---------------------------------------------------------------- 着色器(R6)
 
-// 一份 SPIR-V 字节码(由 GLSL → glslc 内嵌生成,R6;运行期不读文件)。
+// 一份 SPIR-V 字节码(由 slang 编译并内嵌生成,R6;运行期不读文件)。
 struct ShaderModule {
   ShaderStage stage = ShaderStage::Vertex;
   const std::uint8_t* spirv = nullptr;  // 指向引擎内嵌的静态数据,不转移所有权
   std::size_t size_bytes = 0;           // 必须是 4 的倍数(SPIR-V 字对齐)
+  // SPIR-V 里的 OpEntryPoint 名字。
+  //
+  // 为什么这不是个固定常量：GLSL 时代每个 .spv 只有一个 `main`，于是
+  // vkCreateShaderStageCreateInfo::pName 全仓库写死 "main" 也没事。迁到
+  // Slang 的多入口模块后，产物里的入口叫 fullscreenVS / l3SceneFS 这种
+  // **按入口命名的名字**，再传 "main" 会被校验层直接判为
+  // VUID-VkPipelineShaderStageCreateInfo-pName-00707（entry point not found）。
+  //
+  // ★ 默认值必须是 nullptr，**不能**是 "main"。
+  //   曾经为了"不惊动还没迁移的调用点"把默认值留成 "main"，代价是 46 处
+  //   漏填在编译期完全无声 —— 运行期建管线失败，随后在校验层报错之后
+  //   访问违例崩溃（30 个用例 SEGFAULT），而症状看起来像"渲染坏了"。
+  //   改成 nullptr 后，build_graphics 一律 fail-loud，漏填立刻变成
+  //   一条能定位的错误信息。填法见 make_shader_module()。
+  const char* entry_point = nullptr;
 
   bool valid() const {
     return spirv != nullptr && size_bytes >= 4 && (size_bytes % 4) == 0;
   }
 };
+
+// 按"内嵌 SPIR-V 符号名"构造一份 ShaderModule —— **推荐的唯一正确姿势**。
+//
+// 为什么需要它：entry_point 必须等于产物里的 OpEntryPoint 名字，而那个名字
+// 与 symbol 的对应关系只存在于反射表里。让人手写 `m.entry_point = "l3SceneVS"`
+// 等于在 46 个调用点各抄一遍反射表 —— 抄错一个字母就是一整条管线建不起来，
+// 而且症状是崩溃（见 entry_point 字段上的注释）。
+//
+// 用 symbol（如 "kL3SceneVS"）反查，名字错只可能错在 symbol 上，而 symbol
+// 同时决定了取哪段 SPIR-V —— 于是"字节码"和"入口名"天然同源，不会错配。
+//
+// symbol 未登记 → 返回一个 entry_point 仍为 nullptr 的模块。**不做兜底**：
+// 让 build_graphics 的 fail-loud 报出真实原因，而不是悄悄用 "main" 去撞
+// pName-00707。实现里的查表函数是 reflect::entry_point_name_for_symbol()，
+// 这里的声明单独放在下面（避免 pipeline.h 反依赖反射头）。
+const char* shader_entry_point_for_symbol(const char* symbol);
+
+inline ShaderModule make_shader_module(ShaderStage stage, const char* symbol,
+                                       const std::uint8_t* spirv, std::size_t size_bytes) {
+  ShaderModule m;
+  m.stage = stage;
+  m.spirv = spirv;
+  m.size_bytes = size_bytes;
+  m.entry_point = shader_entry_point_for_symbol(symbol);  // nullptr 时 fail-loud
+  return m;
+}
 
 // ---------------------------------------------------------------- 混合 / 深度 / 光栅
 
@@ -248,6 +317,23 @@ struct PipelineDesc {
   //             固定 set=0, binding=0..slots-1。**不做** bindless / 纹理数组 / 多集。
   // 绑定入口是 ICommandList::bind_sampled_texture(texture, sampler, slot)。
   u32 sampled_texture_slots = 0;
+  // 采样纹理槽的**形状表**(2026-11-12,PBR/IBL 需要 1 立方体 + 2 张 2D + LUT)。
+  //
+  // 与上面的 x1 通路是严格增量关系(详见 resources/descriptor.h):
+  //   * 空表(默认)→ 行为与今天逐字节相同,既有 golden 不受影响;
+  //   * 非空   → 建 1 个 descriptor set(set=0),binding 取表里的值,
+  //              绑定时**必须**用 ICommandList::bind_sampled_texture_at();
+  //   * 与 sampled_texture_slots 同时非空 → 创建管线时 InvalidArgument。
+  std::vector<DescriptorSlot> descriptorSlots;
+  // 该管线是否走 x1 那条"set=0 / binding=0..n-1"的老通路。
+  bool uses_legacy_texture_slots() const {
+    return sampled_texture_slots > 0 && descriptorSlots.empty();
+  }
+  // 该管线总共声明了几项采样纹理(两条通路之和;0 = 不建描述符集)。
+  u32 declared_texture_slots() const {
+    return descriptorSlots.empty() ? sampled_texture_slots
+                                   : static_cast<u32>(descriptorSlots.size());
+  }
   // 目标附件形状(G8,2026-11-11)。由调用方按"管线将被录进哪个目标"填;
   // L3 的 IShaderLibrary 会把它原样透传给按形状派生的后端入口。
   // 默认值 = 不带深度的 RGBA8 单采样 ⇒ 既有行为零变化。
@@ -331,8 +417,49 @@ class IPipeline {
   virtual u32 descriptor_set_count() const = 0;
   // 该管线声明了多少个可采样纹理槽(0 = 未声明,任何 bind_sampled_texture 都会被拒)。
   virtual u32 sampled_texture_slots() const = 0;
+
+  // 该管线的**槽位总数**:按 binding 号寻址时可接受的最大 binding + 1。
+  //
+  // 与 sampled_texture_slots() 的区别是"两种声明方式合起来算":
+  //   - 旧模型(descriptorSlots 为空):就是 sampled_texture_slots();
+  //   - 命名槽位表(descriptorSlots 非空):就是表里声明的槽位数 ——
+  //     此时 sampled_texture_slots 必须为 0(两者同时非空是非法组合),
+  //     所以不能拿它当上限,否则命名表里的 binding 全被判越界。
+  //
+  // 存在的理由:bind_sampled_cube / bind_sampled_texture_at / descriptor_slot_kind
+  // 都要先做一次"binding 越界了吗"的判定,而它们不该各自展开一遍上面这套规则 ——
+  // 三处各写一遍迟早会有一处漏掉命名表分支(表现为"绑上了却没生效")。
+  // 默认实现按上面两条规则从 desc() 推出来 —— 这样任何自定义 IPipeline
+  // (测试替身、用户的实现)不写它就是正确行为,不会因为漏覆写而把命名表判越界。
+  virtual u32 declared_texture_slots() const {
+    const PipelineDesc& d = desc();
+    return d.descriptorSlots.empty() ? d.sampled_texture_slots
+                                     : static_cast<u32>(d.descriptorSlots.size());
+  }
   // 实际生效的 push constant 字节数(<= desc().push_constant_bytes)。
   virtual u32 push_constant_bytes() const = 0;
+
+  // 本管线**真正声明了** push constant 块的阶段位掩码(Vertex=0x1 / Fragment=0x10)。
+  //
+  // 为什么它是管线级概念:push constant range 按管线一份,但各阶段可以只声明自己那段。
+  // l3SceneVS=128 / l3SceneFS=0 是合法的一对 —— FS 根本没声明块。
+  // 提交 push_constants() 时若无条件带上 FRAGMENT 位,校验层会逐帧报
+  // VUID-vkCmdPushConstants-offset-01795(实测 54 次),而画面其实是对的:
+  // 驱动没崩、结果正确,只是规范层面"你声称推给了没声明它的阶段"。
+  //
+  // 默认实现保守返回"两个阶段都给",即保持旧行为 —— 这样任何自定义 IPipeline
+  // (测试替身、用户的实现)不写它也不会突然少收 push constant。
+  // Vulkan backend 覆写它,按反射算出的真实声明返回。
+  //
+  // 注意:本函数**不返回 0**。Vulkan 的 VkPushConstantRange::stageFlags 不允许为 0
+  // (VUID-VkPushConstantRange-stageFlags-requiredbitmask),返回 0 会让
+  // vkCreatePipelineLayout 直接失败。表达"没有 push constant"要靠
+  // push_constant_bytes() == 0,而不是靠这里返回 0。
+  virtual u32 push_constant_stage_mask() const {
+    constexpr u32 kStageVertex = 0x1u;
+    constexpr u32 kStageFragment = 0x10u;
+    return kStageVertex | kStageFragment;
+  }
 
   // 管线内部缓存句柄(供 backend 侧命令流快照;公共层不解释它)。
   virtual u64 hash() const = 0;

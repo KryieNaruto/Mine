@@ -360,19 +360,24 @@ Status OffscreenTarget::readback_rgba8(std::uint8_t* out, std::size_t size_bytes
 
   // Host 页 MAPPED 常驻(spec §6.2-7):无需 vkMapMemory,直接读指针。
   //
-  // 行序必须**逐行翻转**:vkCmdCopyImageToBuffer 写到 buffer 里时,区域的
-  // origin 在图像左下角,产出的第 0 行是图像**底部**行;而
-  // IRenderTarget::readback_rgba8 的契约是"行序自左上角"(PNG/CLI 一致)。
-  // 实测(SwiftShader):不翻行时整幅图上下颠倒,实例 0 的纯红标定点会跑到
-  // 左下角,(40,30) 与 (40,210) 恰好互换 —— golden 的结构化断言会抓住它。
+  // 【2026-11-14 修正：这里**不能**翻行】
+  //
+  // 旧版本在这里逐行翻转，理由是「vkCmdCopyImageToBuffer 的区域 origin 在图像
+  // 左下角，产出第 0 行是图像底部行」。**这个前提是错的**：Vulkan 的图像坐标系
+  // origin 在**左上角**（与 D3D/Metal 一致，只有 OpenGL 才在左下角），
+  // vkCmdCopyImageToBuffer 复制出的第 0 行就是图像的**顶部行**，与
+  // IRenderTarget::readback_rgba8 的"行序自左上角"契约本来就一致。
+  //
+  // 后果是真 bug：L3 的 make_perspective 已经把"世界 +y 向上"翻成"NDC +y 向下"
+  // （见 primitives/types.cpp 的 Y 轴约定），再多翻这一次等于**翻转两次**，
+  // 画面上下颠倒。实测证据：StackRender 单格立方体在 CPU 侧复算的中心是
+  // (160, 137)，GPU 读回却在 (159, 102) —— 而 240-137 = 103，正是上下颠倒。
+  // 这类错不报任何 vk-ERROR，只有像素断言能抓。
   Status out_status = Status::Ok_();
   if (mapped != nullptr) {
     const std::size_t row = static_cast<std::size_t>(desc_.extent.width) * 4u;
-    const auto* src = static_cast<const std::uint8_t*>(mapped);
     const std::size_t rows = desc_.extent.height;
-    for (std::size_t y = 0; y < rows; ++y) {
-      std::memcpy(out + y * row, src + (rows - 1 - y) * row, row);
-    }
+    std::memcpy(out, mapped, row * rows);
   } else {
     out_status = Status::InitFailed("readback: 读回页未建立 CPU 映射");
   }

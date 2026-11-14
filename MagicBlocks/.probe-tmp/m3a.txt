@@ -1,0 +1,67 @@
+; SPIR-V
+; Version: 1.5
+; Generator: Khronos Slang Compiler; 0
+; Bound: 48
+; Schema: 0
+               OpCapability Shader
+               OpExtension "SPV_KHR_storage_buffer_storage_class"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %t3 "main" %pc %gOut
+               OpExecutionMode %t3 LocalSize 1 1 1
+               OpSource Slang 1
+               OpName %PC_std430 "PC_std430"
+               OpMemberName %PC_std430 0 "A"
+               OpMemberName %PC_std430 1 "B"
+               OpName %pc "pc"
+               OpName %RWStructuredBuffer "RWStructuredBuffer"
+               OpMemberName %RWStructuredBuffer 0 "__member0"
+               OpName %gOut "gOut"
+               OpName %t3 "t3"
+               OpDecorate %PC_std430 Block
+               OpMemberDecorate %PC_std430 0 Offset 0
+               OpMemberDecorate %PC_std430 0 ColMajor
+               OpMemberDecorate %PC_std430 0 MatrixStride 16
+               OpMemberDecorate %PC_std430 1 Offset 64
+               OpMemberDecorate %PC_std430 1 ColMajor
+               OpMemberDecorate %PC_std430 1 MatrixStride 16
+               OpDecorate %_ptr_StorageBuffer_v4float ArrayStride 16
+               OpDecorate %_runtimearr_v4float ArrayStride 16
+               OpDecorate %RWStructuredBuffer Block
+               OpMemberDecorate %RWStructuredBuffer 0 Offset 0
+               OpDecorate %gOut Binding 0
+               OpDecorate %gOut DescriptorSet 0
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+%mat4v4float = OpTypeMatrix %v4float 4
+    %float_1 = OpConstant %float 1
+    %float_0 = OpConstant %float 0
+    %float_6 = OpConstant %float 6
+    %v3float = OpTypeVector %float 3
+  %PC_std430 = OpTypeStruct %mat4v4float %mat4v4float
+%_ptr_PushConstant_PC_std430 = OpTypePointer PushConstant %PC_std430
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+%_ptr_PushConstant_mat4v4float = OpTypePointer PushConstant %mat4v4float
+%_ptr_StorageBuffer_v4float = OpTypePointer StorageBuffer %v4float
+%_runtimearr_v4float = OpTypeRuntimeArray %v4float
+%RWStructuredBuffer = OpTypeStruct %_runtimearr_v4float
+%_ptr_StorageBuffer_RWStructuredBuffer = OpTypePointer StorageBuffer %RWStructuredBuffer
+         %pc = OpVariable %_ptr_PushConstant_PC_std430 PushConstant
+       %gOut = OpVariable %_ptr_StorageBuffer_RWStructuredBuffer StorageBuffer
+         %44 = OpConstantComposite %v3float %float_0 %float_0 %float_1
+    %float_8 = OpConstant %float 8
+   %float_10 = OpConstant %float 10
+         %47 = OpConstantComposite %v4float %float_6 %float_8 %float_10 %float_1
+         %t3 = OpFunction %void None %3
+          %4 = OpLabel
+         %31 = OpAccessChain %_ptr_PushConstant_mat4v4float %pc %int_0
+         %32 = OpLoad %mat4v4float %31
+         %33 = OpMatrixTimesVector %v4float %32 %47
+         %35 = OpAccessChain %_ptr_StorageBuffer_v4float %gOut %int_0 %int_0
+         %40 = OpCompositeConstruct %v4float %44 %float_0
+         %41 = OpFAdd %v4float %33 %40
+               OpStore %35 %41
+               OpReturn
+               OpFunctionEnd

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "MagicBlocks 资源清单: 只记录路径/字节数/sha256, 二进制不入 git. 用 tools/fetch-assets.ps1 从 RayTracing res 复制并校验.",
+  "note": "MagicBlocks 资源清单: 只记录路径/字节数/sha256, 二进制不入 git. 用 tools/fetch-assets.ps1 从 RayTracing res 复制并校验. cubeMap/* 为 512px 降采样版(原 1024px 每场景 24MB, 打包太重).",
   "source_root": "E:\\workspace\\myspace\\RayTracing\\_install\\bin\\res",
   "files": [
     {
@@ -27,6 +27,126 @@
       "path": "models/teapot.obj",
       "bytes": 463325,
       "sha256": "3408e026bbb23740d9c973510144a1194103b9e8f11ea90e14213b796046a2dd"
+    },
+    {
+      "path": "cubeMap/ladybrand_heritage_house_1k_back.png",
+      "bytes": 290762,
+      "sha256": "6ad1152e4d743ce26db5289f8c56bb58a03b0ec84e2b19aa32624eae966a5a99"
+    },
+    {
+      "path": "cubeMap/ladybrand_heritage_house_1k_bottom.png",
+      "bytes": 332389,
+      "sha256": "fabcbf05a27290a1bfdcfcd069094412ab109edcf3e63f0a2d2bc10714ac1096"
+    },
+    {
+      "path": "cubeMap/ladybrand_heritage_house_1k_front.png",
+      "bytes": 221099,
+      "sha256": "c782a4c44a46852136791c81a1404809151b50aa66e20a9810251898034d4c64"
+    },
+    {
+      "path": "cubeMap/ladybrand_heritage_house_1k_left.png",
+      "bytes": 223517,
+      "sha256": "61f47de33a9a71df0d4cad6e06a4315987ebb09f17b89bbd4c33fa754dd1c963"
+    },
+    {
+      "path": "cubeMap/ladybrand_heritage_house_1k_right.png",
+      "bytes": 273015,
+      "sha256": "6e7148389df7604ea7c2770a557533d694835ccc9d20bf6cd81c5ec44b3f45ff"
+    },
+    {
+      "path": "cubeMap/ladybrand_heritage_house_1k_top.png",
+      "bytes": 18259,
+      "sha256": "54f4020673366a22f04a1695677e1ad192083940a037e35df67f1868e54105ee"
+    },
+    {
+      "path": "cubeMap/qwantani_dusk_2_puresky_1k_back.png",
+      "bytes": 81384,
+      "sha256": "00b55777e181c4b0f93da0fd47722ae6a5eacffd3cbbc57e9868762cca636216"
+    },
+    {
+      "path": "cubeMap/qwantani_dusk_2_puresky_1k_bottom.png",
+      "bytes": 61480,
+      "sha256": "c877998dc09437044d56b298939aee8c351a97ea6b3abb2e9e74bf2ac4100521"
+    },
+    {
+      "path": "cubeMap/qwantani_dusk_2_puresky_1k_front.png",
+      "bytes": 50302,
+      "sha256": "0036a0206334e6634eba3665b22213b467f40c6927dca6264b714ea64750e124"
+    },
+    {
+      "path": "cubeMap/qwantani_dusk_2_puresky_1k_left.png",
+      "bytes": 81356,
+      "sha256": "76bb502a098afe98191b721aeae2474a1e8abb4277beb533d4a1c2bbb00dbc42"
+    },
+    {
+      "path": "cubeMap/qwantani_dusk_2_puresky_1k_right.png",
+      "bytes": 32576,
+      "sha256": "0aa00178ff6d2197e68da75eb76bfe4583b2f51d591e357093c27044a971acc7"
+    },
+    {
+      "path": "cubeMap/qwantani_dusk_2_puresky_1k_top.png",
+      "bytes": 79877,
+      "sha256": "1c378a1616b2381df30692a5ff6de5ceb0f527a75edccb0a3596d659c7617783"
+    },
+    {
+      "path": "cubeMap/river_alcove_1k_back.png",
+      "bytes": 328628,
+      "sha256": "02d9632cd70be927f72a4c9cd397442b8092deeaef7aeda012a9044374f62ecc"
+    },
+    {
+      "path": "cubeMap/river_alcove_1k_bottom.png",
+      "bytes": 439271,
+      "sha256": "f02059a748bfc481b7752cd6ff0407d7f82b90e7eaed339ff9f42cb3f48113e6"
+    },
+    {
+      "path": "cubeMap/river_alcove_1k_front.png",
+      "bytes": 322372,
+      "sha256": "34b60d2d6db7ad7522ff9da01a3cf0c8f52433d2ab37fac80df00ec1a3911b09"
+    },
+    {
+      "path": "cubeMap/river_alcove_1k_left.png",
+      "bytes": 364213,
+      "sha256": "ae2dd0c09c07791ba04e3a2e2398bf91afdbc9a8b37d2e7787522e17809ef395"
+    },
+    {
+      "path": "cubeMap/river_alcove_1k_right.png",
+      "bytes": 308978,
+      "sha256": "07409489c3799528dc0c61508c24d1329f1fa0345f3fddca3d6610ce4afa5340"
+    },
+    {
+      "path": "cubeMap/river_alcove_1k_top.png",
+      "bytes": 364307,
+      "sha256": "8a13a66d8c12cc2fae00610153ba31865c55f02d11e9be2b84b70e1d43789eb1"
+    },
+    {
+      "path": "cubeMap/tiber_2_1k_back.png",
+      "bytes": 315275,
+      "sha256": "81a68b0a6ca6e82c1a25936219cda5005f83b5db1ab09b8879cc6e61c56ac0e6"
+    },
+    {
+      "path": "cubeMap/tiber_2_1k_bottom.png",
+      "bytes": 434515,
+      "sha256": "2061e16d064ebe55711271d2319102c291e735065b6189bcf396faf58cec2c18"
+    },
+    {
+      "path": "cubeMap/tiber_2_1k_front.png",
+      "bytes": 323780,
+      "sha256": "fcfc504631f68abf1ae98244c85d52081488f48396a984b7dea4cd66c7a28011"
+    },
+    {
+      "path": "cubeMap/tiber_2_1k_left.png",
+      "bytes": 341266,
+      "sha256": "732d918b3ed573e4447f0617a33cc6d0b422256e6b0c4b5d58342cf1902fb675"
+    },
+    {
+      "path": "cubeMap/tiber_2_1k_right.png",
+      "bytes": 258030,
+      "sha256": "94a8e3f0e339893326ad7a9e7df6b6fe1c39774a8a50fbf528caf0058a8a5be8"
+    },
+    {
+      "path": "cubeMap/tiber_2_1k_top.png",
+      "bytes": 345486,
+      "sha256": "d8f78a795789a98165c8205ad8fbf238f4a804aa1d290342a805ceff762e1eaf"
     }
   ]
 }

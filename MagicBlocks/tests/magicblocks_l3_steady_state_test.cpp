@@ -26,6 +26,7 @@
 // 它在测试内部故意每帧 create_buffer，断言"计数确实涨了"，从而证明判据本身有判别力
 // （真正的变异实验在实现里做过一次并已恢复，见交付文档）。
 #include <gtest/gtest.h>
+#include "magicblocks/resources/shader_reflection.h"
 
 #include <cstdint>
 #include <cstring>
@@ -91,29 +92,41 @@ res::PipelineDesc instanced_pipeline_desc(dev::u32 samples) {
     a.offset = off;
     d.vertexLayout.attributes.push_back(a);
   };
+  // 顶点流 0：与 l3SceneVS 反射的 4 条逐顶点输入一一对应。
   attr(0, 0, res::VertexFormat::Float3, 0);
   attr(1, 0, res::VertexFormat::Float3, 16);
   attr(2, 0, res::VertexFormat::UByte4Norm, 32);
   attr(3, 0, res::VertexFormat::Float2, 36);
-  attr(4, 1, res::VertexFormat::Float4, 0);
-  attr(5, 1, res::VertexFormat::Float4, 16);
-  attr(6, 1, res::VertexFormat::Float4, 32);
-  attr(7, 1, res::VertexFormat::Float4, 48);
-  attr(8, 1, res::VertexFormat::Float4, 64);
-  attr(9, 1, res::VertexFormat::Float4, 80);
-  attr(10, 1, res::VertexFormat::Float4, 96);
+  // 顶点流 1：l3SceneVS 每实例 7 条输入，Location **8..14**。
+  //
+  // 这里必须逐条写全 7 条。少写任何一条，管线创建时验证层会报
+  //   pVertexInputState->pVertexAttributeDescriptions does not have a Location N,
+  //   but [VK_SHADER_STAGE_VERTEX_BIT] has [Input variable, Location N, "i.inModel3"...]
+  // 并让整条管线 fail-loud 返回错误、后续绘制全部不产出像素 —— 表现为"稳态零分配"
+  // 这类用例在暖机阶段就 Assert 失败，报错却指向缓冲分配，很容易误判成分配器 bug。
+  // 偏移来自 InstanceAttribs 的 112 字节布局：模型矩阵 4×16B + 基础色 16B +
+  // 材质 2×16B，正好铺满 112 字节。
+  attr(8, 1, res::VertexFormat::Float4, 0);    // inModel0
+  attr(9, 1, res::VertexFormat::Float4, 16);   // inModel1
+  attr(10, 1, res::VertexFormat::Float4, 32);  // inModel2
+  attr(11, 1, res::VertexFormat::Float4, 48);  // inModel3
+  attr(12, 1, res::VertexFormat::Float4, 64);  // inBaseColor
+  attr(13, 1, res::VertexFormat::Float4, 80);  // inMaterial
+  attr(14, 1, res::VertexFormat::Float4, 96);  // inMaterial2
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneVert);
-    m.size_bytes = magicblocks::shaders::kL3_sceneVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneVS);
+    m.size_bytes = magicblocks::shaders::kL3SceneVSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneFrag);
-    m.size_bytes = magicblocks::shaders::kL3_sceneFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneFS);
+    m.size_bytes = magicblocks::shaders::kL3SceneFSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneFS");
     d.stages.push_back(m);
   }
   d.blend.enabled = true;
@@ -317,7 +330,15 @@ dev::Status run_one_frame(dev::IRenderDevice& device, FrameRig* rig) {
   // （不会额外产生 pipeline switch，因为驱动侧相同句柄）。
   s = cmd->bind_pipeline(rig->pipeline.get(), 0x5354'4541'4459ull);
   if (!s.ok()) return s;
-  s = cmd->push_constants(0x1u | 0x10u, 0, sizeof(pc), &pc);
+  // 阶段位**必须**从管线实际声明里取，不能手敲 `VERTEX|FRAGMENT`。
+  //
+  // l3SceneFS 不声明 push constant 块（push_size = 0），把 FRAGMENT 位一起推上去会被
+  // 录制期校验 fail-loud 拒绝：
+  //   "请求的阶段 0x11 超出了当前管线声明的 push stage 0x01"
+  // 本用例用的是 kL3SceneVS(128B, VERTEX) + kL3SceneFS(0B)——所以正确阶段位恰好是 0x01。
+  // 这条校验是对的：向一个没有 push 块的阶段推常量，在 Vulkan 上是 UB。
+  const dev::u32 push_stage = cmd->push_constant_stage_mask();
+  s = cmd->push_constants(push_stage, 0, sizeof(pc), &pc);
   if (!s.ok()) return s;
 
   s = rig->renderer->draw_mesh_instanced(*cmd, 0x5354'4541'4459ull, rig->mesh.get(),

@@ -375,6 +375,198 @@ selftest 43/43 通过，真实 L3 代码 32 文件无误报。
 | T8 | `IBlockSet` 无 `grid()` 访问器 | 需显式传递：`attach(set, grid)` / `replay(stream, set, grid)` |
 | T9 | `magicblocks-l3-cli` 无 CTest 注册条目 | CLI 行为只靠独立用例覆盖，不进 ctest 矩阵 |
 
+# 材质面板 / 天空盒 / 移动端 PBR 交付记录
+
+> 交付日期：2026-11-13　　溯源：L0（设备）→ L1（资源：命名描述符槽）→
+> L2（场景）→ L3（IBL 预计算 + 材质预设）→ 壳层（SceneRenderer + JNI + Compose）
+
+## 总览
+
+| 阶段 | 内容 | 新增用例 |
+|---|---|---|
+| L1 | `PipelineDesc::descriptorSlots`：一张表描述**每个 binding** 的 `DescriptorKind`（`Texture2D` / `Cube`），与旧 X1 的 `sampled_texture_slots` 互斥 | 17 |
+| L3 | `primitives/ibl.{h,cpp}`：辐照度卷积 / 镜面预滤波 / BRDF LUT 三张表的**纯 CPU** 预计算 | 26 |
+| L3 | `primitives/material_presets.{h,cpp}`：16 个命名 PBR 预设 + 7 个参数的范围/读写/校验/序列化 | 30 |
+| 着色器 | `shaders/pbr_scene.{vert,frag}`：GGX / Smith / Schlick + IBL（LearnOpenGL PBR 口径） | — |
+| 壳层 | `SceneRenderer` 材质切换 + 参数 + 天空盒 + IBL 资源，JNI 暴露，Compose 右侧面板 | 24 |
+| L1 | 上传队列：设备页上传必须归还暂存子块（`vulkan_buffer.cpp`） | +1 |
+
+**测试基线：740/740 用例全绿（98 个 suite）**，门禁 15/15 通过
+（G1 / G3 / G4 / G7 / G8 / 依赖回归 / 脚本自测 / UIG1 / UIG2）。
+
+## 为什么这样切（三个决定都留了替代方案）
+
+### 1. 材质参数走**逐实例顶点属性**，不走 push constant
+
+`PrPushConstants` 只有 96 B（`view_proj[16] + viewport[4] + misc[4]`），
+装得下"当前这一个材质"，装不下"同一帧多个材质"：走 push constant 的话
+**换一个材质 = 一次 push + 一次 draw**，材质数直接等于 drawcall 数。
+
+改成 `primitives::InstanceAttribs`（112 B：`model[16] + base_color[4] +
+emissive[3] + roughness + metallic + pad[3]`）后，同一 draw 里可以有任意多材质，
+**drawcall 数不随材质数增长**。这也是 `material.h` 设计表里算过的那笔账。
+
+### 2. 天空盒的 IBL 资源从 **PNG 在 CPU 上算**，不用 GPU 生成
+
+`ICubeMap` 有两个硬限制：`mipLevels = 1` 写死、**没有 readback**。
+所以"先上 GPU 算卷积再读回来"这条路走不通（没有回读），
+"用 mip 链做粗糙度"也走不通（没有 mip）。
+最终选 CPU 预计算：读 8 位 PNG → sRGB 解码成线性 → 积分 → gamma 1/2.2 编码 → 上传。
+
+- 采样序列用 **Hammersley**（纯解析，不用随机数）→ 两次生成逐字节相同，像素回归可测；
+- 预滤波的每一级粗糙度**各上传成一张独立立方体**（因为没有 mip 链）；
+- 全链路 RGBA8：移动端带宽是首要约束，RGBA16F 的收益抵不了翻倍的带宽。
+
+### 3. `DescriptorKind` 只有两种，物理上是同一种 Vulkan 类型
+
+`Texture2D` 与 `Cube` 都是 `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`，
+差别只有 **`VkImageView` 的类型**和采样器是否 cube 兼容。
+L1 只暴露这一个区分（`descriptor_slot_kind()`），让壳层没法拿立方体贴图去喂 2D 采样。
+
+## 交付物清单
+
+### 新增公共面
+
+| 文件 | 内容 |
+|---|---|
+| `include/magicblocks/resources/descriptor.h` | `DescriptorKind` / `DescriptorSlot{binding,kind,stage_mask}` / `kMaxDescriptorSlotsPerSet=8` / `validate_descriptor_slots()` / `find_descriptor_slot()` |
+| `include/magicblocks/primitives/ibl.h` | `IblConfig` / `IblEnvironment` / `make_environment()` / `build_ibl_maps()` / `upload_ibl_cube()` / `upload_ibl_texture()` |
+| `include/magicblocks/primitives/material_presets.h` | `MaterialPreset{id,name,name_en,desc}` / 16 个稳定 id / `MaterialParamId`(7) / `material_param_range/get/set/name_zh/name_en` / `validate_material_params(desc)` / 单行序列化 |
+
+### 着色器（`shaders/`）
+
+- `pbr_scene.vert`：48 B 顶点（`pos3+pad / nrm3+pad / RGBA8 + uv2 + pad`）+ 112 B 实例属性
+- `pbr_scene.frag`：`distribution_ggx` / `geometry_smith` / `fresnel_schlick`，
+  IBL 用 `k = (roughness + 1)² / 8` 在预滤波立方体的各级之间插值，
+  绑定 **7 个槽位**：`uIrradiance`(0, samplerCube) /
+  `uPrefiltered[5]`(1..5, 各一个 samplerCube，每级粗糙度一张) /
+  `uBrdfLut`(6, sampler2D)
+
+  `ICubeMap` 没有 mip 链（`mipLevels = 1` 写死），所以"5 级预滤波"只能展开成
+  5 个独立 binding；片元里用 `select = roughness * (levels - 1)` 在相邻两级间
+  `mix`，等价于桌面版的 trilinear mip 过滤。
+
+  **不要在这里再写 `pow(color, 1/2.2)`**：SurfaceView 的交换链本身就是 sRGB
+  合成，其他着色器（`cube.frag` / `l3_scene.frag`）都直接写线性值。多编一次
+  会让整个 PBR 画面发白 —— 早期症状是"白漆预设渲染成一片暗黄"。
+
+### 壳层（`src/android/`）
+
+| 位置 | 能力 |
+|---|---|
+| `scene_renderer.h/.cpp` | `set_material_preset` / `set_material` / `set_material_param` / `set_env_intensity`(0..4 钳) / `set_exposure`(0.1..8 钳) / `set_sky_box` / `clear_sky_box` / `list_sky_boxes`；`PbrPushConstants`(96 B，`static_assert`)；不透明/透明两条 PBR 管线 |
+| `jni_bridge.cpp` | 13 个新 JNI 入口；`shader_recipe_name()` 把 `ShaderKey::name_hash` 反查成可读名字（**本该由 `shader_names` 提供，那里只有正向哈希**） |
+| `MbRenderer.kt` | `MaterialParam` / `MaterialPresetInfo` / `SkyBoxCatalog`（平铺文件的六面完整性判定 + `.stamp` 缓存） |
+| `EngineSurfaceView.kt` | 12 个转发方法 + `onEngineAttached` 回调 |
+| `MainActivity.kt` | `MaterialSection`（预设两列 + 5 个滑条）/ `SkySection`（无天空盒 + 场景列表 + 环境亮度 + 曝光）/ `ParamSlider`（拖动不提交、松手才提交） |
+
+### 资源（`assets/`）
+
+`assets.lock.json` 新增 24 条 `cubeMap/*.png`（4 个场景 × 6 面），
+`tools/fetch-assets.ps1` 新增 `Invoke-CubeMapDownsample`：源图 1024² → 打包 512²
+（`System.Drawing` 双三次，不引入 Python 依赖）。
+APK 里天空盒 24 面共 5.62 MB。
+
+## 本轮踩的坑
+
+### K. 资源真值住在 `assets/` 而不是 `assets/res/`
+
+Gradle 的 `sourceSets.main.assets.srcDirs += file('../../assets')` 指的是
+**`MagicBlocks/assets/`** 这个目录本身。资源误放到 `android/app/src/main/assets/`
+时构建照样成功，但 APK 里一个 `.obj` / `.png` 都没有 —— 直到真机上"模型列表是空的"才发现。
+`checkPresetModels` 任务会在 `assets/res/models` 下没有 `.obj` 时直接让构建失败。
+
+### L. 平铺目录，不是每场景一个子目录
+
+`res/cubeMap/` 下是 **平铺** 的 `<场景名>_right.png` / `_left` / `_top` / `_bottom` /
+`_front` / `_back`。`list_sky_boxes()` 靠**反推基名**把六面聚成一个场景，
+只保留六面齐全的基名 —— 少一面就整个场景不进列表（而不是加载到一半报错）。
+
+### M. 打小图之后，按 1024 写死的用例变红
+
+`Sky.RealAssets_CubeMapLoadsAndRenders` 里断言 `extent.width == 1024`、
+`total_bytes == 1024²×4×6`。资源降采样到 512 之后这三条断言全红，而**功能完全正常**。
+教训与 L4 坑 E 同源：**断言要钉不变量，不要钉具体数值**。
+改为断言"六面同尺寸、边长为 2 的幂、字节数 = 边长²×RGBA8×6、整图占一页"。
+
+### N. `ninja` 的依赖扫描是关的（`#deps 0`）
+
+改头文件不会触发重编，二进制里新旧 ABI 混用 → `bad allocation` / `0xc0000005`
+这类随机崩溃。**改头文件后必须 `ninja -t clean` + 全量重建**，
+且重建要用**不带 target 的 `ninja`**（带 target 会漏掉 CLI，`gtest_discover_tests`
+的进程内用例随之成批假失败）。
+
+**症状不一定是崩溃，这是本坑最容易误判的地方。** 如果改的是
+**struct 布局**（加字段 / 换字段顺序），而非加虚函数，那么新旧 TU 对同一
+struct 的字段偏移理解不同，**不会崩**，而是把相邻字段的数据读成别的字段。
+2026-11-13 给 `resources::DescriptorSlot` 的**首位**插入 `u32 set` 之后，
+`vulkan_pipeline.cpp.obj` 留在旧布局上，`stage_mask` 读出来的是一片指针值：
+
+```
+vkCreateDescriptorSetLayout(): pCreateInfos[0].pBindings[0].descriptorCount is 1
+  but stageFlags is invalid (0x9c3dbc01).
+```
+
+`0x9c3dbc01` 看起来像"某个逻辑把 stage 位算错了"，实际上是把 `kind`（枚举值
+`1`）、`set`（`0`）、以及后面相邻对象的内容拼起来当成了 `stageFlags`。
+**判据**：出现"某个字段值是一串完全不像该字段类型的怪数"时，第一反应应该是
+布局不一致，而不是去读那个字段的业务逻辑。
+
+**部分修复比不修复更糟。** 当时只手动删了 `vulkan_pipeline.cpp.obj` 一个文件
+重编，其余 124 个 obj 仍是旧布局 —— 结果测试从 7 个失败涨到 38 个：原来"所有
+TU 一致地旧"是自洽的（虽然布局不是设计意图，但至少全程序口径统一），
+把其中一个改新就制造了分裂。所以：
+
+- **要么全量重建，要么一个都别动**；不要"先把报错这个文件编一下试试"；
+- 判断有没有残留：`Get-ChildItem -Recurse -Include *.obj | Where-Object
+  { $_.LastWriteTime -lt <改头文件的时间> }`，**非 0 就说明必须清**；
+- 链接期还可能撞上 `LNK1104: 无法打开文件 <exe>`：本机同时装了腾讯电脑管家
+  与 Windows Defender，都会在**原地覆盖** exe 时短暂锁住它（此时文件仍可
+  独占打开、可改名，只有覆盖被拦）。把旧 exe 改名挪走再链接即可绕过，
+  不需要去查"哪个进程占了它"。
+
+## 设备侧验证（真机 MDP1221 已通过）
+
+最初的首帧 `present_current()` SIGSEGV 已定位并解决：`adb logcat` 显示
+`BLASTBufferQueue ... acquireNextBufferLocked: Failed to acquire a buffer,
+err=NO_BUFFER_AVAILABLE` 每 ~16 ms 刷一次 —— 是系统侧生产/消费状态坏掉，
+`QueuePresentKHR` 撞上无效 fence，不是引擎的守卫代码写错。
+配合 `stopRenderThread()` 的 `join(5000)` + 超时保留引用、以及
+"`surfaceChanged` 尺寸未变就不重建"，现在连续跑数万帧稳定。
+
+真机实测（2160×1440，MSAA 4x，54–60 fps）：
+
+```
+材质预设 16 个
+预设模型 5 个: bunny, cube, panel, sphere, teapot
+背景 4 个: [ladybrand_heritage_house_1k, qwantani_dusk_2_puresky_1k,
+            river_alcove_1k, tiber_2_1k]
+IBL 预计算: 辐照度 596.6ms | 预滤波 8751.8ms | BRDF LUT 37396.9ms = 46745.4ms
+天空盒 -> ladybrand_heritage_house_1k
+```
+
+### 本轮真机暴露（并已修复）的三个 bug
+
+真机最有价值的地方是：这三个 bug 在宿主侧**全都测不出来**，因为它们在
+"窗口系统 / 驱动 / 帧循环"这一层，只有真正上屏才会显形。
+
+| # | 症状 | 根因 | 修复 |
+|---|---|---|---|
+| 1 | 选天空盒后画面**停在原来那帧不动**，日志里完全没有天空盒字样 | `model_pipeline_desc` 只填了 location 0/1/2，PBR 的实例属性从 4 开始 → **location 3 空缺**。L1 的"不允许跳号"校验拒绝整条 PBR 管线，`pbr_ready()` 恒假 | `model_pipeline_desc` 补上 location 3 = `uv`(float2, offset 36) —— 与 L3 的 `mesh_vertex_layout()` 逐项对齐（它本来就有 uv） |
+| 2 | 选天空盒后每帧报 `管线不带深度附件，但当前 pass 有深度附件` | `SkyPass::prepare` 只把 `target_shape.samples` 抄进 `PipelineDesc`，漏了 `has_depth` —— `pd.attachment` 停在"无深度"默认值 | 把 `target_shape` 的 `color_format` / `has_depth` / `samples` **逐项**写进 `pd.attachment` |
+| 3 | 跑约 4400 帧后每帧报 `staging 分配失败: 内存不足 ... 请先 reserve_pages()`，画面冻住 | `VulkanBuffer::flush_pending` 的**设备页分支**忘了归还暂存子块（可映射分支归还了）。每帧上传吃一个 64 KiB 槽位 | 补上归还循环；另加 `pbr_instance_dirty_`，材质没变就**不重复上传** |
+
+第 3 条尤其值得记：`IMemoryAllocator` 按设计**不会自己**调 VMA 要页
+（`reserve_pages()` 是调用方的责任），所以"漏归还"不会立刻报错，而是攒满
+8 MB 的 Host 页之后才开始每帧失败 —— 症状是"跑一会儿就冻住"，很难联想到这里。
+
+三条都补了回归用例（见下），其中 #3 是先用"临时回退修复"确认过用例会红
+（Staging 桶 64 KiB → 2.6 MB 线性增长）再恢复的。
+
+- `SceneRendererPipelines.VertexLocationsAreContiguousFromZero`（#1）
+- `Sky.PrepareForwardsDepthAttachmentToPipeline`（#2）
+- `Upload.DevicePageUploadReturnsStagingSlots`（#3）
+
 ## 环境级事故记录
 
 - **`3b06df0` 分支本身不可构建**：该提交在 `CMakeLists.txt:431` 注册了

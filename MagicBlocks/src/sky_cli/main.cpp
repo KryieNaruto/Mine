@@ -28,6 +28,7 @@
 #include "magicblocks/resources/command.h"
 #include "magicblocks/resources/memory.h"
 #include "magicblocks/resources/pipeline.h"
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
 
 namespace dev = magicblocks::device;
@@ -262,13 +263,15 @@ res::PipelineDesc solid_pipeline_desc(int samples) {
   d.vertexLayout.attributes.push_back(a1);
   res::ShaderModule vs;
   vs.stage = res::ShaderStage::Vertex;
-  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kSolidVert);
-  vs.size_bytes = magicblocks::shaders::kSolidVertSize;
+  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kSolidVS);
+  vs.size_bytes = magicblocks::shaders::kSolidVSSize;
+  vs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kSolidVS");
   d.stages.push_back(vs);
   res::ShaderModule fs;
   fs.stage = res::ShaderStage::Fragment;
-  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kSolidFrag);
-  fs.size_bytes = magicblocks::shaders::kSolidFragSize;
+  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kSolidFS);
+  fs.size_bytes = magicblocks::shaders::kSolidFSSize;
+  fs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kSolidFS");
   d.stages.push_back(fs);
   d.blend.enabled = false;
   // 不写深度:目标是"盖住天空就行",不需要深度附件(天空也没深度)。
@@ -467,7 +470,7 @@ int main(int argc, char** argv) {
     }
     // Vertex | Fragment 两个 stage 的位(VkShaderStageFlagBits 同值)。
     constexpr dev::u32 kStageVertexFragment = 0x1u | 0x10u;
-    if (auto s = cmd.value()->push_constants(kStageVertexFragment, 0, sizeof(float) * 16,
+    if (auto s = cmd.value()->push_constants(cmd.value()->push_constant_stage_mask(), 0, sizeof(float) * 16,
                                              view_proj.m);
         !s.ok()) {
       std::fprintf(stderr, "实体 push_constants 失败: %s\n", s.message.c_str());

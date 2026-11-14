@@ -8,12 +8,14 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "magicblocks/primitives/mesh.h"
 #include "magicblocks/primitives/mesh_factory.h"
 #include "magicblocks/primitives/types.h"
 // 生成出来的着色器字节（与 l3_cli 用的是同一份，保证像素口径一致）。
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
 
 namespace magicblocks::features::stack {
@@ -23,53 +25,39 @@ namespace {
 using device::u32;
 using device::u64;
 
-// 顶点属性绑定描述 —— 与 l3_cli 的 scene_pipeline_desc 逐项一致。
-// 复制过来而不是复用 l3_cli 的静态函数：l3_cli 是**可执行程序**的内部函数，
-// L4 库不能反向依赖它（否则库必须链接 main.cpp）。两处一旦分叉会表现为
-// "颜色/矩阵取自别的字段"，所以下面每个偏移都对照 batch.h 的布局写死并断言。
-constexpr std::uint32_t kBindingPerVertex = 0;
-constexpr std::uint32_t kBindingPerInstance = 1;
-constexpr std::uint32_t kOffModel = 0;
-constexpr std::uint32_t kOffBaseColor = 64;
-constexpr std::uint32_t kOffEmissive = 80;
-constexpr std::uint32_t kOffMetallic = 96;
-
+// 顶点属性绑定描述 —— **全部来自反射契约**，不再手写 location。
+//
+// 历史（2026-11-14）：这里曾是一串手敲的 `attr(4..10, ...)`，注释还写着
+// "对照 batch.h 的布局写死并断言"。那些数字是照 **.slang 源码**抄的，
+// 而 slangc 对多参数 vertex entry point 按"参数累积基址 + 源码声明值"分配
+// location：`l3SceneVS(MeshVert v /*0..3*/, InstAttr i /*源码声明 4..10*/)`
+// 里第二个参数整体后移 4，产物实际是 **8..14**。
+//
+// 于是引擎把 112B 的 InstanceAttribs 挂在 location 4..10，驱动按 SPIR-V
+// 在 8..14 取 → shader 读到的 model 矩阵是邻位垃圾 → 顶点全被投影到画面外
+// → **空图，且管线创建成功、验证层一句话不报**。
+//
+// 现在 location/format/offset/stride/instanced 一律从生成头来，
+// make_vertex_layout 内部还会过 validate_vertex_layout_shape 兜底。
+//
+// ★ 原来的 kOffModel/kOffBaseColor/kOffEmissive/kOffMetallic 也随之**删除了**，
+//   不是保留。反射给出的 offset 就是 InstanceAttribs 的真实偏移；再留一份手写
+//   副本，就等于又造了一个"会漂移的第二真值"—— 那正是这次事故的成因。
+//   偏移的 CPU 侧守护改由测试里的 static_assert(offsetof...) 承担（见
+//   magicblocks_l1_shader_reflection_test.cpp 的 InstanceAttribsStreamMatchesCpuStruct）。
 res::VertexLayout make_vertex_layout() {
-  res::VertexLayout lay;
-  {
-    res::VertexInputBinding vb;
-    vb.binding = kBindingPerVertex;
-    vb.stride = sizeof(mbp::Vertex);
-    vb.instanced = false;
-    lay.bindings.push_back(vb);
+  // 与 base_desc() 里用的 kL3SceneVS 必须是同一个入口 —— 用错了会拿到
+  // 另一条管线的 stride/属性集，症状与手写错位完全一样（空图、零报错）。
+  const res::reflect::EntryKey vs_key{"scene", "l3SceneVS", "vertex"};
+  auto layout = res::reflect::make_vertex_layout(vs_key);
+  if (!layout.ok()) {
+    // fail-loud：拿不到布局就无从建管线。静默退回手写值等于把错位请回来，
+    // 而且这次注释还会说"反射驱动"，更难查。
+    std::fprintf(stderr, "[MB][stack_render] 反射产出顶点布局失败（入口 scene/l3SceneVS/vertex）: %s\n",
+                 layout.status().message.c_str());
+    std::abort();
   }
-  {
-    res::VertexInputBinding vb;
-    vb.binding = kBindingPerInstance;
-    vb.stride = sizeof(mbp::InstanceAttribs);
-    vb.instanced = true;
-    lay.bindings.push_back(vb);
-  }
-  auto attr = [&lay](std::uint32_t loc, std::uint32_t b, res::VertexFormat f, std::uint32_t off) {
-    res::VertexAttribute a;
-    a.location = loc;
-    a.binding = b;
-    a.format = f;
-    a.offset = off;
-    lay.attributes.push_back(a);
-  };
-  attr(0, kBindingPerVertex, res::VertexFormat::Float3, 0);
-  attr(1, kBindingPerVertex, res::VertexFormat::Float3, 16);
-  attr(2, kBindingPerVertex, res::VertexFormat::UByte4Norm, 32);
-  attr(3, kBindingPerVertex, res::VertexFormat::Float2, 36);
-  attr(4, kBindingPerInstance, res::VertexFormat::Float4, kOffModel + 0);
-  attr(5, kBindingPerInstance, res::VertexFormat::Float4, kOffModel + 16);
-  attr(6, kBindingPerInstance, res::VertexFormat::Float4, kOffModel + 32);
-  attr(7, kBindingPerInstance, res::VertexFormat::Float4, kOffModel + 48);
-  attr(8, kBindingPerInstance, res::VertexFormat::Float4, kOffBaseColor);
-  attr(9, kBindingPerInstance, res::VertexFormat::Float4, kOffEmissive);
-  attr(10, kBindingPerInstance, res::VertexFormat::Float4, kOffMetallic);
-  return lay;
+  return layout.value();
 }
 
 res::PipelineDesc base_desc(std::uint32_t samples) {
@@ -78,15 +66,17 @@ res::PipelineDesc base_desc(std::uint32_t samples) {
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneVert);
-    m.size_bytes = magicblocks::shaders::kL3_sceneVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneVS);
+    m.size_bytes = magicblocks::shaders::kL3SceneVSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneFrag);
-    m.size_bytes = magicblocks::shaders::kL3_sceneFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneFS);
+    m.size_bytes = magicblocks::shaders::kL3SceneFSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneFS");
     d.stages.push_back(m);
   }
   d.blend.enabled = true;
@@ -96,7 +86,23 @@ res::PipelineDesc base_desc(std::uint32_t samples) {
   d.blend.dst_alpha = res::BlendFactor::OneMinusSrcAlpha;
   d.samples = samples > 1 ? samples : 1;
   d.primitive = res::PrimitiveType::TriangleList;
-  d.push_constant_bytes = 128;  // view_proj(64) + normal_matrix(64)
+  // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
+  //
+  // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
+  // skyVS / fullscreenVS / l3SceneFS / overlay2dFS / strokeRibbonFS 等一批入口的
+  // push 块同时归零或变小。写死的 8 / 16 / 128 不会编译报错，校验层也不报
+  // （它只查范围是否越界，不查语义），只会在画面上静默错值。
+  // 反射拿不到就 fail-loud：那说明烘焙产物与源码不同步，不能猜个默认值继续跑。
+  {
+    auto push = res::reflect::max_push_constant_bytes(d.stages.data(),
+                                                     static_cast<res::u32>(d.stages.size()));
+    if (!push.ok()) {
+      std::fprintf(stderr, "[MB] 反射算不出 push constant 尺寸: %s\n",
+                   push.status().message.c_str());
+      std::abort();
+    }
+    d.push_constant_bytes = push.value();
+  }
   return d;
 }
 
@@ -487,6 +493,20 @@ class StackRenderer final : public IStackRenderer {
 
     const std::uint32_t w = desc.width;
     const std::uint32_t h = desc.height;
+    {  // [临时诊断] 打印 record_frame 的真实输入
+      std::fprintf(stderr, "[DIAG] n_inst=%u w=%u h=%u sizeof(Inst)=%zu inner_enabled=%d\n",
+                   n_inst, w, h, sizeof(mbp::InstanceAttribs),
+                   static_cast<int>(desc.inner_pass_enabled));
+      std::fprintf(stderr, "[DIAG] view_proj = ");
+      for (int i = 0; i < 16; ++i) std::fprintf(stderr, "%.3f ", desc.view_proj[i]);
+      std::fprintf(stderr, "\n");
+      for (std::size_t i = 0; i < surface_instances_.size() && i < 4; ++i) {
+        const auto& a = surface_instances_[i];
+        std::fprintf(stderr, "[DIAG] inst[%zu] s=%.3f t=(%.3f,%.3f,%.3f) bc=(%.2f,%.2f,%.2f,%.2f)\n",
+                     i, a.model[0], a.model[12], a.model[13], a.model[14],
+                     a.base_color[0], a.base_color[1], a.base_color[2], a.base_color[3]);
+      }
+    }
     if (w == 0 || h == 0) {
       return StackStatus::Fail(StackCode::OutOfGrid, "record_frame: 尺寸为 0");
     }
@@ -567,9 +587,10 @@ class StackRenderer final : public IStackRenderer {
       pc.normal_matrix[5] = 1.0f;
       pc.normal_matrix[10] = 1.0f;
       pc.normal_matrix[15] = 1.0f;
-      constexpr std::uint32_t kStageVertex = 0x1u;
-      constexpr std::uint32_t kStageFragment = 0x10u;
-      if (auto s = cmd.push_constants(kStageVertex | kStageFragment, 0, sizeof(pc), &pc); !s.ok()) {
+      // stage 位取自**当前绑定管线**真正声明了 push 块的阶段，不写死 V|F。
+      // 写死会让"FS 阶段没有 push 块"的管线撞 VUID-vkCmdPushConstants-offset-01795。
+      if (auto s = cmd.push_constants(cmd.push_constant_stage_mask(), 0, sizeof(pc), &pc);
+          !s.ok()) {
         return StackStatus::Fail(StackCode::OutOfGrid, "push_constants 失败: " + s.message);
       }
 
@@ -712,6 +733,13 @@ resources::PipelineDesc surface_pipeline_desc(std::uint32_t samples) {
   d.depth.depthWrite = true;
   d.depth.depthOp = res::CompareOp::LessOrEqual;
   d.raster.cull = res::CullMode::Back;
+  // 【绕序】立方体顶点在模型空间按"从外侧看逆时针"排（mesh_factory 用
+  // u × v = normal 保证）。但 L3 的 make_perspective 为对齐 Vulkan 的 y 向下
+  // NDC，在投影矩阵里对 y 取了负号 —— 这一次翻转会把屏幕空间的绕序整体反转。
+  // 所以正面判定必须是 Clockwise；沿用默认的 CounterClockwise 会把六个面
+  // 全部当背面剔掉，画面只剩内面 pass 漏出来的碎片（且包围盒完全对不上）。
+  // 同一个坑在 cube_demo/main.cpp 里已有记录，这里是第二个受害者。
+  d.raster.front_face = res::FrontFace::Clockwise;
   // depthConstWrite 保持默认 false —— D-VX-4′，本文件不出现对该字段的写入。
   return d;
 }

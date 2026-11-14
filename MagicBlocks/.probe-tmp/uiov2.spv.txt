@@ -1,0 +1,108 @@
+; SPIR-V
+; Version: 1.3
+; Generator: Khronos Slang Compiler; 0
+; Bound: 69
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %uiOverlayVS "uiOverlayVS" %gl_Position %entryPointParam_uiOverlayVS_vColor %v_gl_VertexIndex %v_gl_InstanceIndex
+               OpSource Slang 1
+               OpName %uiOverlayVSkCorners "uiOverlayVSkCorners"
+               OpName %v_gl_InstanceIndex "v.gl_InstanceIndex"
+               OpName %base "base"
+               OpName %StructuredBuffer "StructuredBuffer"
+               OpMemberName %StructuredBuffer 0 "__member0"
+               OpName %uiOverlayVSkInstances "uiOverlayVSkInstances"
+               OpName %v_gl_VertexIndex "v.gl_VertexIndex"
+               OpName %c "c"
+               OpName %uiOverlayVSUiPush_std430 "uiOverlayVSUiPush_std430"
+               OpMemberName %uiOverlayVSUiPush_std430 0 "viewport"
+               OpName %uiOverlayVSpc "uiOverlayVSpc"
+               OpName %ndc "ndc"
+               OpName %entryPointParam_uiOverlayVS_vColor "entryPointParam_uiOverlayVS.vColor"
+               OpName %uiOverlayVS "uiOverlayVS"
+               OpDecorate %v_gl_InstanceIndex Location 1
+               OpDecorate %_runtimearr_v4float ArrayStride 16
+               OpDecorate %StructuredBuffer BufferBlock
+               OpMemberDecorate %StructuredBuffer 0 Offset 0
+               OpDecorate %uiOverlayVSkInstances Binding 0
+               OpDecorate %uiOverlayVSkInstances DescriptorSet 0
+               OpDecorate %uiOverlayVSkInstances NonWritable
+               OpDecorate %v_gl_VertexIndex Location 0
+               OpDecorate %uiOverlayVSUiPush_std430 Block
+               OpMemberDecorate %uiOverlayVSUiPush_std430 0 Offset 0
+               OpDecorate %gl_Position BuiltIn Position
+               OpDecorate %entryPointParam_uiOverlayVS_vColor Location 0
+       %void = OpTypeVoid
+         %17 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %v2float = OpTypeVector %float 2
+        %int = OpTypeInt 32 1
+      %int_4 = OpConstant %int 4
+%_arr_v2float_int_4 = OpTypeArray %v2float %int_4
+    %float_0 = OpConstant %float 0
+         %25 = OpConstantComposite %v2float %float_0 %float_0
+    %float_1 = OpConstant %float 1
+         %27 = OpConstantComposite %v2float %float_1 %float_0
+         %28 = OpConstantComposite %v2float %float_0 %float_1
+         %29 = OpConstantComposite %v2float %float_1 %float_1
+         %30 = OpConstantComposite %_arr_v2float_int_4 %25 %27 %28 %29
+       %uint = OpTypeInt 32 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+     %uint_2 = OpConstant %uint 2
+      %int_0 = OpConstant %int 0
+%_ptr_Uniform_v4float = OpTypePointer Uniform %v4float
+%_runtimearr_v4float = OpTypeRuntimeArray %v4float
+%StructuredBuffer = OpTypeStruct %_runtimearr_v4float
+%_ptr_Uniform_StructuredBuffer = OpTypePointer Uniform %StructuredBuffer
+     %uint_1 = OpConstant %uint 1
+%uiOverlayVSUiPush_std430 = OpTypeStruct %v2float
+%_ptr_PushConstant_uiOverlayVSUiPush_std430 = OpTypePointer PushConstant %uiOverlayVSUiPush_std430
+%_ptr_PushConstant_v2float = OpTypePointer PushConstant %v2float
+    %float_2 = OpConstant %float 2
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%v_gl_InstanceIndex = OpVariable %_ptr_Input_uint Input
+%uiOverlayVSkInstances = OpVariable %_ptr_Uniform_StructuredBuffer Uniform
+%v_gl_VertexIndex = OpVariable %_ptr_Input_uint Input
+%uiOverlayVSpc = OpVariable %_ptr_PushConstant_uiOverlayVSUiPush_std430 PushConstant
+%gl_Position = OpVariable %_ptr_Output_v4float Output
+%entryPointParam_uiOverlayVS_vColor = OpVariable %_ptr_Output_v4float Output
+%_ptr_Function__arr_v2float_int_4 = OpTypePointer Function %_arr_v2float_int_4
+%_ptr_Function_v2float = OpTypePointer Function %v2float
+%uiOverlayVS = OpFunction %void None %17
+         %44 = OpLabel
+%uiOverlayVSkCorners = OpVariable %_ptr_Function__arr_v2float_int_4 Function
+               OpStore %uiOverlayVSkCorners %30
+         %45 = OpLoad %uint %v_gl_InstanceIndex
+       %base = OpIMul %uint %45 %uint_2
+         %46 = OpAccessChain %_ptr_Uniform_v4float %uiOverlayVSkInstances %int_0 %base
+         %47 = OpLoad %v4float %46
+         %48 = OpIAdd %uint %base %uint_1
+         %49 = OpAccessChain %_ptr_Uniform_v4float %uiOverlayVSkInstances %int_0 %48
+         %50 = OpLoad %v4float %49
+         %51 = OpLoad %uint %v_gl_VertexIndex
+         %52 = OpAccessChain %_ptr_Function_v2float %uiOverlayVSkCorners %51
+          %c = OpLoad %v2float %52
+         %53 = OpVectorShuffle %v2float %47 %47 0 1
+         %54 = OpVectorShuffle %v2float %47 %47 2 3
+         %55 = OpExtInst %v2float %1 FMix %53 %54 %c
+         %56 = OpCompositeExtract %float %55 0
+         %57 = OpAccessChain %_ptr_PushConstant_v2float %uiOverlayVSpc %int_0
+         %58 = OpLoad %v2float %57
+         %59 = OpCompositeExtract %float %58 0
+         %60 = OpFDiv %float %56 %59
+         %61 = OpFMul %float %60 %float_2
+         %62 = OpFSub %float %61 %float_1
+         %63 = OpCompositeExtract %float %55 1
+         %64 = OpCompositeExtract %float %58 1
+         %65 = OpFDiv %float %63 %64
+         %66 = OpFMul %float %65 %float_2
+         %67 = OpFSub %float %float_1 %66
+        %ndc = OpCompositeConstruct %v2float %62 %67
+         %68 = OpCompositeConstruct %v4float %ndc %float_0 %float_1
+               OpStore %gl_Position %68
+               OpStore %entryPointParam_uiOverlayVS_vColor %50
+               OpReturn
+               OpFunctionEnd

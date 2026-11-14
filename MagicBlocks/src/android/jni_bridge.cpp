@@ -5,6 +5,7 @@
 #include <jni.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include <android/native_window_jni.h>
 #endif
 
+#include "magicblocks/primitives/material_presets.h"
 #include "magicblocks/primitives/model_catalog.h"
 #include "scene_renderer.h"
 
@@ -22,6 +24,30 @@ using magicblocks::android::SceneRenderer;
 
 inline jlong pack(SceneRenderer* p) { return reinterpret_cast<jlong>(p); }
 inline SceneRenderer* unpack(jlong h) { return reinterpret_cast<SceneRenderer*>(h); }
+
+// 浮点 → 文本。用 snprintf 而不是 std::to_string：后者在 C locale 下没问题，
+// 但有些 NDK 库里 to_string(float) 会按系统 locale 输出逗号小数点，
+// 而 Kotlin 侧用 toFloatOrNull() 解析时只认 '.'。
+std::string format_float(float v) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.4f", static_cast<double>(v));
+  return std::string(buf);
+}
+
+// ShaderKey 只存 32 位 names 哈希（不存字符串），面板要显示"这个材质走哪条
+// 渲染配方"就得把哈希翻回名字。名字表很小（五个），直接线性比对最省事，
+// 也避免了新增全局字符串表。查不到就回 "0x<hex>"，绝不假装知道。
+std::string shader_recipe_name(std::uint32_t hash) {
+  namespace sn = magicblocks::primitives::shader_names;
+  static const char* const kNames[] = {sn::kStandardPbr, sn::kStandardUnlit, sn::kStrokeRibbon,
+                                       sn::kLine2d, sn::kPickId};
+  for (const char* n : kNames) {
+    if (magicblocks::primitives::shader_name_hash(n) == hash) return std::string(n);
+  }
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0x%08x", hash);
+  return std::string(buf);
+}
 
 // 把 C++ 侧的错误送到 Kotlin 的 MbRenderer.logNative(String)。
 // 找不到类/方法时不抛异常（JNI 里抛异常会让后续调用全部失效）。
@@ -141,6 +167,35 @@ Java_com_magicblocks_pad_MbRenderer_nativeSupportedMsaa(JNIEnv* env, jclass, jlo
   return env->NewStringUTF(s.c_str());
 }
 
+// ---- 上屏分辨率缩放 ----
+//
+// 与 MSAA 一样是"先设值、再 attach"的接口：交换链按 scale 倍的尺寸建。
+// Kotlin 侧改滑杆的做法同样是 detach → set → attach。
+JNIEXPORT void JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetRenderScale(JNIEnv*, jclass, jlong handle, jfloat s) {
+  auto* r = unpack(handle);
+  if (r != nullptr) r->set_render_scale(static_cast<float>(s));
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeRenderScale(JNIEnv*, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  return r ? static_cast<jfloat>(r->render_scale()) : 1.0f;
+}
+
+// 缩放后交换链的像素宽度（UI 显示 "1944x1296" 用）。
+JNIEXPORT jint JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeRenderWidth(JNIEnv*, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  return r ? static_cast<jint>(r->render_width()) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeRenderHeight(JNIEnv*, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  return r ? static_cast<jint>(r->render_height()) : 0;
+}
+
 // ---- 预设模型列表 ----
 //
 // 列表数据来自 `primitives::scan_model_dir`（只列目录、读文件大小，不解析 OBJ），
@@ -215,6 +270,360 @@ Java_com_magicblocks_pad_MbRenderer_nativeLoadModel(JNIEnv* env, jclass, jlong h
 JNIEXPORT void JNICALL
 Java_com_magicblocks_pad_MbRenderer_nativeClearModel(JNIEnv*, jclass, jlong handle) {
   if (auto* r = unpack(handle)) r->clear_model();
+}
+
+// ---- 玩法（play mode）----
+//
+// ⚠️ 这一层**只知道"模式 id"**，不知道任何玩法名词（层纯净性约束 G7）。
+// id 由 UI 传进来、原样转给 SceneRenderer；不认识的 id 会被拒绝并写进 last_error，
+// **不会**静默切换 —— UI 必须拿到 false 才好把按钮状态回滚。
+
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetPlayMode(JNIEnv* env, jclass, jlong handle,
+                                                      jstring mode) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  std::string m = "none";
+  if (mode) {
+    const char* raw = env->GetStringUTFChars(mode, nullptr);
+    if (raw) {
+      m = raw;
+      env->ReleaseStringUTFChars(mode, raw);
+    }
+  }
+  std::string err;
+  if (!r->set_play_mode(m, &err)) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+// 当前模式 id（"none" / "sketch" / ...）。
+JNIEXPORT jstring JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativePlayMode(JNIEnv* env, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  const std::string s = r ? r->play_mode() : std::string("none");
+  return env->NewStringUTF(s.c_str());
+}
+
+// 笔输入。kind：0=Begin 1=Move 2=End 3=Cancel（与 primitives::StrokeEventKind 同值）。
+// px/py 是**屏幕像素**（相对 Surface，左上原点），不是归一化坐标 —— 换算在 C++ 侧做，
+// 因为画布平面/相机都在那边，Kotlin 不该知道。
+//
+// 返回 true = 这一笔已提交（画布上多了一笔），false = 还在画 / 被丢弃（太短、越界）。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSketchInput(JNIEnv* env, jclass, jlong handle,
+                                                      jfloat px, jfloat py, jint kind) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  std::string err;
+  if (!r->sketch_input(px, py, kind, &err)) {
+    if (!err.empty()) log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSketchUndo(JNIEnv* env, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  std::string err;
+  if (!r->sketch_undo(&err)) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSketchClear(JNIEnv* env, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  std::string err;
+  if (!r->sketch_clear(&err)) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSketchStrokeCount(JNIEnv*, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  return r ? static_cast<jint>(r->sketch_stroke_count()) : 0;
+}
+
+// 整批折线提交（2D 画布 → 3D 挤出）。
+//
+// 为什么一次传 N 笔而不是每笔一次 JNI：三笔就要 3 次跨语言调用 + 3 次加锁，
+// 而且每笔都要走一遍 begin/end 的状态机。这里一次进门、一次出门，
+// C++ 侧也只置一次"网格脏"，渲染线程下一帧只重建一遍。
+//
+// `flat` 的布局（由 Kotlin 侧拼好）：
+//   [strokeCount,
+//    pointCount_0, then 2*pointCount_0 floats, widthRatio_0, r,g,b,a,
+//    pointCount_1, then 2*pointCount_1 floats, widthRatio_1, r,g,b,a, ...]
+// 点数/笔数都是 int 槽位（用 float 数组传，取值时强转）—— 避免再开第二个
+// 数组参数，JNI 里每多一个数组就多一次 Get*ArrayElements 拷贝。
+//
+// 返回 true = 整批都进了文档；false = 中途失败，**整批作废**（见 C++ 侧注释）。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSketchPushStrokes(JNIEnv* env, jclass, jlong handle,
+                                                            jfloatArray flat) {
+  auto* r = unpack(handle);
+  if (!r || flat == nullptr) return JNI_FALSE;
+
+  const jsize n = env->GetArrayLength(flat);
+  if (n < 1) return JNI_FALSE;
+  std::vector<float> buf(static_cast<std::size_t>(n));
+  env->GetFloatArrayRegion(flat, 0, n, buf.data());
+
+  std::size_t pos = 0;
+  const int strokes = static_cast<int>(buf[pos++]);
+  if (strokes <= 0) return JNI_FALSE;
+
+  std::string err;
+  if (!r->begin_push_strokes(&err)) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  for (int s = 0; s < strokes; ++s) {
+    if (pos >= buf.size()) {
+      log_native(env, "nativeSketchPushStrokes: 数组提前结束（读数越界）");
+      r->end_push_strokes(&err);
+      return JNI_FALSE;
+    }
+    const auto pts = static_cast<std::size_t>(buf[pos++]);
+    if (pos + pts * 2 + 5 > buf.size()) {
+      log_native(env, "nativeSketchPushStrokes: 点数超出数组长度");
+      r->end_push_strokes(&err);
+      return JNI_FALSE;
+    }
+    const float* xy = buf.data() + pos;
+    pos += pts * 2;
+    const float w = buf[pos++];
+    const float* rgba = buf.data() + pos;
+    pos += 4;
+    if (!r->push_stroke(xy, pts, w, rgba, &err)) {
+      log_native(env, err);
+      r->end_push_strokes(&err);  // 关掉这一批，不留半份状态
+      return JNI_FALSE;
+    }
+  }
+  if (!r->end_push_strokes(&err)) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+// 进出 3D 检视态。
+//
+// 进 3D 后 2D 画布视图被隐藏，但 SurfaceView 仍在底下继续收触摸事件 ——
+// 只靠 Kotlin 侧藏控件挡不住，引擎必须在喂进文档之前落闸，否则在 3D 里
+// 拖一下转视角就会顺手多画一笔。这里不需要错误回传：状态设置是纯赋值，
+// 返回值只用来告诉 Kotlin "引擎还在"。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSketchSetInspect(JNIEnv*, jclass, jlong handle,
+                                                            jboolean on) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  r->set_sketch_inspect(on == JNI_TRUE);
+  return JNI_TRUE;
+}
+
+// ---- 材质面板 ----
+//
+// 这一层**只做类型搬运**：Kotlin 传 id / 参数编号 / 浮点值，转交给
+// SceneRenderer，再把结果写成 String 回传。所有校验都在引擎里做
+// （越界报错、不钳制），这样"UI 拖到 1.5 应该看到报错"这条语义只有一份实现。
+
+// 预设列表。格式（与 nativeListModels 同一套"制表符分隔 + 首行状态"）：
+//     ok
+//     id \t 中文名 \t 英文名 \t 粗糙度 \t 金属度 \t 透明(0/1) \t 说明
+// UI 用它一次性把下拉框和滑条初值填好，避免每一项都过一次 JNI。
+JNIEXPORT jstring JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeListMaterialPresets(JNIEnv* env, jclass) {
+  std::string out = "ok\n";
+  const magicblocks::device::u32 n = magicblocks::primitives::material_preset_count();
+  for (magicblocks::device::u32 i = 0; i < n; ++i) {
+    const auto* p = magicblocks::primitives::material_preset_at(i);
+    if (p == nullptr) continue;
+    out += std::to_string(p->id);
+    out += '\t';
+    out += p->name;
+    out += '\t';
+    out += p->name_en;
+    out += '\t';
+    out += format_float(p->desc.params.roughness);
+    out += '\t';
+    out += format_float(p->desc.params.metallic);
+    out += '\t';
+    out += p->desc.transparent ? '1' : '0';
+    out += '\t';
+    out += shader_recipe_name(p->desc.shader.name_hash);
+    out += '\n';
+  }
+  return env->NewStringUTF(out.c_str());
+}
+
+// 切预设。id 越界 → false，渲染器保持原材质（由 SceneRenderer 保证）。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetMaterialPreset(JNIEnv* env, jclass, jlong handle,
+                                                            jint preset_id) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  if (preset_id < 0) {
+    log_native(env, "nativeSetMaterialPreset: 预设 id 不能为负");
+    return JNI_FALSE;
+  }
+  std::string err;
+  if (!r->set_material_preset(static_cast<std::uint32_t>(preset_id), &err)) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+// 改单个参数。param 见 MaterialParamId（0=R,1=G,2=B,3=A,4=粗糙度,5=金属度,6=自发光）。
+// 越界 → false 且**不钳制**（UI 要能看到"这个值不合法"，而不是拖到头静默截断）。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetMaterialParam(JNIEnv* env, jclass, jlong handle,
+                                                           jint param, jfloat value) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  if (param < 0 ||
+      static_cast<std::uint32_t>(param) >= magicblocks::primitives::kMaterialParamCount) {
+    log_native(env, "nativeSetMaterialParam: 参数编号越界");
+    return JNI_FALSE;
+  }
+  std::string err;
+  if (!r->set_material_param(static_cast<magicblocks::primitives::MaterialParamId>(param), value,
+                             &err)) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+// 一次读出当前材质的 7 个参数（顺序与 MaterialParamId 一致）。
+// 为什么不逐个 get：滑条每帧都要重绘，7 次 JNI 调用 + 7 个反射字段太贵。
+JNIEXPORT jfloatArray JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeMaterialParams(JNIEnv* env, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  if (!r) return nullptr;
+  float v[magicblocks::primitives::kMaterialParamCount] = {};
+  const auto& params = r->material().params;
+  for (magicblocks::device::u32 i = 0; i < magicblocks::primitives::kMaterialParamCount; ++i) {
+    magicblocks::primitives::material_param_get(params, i, &v[i]);
+  }
+  jfloatArray arr = env->NewFloatArray(static_cast<jsize>(magicblocks::primitives::kMaterialParamCount));
+  if (arr != nullptr) {
+    env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(magicblocks::primitives::kMaterialParamCount),
+                             v);
+  }
+  return arr;
+}
+
+// 当前预设 id（-1 表示自定义材质，没有对应预设）。
+JNIEXPORT jint JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeMaterialPresetId(JNIEnv*, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  if (!r) return -1;
+  return static_cast<jint>(r->material_preset_id());
+}
+
+// 当前材质是否透明（UI 用它决定要不要点亮"不透明度"滑条）。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeMaterialTransparent(JNIEnv*, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  return r->material().transparent ? JNI_TRUE : JNI_FALSE;
+}
+
+// 环境亮度（IBL 总开关，0..4）与曝光（0.1..8）。这两个是场景参数，直接钳制。
+JNIEXPORT void JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetEnvIntensity(JNIEnv*, jclass, jlong handle,
+                                                          jfloat v) {
+  if (auto* r = unpack(handle)) r->set_env_intensity(v);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeEnvIntensity(JNIEnv*, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  return r ? r->env_intensity() : 0.0f;
+}
+
+JNIEXPORT void JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetExposure(JNIEnv*, jclass, jlong handle, jfloat v) {
+  if (auto* r = unpack(handle)) r->set_exposure(v);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeExposure(JNIEnv*, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  return r ? r->exposure() : 1.0f;
+}
+
+// ---- 天空盒 ----
+//
+// 与模型列表同一套格式：首行状态 + 每行一个候选名。
+// 扫描是纯文件名操作（不读像素、不建 GPU 资源），首屏就能调。
+JNIEXPORT jstring JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeListSkyBoxes(JNIEnv* env, jclass, jstring directory) {
+  if (!directory) return env->NewStringUTF("err\t目录为 null");
+  const char* raw = env->GetStringUTFChars(directory, nullptr);
+  if (!raw) return env->NewStringUTF("err\t读取路径失败");
+  const std::string dir(raw);
+  env->ReleaseStringUTFChars(directory, raw);
+
+  std::string out = "ok\n";
+  for (const auto& name : magicblocks::android::SceneRenderer::list_sky_boxes(dir)) {
+    out += name;
+    out += '\n';
+  }
+  return env->NewStringUTF(out.c_str());
+}
+
+// 设天空盒。失败 → false 且**保留原天空盒**（不会变成"没天空"）。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetSkyBox(JNIEnv* env, jclass, jlong handle,
+                                                    jstring directory, jstring base_name) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  if (!directory || !base_name) return JNI_FALSE;
+
+  const char* raw_dir = env->GetStringUTFChars(directory, nullptr);
+  if (!raw_dir) return JNI_FALSE;
+  const std::string dir(raw_dir);
+  env->ReleaseStringUTFChars(directory, raw_dir);
+
+  const char* raw_name = env->GetStringUTFChars(base_name, nullptr);
+  if (!raw_name) return JNI_FALSE;
+  const std::string name(raw_name);
+  env->ReleaseStringUTFChars(base_name, raw_name);
+
+  std::string err;
+  if (!r->set_sky_box(dir, name, &err)) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeClearSkyBox(JNIEnv*, jclass, jlong handle) {
+  if (auto* r = unpack(handle)) r->clear_sky_box();
+}
+
+// 当前天空盒名（空字符串 = 没有）。UI 用它回填下拉框选中项。
+JNIEXPORT jstring JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSkyBoxName(JNIEnv* env, jclass, jlong handle) {
+  auto* r = unpack(handle);
+  if (!r) return env->NewStringUTF("");
+  return env->NewStringUTF(r->sky_box_name().c_str());
 }
 
 // Surface -> ANativeWindow*。ANativeWindow_fromSurface 会给引用计数 +1，

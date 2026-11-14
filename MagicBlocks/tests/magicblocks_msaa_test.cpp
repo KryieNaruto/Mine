@@ -25,6 +25,7 @@
 // 这条断言对实现细节不敏感（不锁具体颜色、不锁具体数值），
 // 只锁"边沿确实被抗锯齿了"这一件事。
 #include <gtest/gtest.h>
+#include "magicblocks/resources/shader_reflection.h"
 
 #include <array>
 #include <cmath>
@@ -100,15 +101,17 @@ res::PipelineDesc msaa_pipeline_desc(dev::u32 samples) {
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixel_regressionVert);
-    m.size_bytes = magicblocks::shaders::kPixel_regressionVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixelRegressionVS);
+    m.size_bytes = magicblocks::shaders::kPixelRegressionVSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPixelRegressionVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixel_regressionFrag);
-    m.size_bytes = magicblocks::shaders::kPixel_regressionFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixelRegressionFS);
+    m.size_bytes = magicblocks::shaders::kPixelRegressionFSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPixelRegressionFS");
     d.stages.push_back(m);
   }
 
@@ -711,15 +714,17 @@ TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixel_regressionVert);
-    m.size_bytes = magicblocks::shaders::kPixel_regressionVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixelRegressionVS);
+    m.size_bytes = magicblocks::shaders::kPixelRegressionVSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPixelRegressionVS");
     pd.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixel_regressionFrag);
-    m.size_bytes = magicblocks::shaders::kPixel_regressionFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixelRegressionFS);
+    m.size_bytes = magicblocks::shaders::kPixelRegressionFSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPixelRegressionFS");
     pd.stages.push_back(m);
   }
   pd.blend.enabled = false;
@@ -766,6 +771,20 @@ TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
     EXPECT_EQ(chain->target_at(chain->current_index()), acq.target)
         << "第 " << i << " 轮：target_at(current_index=" << chain->current_index()
         << ") 与 acquire 返回的目标不一致";
+
+    // ★ 核心断言 C：current_image_key() 必须与 current_index() 同口径。
+    //
+    // 这条界面给"跳过整屏 clear"用（见 SceneRenderer::content_unchanged）：它按
+    // 这个 key 分别记住每张图上一帧画了什么。若 key 恒为 0，N 张图共用一份记录，
+    // 第 0 张的"画面没变"会被套到第 2 张上 —— 于是第 2 张图残留两帧前的内容被
+    // 显示出来。key 越界同理（SceneRenderer 那边会退化成每帧都 clear，只是慢）。
+    EXPECT_EQ(chain->current_image_key(), chain->current_index())
+        << "第 " << i << " 轮：current_image_key()=" << chain->current_image_key()
+        << " 与 current_index()=" << chain->current_index()
+        << " 不一致。跳过整屏 clear 会按错的图记状态，画面出现错帧残留。";
+    EXPECT_LT(chain->current_image_key(), img_n)
+        << "第 " << i << " 轮：current_image_key()=" << chain->current_image_key()
+        << " 超出交换链图数 " << img_n;
 
     // 真的画一帧：不画就没有 PRESENT_SRC_KHR，present 必然失败（这正是旧版 skip 的成因）。
     {

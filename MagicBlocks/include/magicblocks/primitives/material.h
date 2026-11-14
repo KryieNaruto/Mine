@@ -45,6 +45,19 @@ struct StandardParams {
   float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};   // 白
   float roughness = 0.5f;
   float metallic = 0.0f;
+  // 自发光强度。**标量是刻意的,不要改成 float[3]**,理由三条:
+  //
+  //   ① 运行时那边本来就是三通道:InstanceAttribs::emissive 是 float[3],
+  //      由渲染器用**三通道同值**填充(见 scene_renderer.cpp 的
+  //      upload_material_instance)。要彩色自发光时改的是渲染器的填充方式,
+  //      而不是这个类型。
+  //   ② 改成本类型会改变**全部材质的哈希**:MaterialDesc 是规范化哈希的输入
+  //      (hash_material_desc / MaterialKey / 命令流回放 / 材质表去重),
+  //      字段一改,所有既有 MaterialKey 全变 → snapshot/restore 与回放用例
+  //      全部失效,所有 golden 要重定基线。
+  //   ③ 目前没有任何真实需求:16 个内置预设的单色自发光已经够用
+  //      (material_presets.h 里没有一个需要彩色)。为零需求付全量迁移代价
+  //      不划算 —— 等真出现彩色自发光需求再连同哈希迁移一起做。
   float emissive = 0.0f;
   std::uint32_t color_slot = 0;   // 256 色表槽位(0 = 直接用 base_color)
 

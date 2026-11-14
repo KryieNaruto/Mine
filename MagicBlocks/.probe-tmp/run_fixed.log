@@ -1,0 +1,53 @@
+Running main() from D:\workspace\myspace\Mine\third_party\_src\clipper2-Clipper2_2.0.1\CPP\Tests\googletest\googletest\src\gtest_main.cc
+Note: Google Test filter = Command.*:SyncModel.*
+[==========] Running 4 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 2 tests from Command
+[ RUN      ] Command.RecordsAllOps
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=1 samples=1
+[       OK ] Command.RecordsAllOps (144 ms)
+[ RUN      ] Command.RejectsInvalidRecordingOrder
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[vk-ERROR][VALIDATION] vkQueueSubmit(): pSubmits[0].pCommandBuffers[0] VkCommandBuffer 0x1f1d03c18d0 is unrecorded and contains no commands.
+The Vulkan spec states: Each element of the pCommandBuffers member of each element of pSubmits must be in the pending or executable state (https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#VUID-vkQueueSubmit-pCommandBuffers-00070)
+[vk-ERROR][VALIDATION] vkEndCommandBuffer(): It is invalid to issue this call inside an active VkRenderPass 0x100000000010.
+The Vulkan spec states: If commandBuffer is a primary command buffer, there must not be an active render pass instance (https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#VUID-vkEndCommandBuffer-commandBuffer-00060)
+[vk-ERROR][VALIDATION] vkEndCommandBuffer(): was called in VkCommandBuffer 0x1f1d22b5e30 which is now in an invalid state (instead of recording state) because the following objects bound to the command buffer were invalidated
+ VkImage 0xe000000000e was destroyed
+The Vulkan spec states: commandBuffer must be in the recording state (https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#VUID-vkEndCommandBuffer-commandBuffer-00059)
+[       OK ] Command.RejectsInvalidRecordingOrder (35 ms)
+[----------] 2 tests from Command (180 ms total)
+
+[----------] 2 tests from SyncModel
+[ RUN      ] SyncModel.BufferLifecycleAcrossFrameRing
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] SyncModel.BufferLifecycleAcrossFrameRing (93 ms)
+[ RUN      ] SyncModel.UiAndSdkChannelsStayIndependent
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[vk-ERROR][VALIDATION] vkCreateShaderModule(): pCreateInfo->pCode (spirv-val produced an error):
+Missing OpFunctionEnd at end of module.
+Command to reproduce:
+	spirv-val <input.spv> --relax-block-layout --target-env vulkan1.1
+
+The Vulkan spec states: If pCode is a pointer to SPIR-V code, pCode must adhere to the validation rules described by the Validation Rules within a Module section of the SPIR-V Environment appendix (https://docs.vulkan.org/spec/latest/chapters/shaders.html#VUID-VkShaderModuleCreateInfo-pCode-08737)
+unknown file: error: SEH exception with code 0xc0000005 thrown in the test body.
+Stack trace:
+
+
+[  FAILED  ] SyncModel.UiAndSdkChannelsStayIndependent (89 ms)
+[----------] 2 tests from SyncModel (182 ms total)
+
+[----------] Global test environment tear-down
+[==========] 4 tests from 2 test suites ran. (363 ms total)
+[  PASSED  ] 3 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] SyncModel.UiAndSdkChannelsStayIndependent
+
+ 1 FAILED TEST

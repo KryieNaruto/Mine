@@ -1,0 +1,76 @@
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %cubeVS "cubeVS" %gl_Position %entryPointParam_cubeVS_vColor %entryPointParam_cubeVS_vNormal %v_inPosition %v_inNormal %v_inColor
+               OpSource Slang 1
+               OpName %v_inPosition "v.inPosition"
+               OpName %cubeVSPush_std430 "cubeVSPush_std430"
+               OpMemberName %cubeVSPush_std430 0 "view_proj"
+               OpMemberName %cubeVSPush_std430 1 "world"
+               OpName %cubeVSpc "cubeVSpc"
+               OpName %v_inNormal "v.inNormal"
+               OpName %v_inColor "v.inColor"
+               OpName %entryPointParam_cubeVS_vColor "entryPointParam_cubeVS.vColor"
+               OpName %entryPointParam_cubeVS_vNormal "entryPointParam_cubeVS.vNormal"
+               OpName %cubeVS "cubeVS"
+               OpDecorate %v_inPosition Location 0
+               OpDecorate %cubeVSPush_std430 Block
+               OpMemberDecorate %cubeVSPush_std430 0 Offset 0
+               OpMemberDecorate %cubeVSPush_std430 0 ColMajor
+               OpMemberDecorate %cubeVSPush_std430 0 MatrixStride 16
+               OpMemberDecorate %cubeVSPush_std430 1 Offset 64
+               OpMemberDecorate %cubeVSPush_std430 1 ColMajor
+               OpMemberDecorate %cubeVSPush_std430 1 MatrixStride 16
+               OpDecorate %v_inNormal Location 1
+               OpDecorate %v_inColor Location 2
+               OpDecorate %gl_Position BuiltIn Position
+               OpDecorate %entryPointParam_cubeVS_vColor Location 0
+               OpDecorate %entryPointParam_cubeVS_vNormal Location 1
+       %void = OpTypeVoid
+         %11 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %v3float = OpTypeVector %float 3
+%_ptr_Input_v3float = OpTypePointer Input %v3float
+    %float_1 = OpConstant %float 1
+%mat4v4float = OpTypeMatrix %v4float 4
+%cubeVSPush_std430 = OpTypeStruct %mat4v4float %mat4v4float
+%_ptr_PushConstant_cubeVSPush_std430 = OpTypePointer PushConstant %cubeVSPush_std430
+        %int = OpTypeInt 32 1
+      %int_1 = OpConstant %int 1
+%_ptr_PushConstant_mat4v4float = OpTypePointer PushConstant %mat4v4float
+      %int_0 = OpConstant %int 0
+%mat3v3float = OpTypeMatrix %v3float 3
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%_ptr_Output_v3float = OpTypePointer Output %v3float
+%v_inPosition = OpVariable %_ptr_Input_v3float Input
+   %cubeVSpc = OpVariable %_ptr_PushConstant_cubeVSPush_std430 PushConstant
+ %v_inNormal = OpVariable %_ptr_Input_v3float Input
+  %v_inColor = OpVariable %_ptr_Input_v3float Input
+%gl_Position = OpVariable %_ptr_Output_v4float Output
+%entryPointParam_cubeVS_vColor = OpVariable %_ptr_Output_v3float Output
+%entryPointParam_cubeVS_vNormal = OpVariable %_ptr_Output_v3float Output
+     %cubeVS = OpFunction %void None %11
+         %26 = OpLabel
+         %27 = OpLoad %v3float %v_inPosition
+         %28 = OpCompositeConstruct %v4float %27 %float_1
+         %29 = OpAccessChain %_ptr_PushConstant_mat4v4float %cubeVSpc %int_1
+         %30 = OpLoad %mat4v4float %29
+         %31 = OpMatrixTimesVector %v4float %30 %28
+         %32 = OpAccessChain %_ptr_PushConstant_mat4v4float %cubeVSpc %int_0
+         %33 = OpLoad %mat4v4float %32
+         %34 = OpMatrixTimesVector %v4float %33 %31
+         %35 = OpLoad %v3float %v_inNormal
+         %36 = OpCompositeExtract %v4float %30 0
+         %37 = OpVectorShuffle %v3float %36 %36 0 1 2
+         %38 = OpCompositeExtract %v4float %30 1
+         %39 = OpVectorShuffle %v3float %38 %38 0 1 2
+         %40 = OpCompositeExtract %v4float %30 2
+         %41 = OpVectorShuffle %v3float %40 %40 0 1 2
+         %42 = OpCompositeConstruct %mat3v3float %37 %39 %41
+         %43 = OpMatrixTimesVector %v3float %42 %35
+         %44 = OpLoad %v3float %v_inColor
+               OpStore %gl_Position %34
+               OpStore %entryPointParam_cubeVS_vColor %44
+               OpStore %entryPointParam_cubeVS_vNormal %43
+               OpReturn
+               OpFunctionEnd

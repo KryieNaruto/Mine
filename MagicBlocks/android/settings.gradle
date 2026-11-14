@@ -1,18 +1,30 @@
 pluginManagement {
     repositories {
-        maven { url 'https://maven.aliyun.com/repository/google' }
-        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
         google()
         mavenCentral()
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
     }
 }
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        maven { url 'https://maven.aliyun.com/repository/google' }
-        maven { url 'https://maven.aliyun.com/repository/public' }
+        // 本地补齐仓库（只放镜像/官方都拿不到的那几个构件）。
+        //
+        // 为什么需要它：阿里云镜像对 androidx 是**部分同步**的 ——
+        // androidx.ink:ink-rendering-android:1.1.0-alpha11 在镜像上 .pom 是 200
+        // 但 .aar 是 404。Gradle 一旦在某个仓库拿到 404，就认为"该模块不存在"，
+        // 不再往下试 google()，于是整个构建卡死在 "Could not find ...aar" 上
+        // （--refresh-dependencies 也一样，因为结论被记进了模块元数据）。
+        //
+        // 这个仓库里的文件是从 dl.google.com 原样抓下来的，见同目录 README。
+        maven { url = uri("${rootDir}/localrepo") }
+        // 官方仓库必须排在阿里云镜像**前面**。
         google()
         mavenCentral()
+        // 镜像放最后，只在官方拿不到时才用（内网/离线环境的兜底）。
+        maven { url 'https://maven.aliyun.com/repository/google' }
+        maven { url 'https://maven.aliyun.com/repository/public' }
     }
 }
 rootProject.name = "MagicBlocksPad"

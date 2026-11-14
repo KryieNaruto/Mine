@@ -107,6 +107,11 @@ struct InstanceAttribs {
   float metallic = 0.0f;
   float _pad[3] = {0.0f, 0.0f, 0.0f};
 };
+// 步长是渲染管线的硬契约：实例缓冲按 sizeof(InstanceAttribs) 跨实例跳步，
+// 而 shader 侧 location 4..10 的偏移是按这个布局写死的。改这里必须同步改
+// resources::reflect 里的 pbr/l3 实例流声明，否则两端错位且 GPU 侧不报错。
+static_assert(sizeof(InstanceAttribs) == 112,
+              "InstanceAttribs 必须是 112 字节,实例化 stride 与 shader 声明依赖它");
 
 class IBatchBuilder {
  public:

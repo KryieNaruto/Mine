@@ -1,0 +1,19 @@
+vkCreateInstance r=0
+device=NVIDIA GeForce RTX 5060
+vkCreateDevice r=0
+>>> creating fullscreenVS (2168 bytes, last=00010038)
+<<< fullscreenVS r=0
+
+>>> creating fullscreenFS (1004 bytes, last=00010038)
+<<< fullscreenFS r=0
+
+>>> creating uiOverlayVS (1896 bytes, last=00010038)
+<<< uiOverlayVS r=0
+
+>>> creating uiOverlayFS (396 bytes, last=00010038)
+<<< uiOverlayFS r=0
+
+[ERROR] vkDestroyInstance(): VkInstance 0x2310ee7bd90 has 1 leaked objects that have not been destroyed.
+VkDebugUtilsMessengerEXT 0x10000000001
+The Vulkan spec states: All child objects that were created with instance or with a VkPhysicalDevice retrieved from it, and that can be destroyed or freed, must have been destroyed or freed prior to destroying instance (https://docs.vulkan.org/spec/latest/chapters/initialization.html#VUID-vkDestroyInstance-instance-00629)
+done

@@ -1,0 +1,84 @@
+Running main() from D:\workspace\myspace\Mine\third_party\_src\clipper2-Clipper2_2.0.1\CPP\Tests\googletest\googletest\src\gtest_main.cc
+Note: Google Test filter = Sky.*
+[==========] Running 12 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 12 tests from Sky
+[ RUN      ] Sky.DiffCoveringBackgroundAgainstClear
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.DiffCoveringBackgroundAgainstClear (224 ms)
+[ RUN      ] Sky.TranslationInvariant
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.TranslationInvariant (126 ms)
+[ RUN      ] Sky.RotationChangesPixels
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.RotationChangesPixels (145 ms)
+[ RUN      ] Sky.Deterministic
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.Deterministic (122 ms)
+[ RUN      ] Sky.SixDirectionsShowDifferentFaces
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.SixDirectionsShowDifferentFaces (216 ms)
+[ RUN      ] Sky.BackgroundIsNotSolidColor
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.BackgroundIsNotSolidColor (98 ms)
+[ RUN      ] Sky.Errors_RejectMissingCubeAndBadSampler
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.Errors_RejectMissingCubeAndBadSampler (31 ms)
+[ RUN      ] Sky.PrepareForwardsDepthAttachmentToPipeline
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=1 samples=1
+[       OK ] Sky.PrepareForwardsDepthAttachmentToPipeline (33 ms)
+[ RUN      ] Sky.RendersIntoDepthAttachedPass
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=1 samples=1
+[       OK ] Sky.RendersIntoDepthAttachedPass (104 ms)
+[ RUN      ] Sky.Errors_MissingFaceFilesReportExpectedPath
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[       OK ] Sky.Errors_MissingFaceFilesReportExpectedPath (28 ms)
+[ RUN      ] Sky.RealAssets_CubeMapLoadsAndRenders
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.RealAssets_CubeMapLoadsAndRenders (367 ms)
+[ RUN      ] Sky.RealAssets_ToggleDiffCoversBackgroundBox
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[       OK ] Sky.RealAssets_ToggleDiffCoversBackgroundBox (327 ms)
+[----------] 12 tests from Sky (1827 ms total)
+
+[----------] Global test environment tear-down
+[==========] 12 tests from 1 test suite ran. (1827 ms total)
+[  PASSED  ] 12 tests.

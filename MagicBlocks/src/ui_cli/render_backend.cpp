@@ -4,6 +4,8 @@
 #include "render_backend.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -16,7 +18,8 @@
 #include "magicblocks/resources/buffer.h"
 #include "magicblocks/resources/command.h"
 #include "magicblocks/resources/pipeline.h"
-#include "magicblocks_shaders.h"  // kL3_sceneVert / kL3_sceneFrag
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
+#include "magicblocks_shaders.h"  // kL3SceneVS / kL3SceneFS
 
 namespace magicblocks::ui_cli {
 
@@ -33,53 +36,41 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
 
 // 与 model_cli / l3_cli 同口径的实例化 3D 管线(顶点 + 实例属性)。
+//
+// 顶点布局**全部来自反射契约**，不再手写 location。
+//
+// 历史（2026-11-14）：这里曾手敲 `attr(4..10, ...)`，数字照 .slang 源码抄。
+// slangc 对多参数 vertex entry point 按"参数累积基址 + 源码声明值"分配 location，
+// `l3SceneVS(MeshVert v, InstAttr i /*声明 4..10*/)` 的实例参数实际落在 **8..14**。
+// 引擎挂在 4..10、驱动按 8..14 取 → 实例矩阵读到邻位垃圾 → 空图且零报错。
 res::PipelineDesc scene_pipeline_desc(dev::u32 samples, bool has_depth) {
   res::PipelineDesc d;
   {
-    res::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::Vertex);
-    vb.instanced = false;
-    d.vertexLayout.bindings.push_back(vb);
+    const res::reflect::EntryKey vs_key{"scene", "l3SceneVS", "vertex"};
+    auto layout = res::reflect::make_vertex_layout(vs_key);
+    if (!layout.ok()) {
+      // fail-loud：布局拿不到就无法建管线，退回手写值等于把错位请回来。
+      std::fprintf(stderr,
+                   "[MB][ui_cli] 反射产出顶点布局失败（入口 scene/l3SceneVS/vertex）: %s\n",
+                   layout.status().message.c_str());
+      std::abort();
+    }
+    d.vertexLayout = layout.value();
   }
-  {
-    res::VertexInputBinding vb;
-    vb.binding = 1;
-    vb.stride = sizeof(mbp::InstanceAttribs);
-    vb.instanced = true;
-    d.vertexLayout.bindings.push_back(vb);
-  }
-  auto attr = [&d](std::uint32_t loc, std::uint32_t b, res::VertexFormat f, std::uint32_t off) {
-    res::VertexAttribute a;
-    a.location = loc;
-    a.binding = b;
-    a.format = f;
-    a.offset = off;
-    d.vertexLayout.attributes.push_back(a);
-  };
-  attr(0, 0, res::VertexFormat::Float3, 0);
-  attr(1, 0, res::VertexFormat::Float3, 16);
-  attr(2, 0, res::VertexFormat::UByte4Norm, 32);
-  attr(3, 0, res::VertexFormat::Float2, 36);
-  attr(4, 1, res::VertexFormat::Float4, 0);
-  attr(5, 1, res::VertexFormat::Float4, 16);
-  attr(6, 1, res::VertexFormat::Float4, 32);
-  attr(7, 1, res::VertexFormat::Float4, 48);
-  attr(8, 1, res::VertexFormat::Float4, 64);
-  attr(9, 1, res::VertexFormat::Float4, 80);
-  attr(10, 1, res::VertexFormat::Float4, 96);
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneVert);
-    m.size_bytes = magicblocks::shaders::kL3_sceneVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneVS);
+    m.size_bytes = magicblocks::shaders::kL3SceneVSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneFrag);
-    m.size_bytes = magicblocks::shaders::kL3_sceneFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneFS);
+    m.size_bytes = magicblocks::shaders::kL3SceneFSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneFS");
     d.stages.push_back(m);
   }
   d.blend.enabled = false;
@@ -88,7 +79,23 @@ res::PipelineDesc scene_pipeline_desc(dev::u32 samples, bool has_depth) {
   d.raster.cull = res::CullMode::None;  // 模型朝向不定
   d.samples = samples;
   d.primitive = res::PrimitiveType::TriangleList;
-  d.push_constant_bytes = 128;
+  // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
+  //
+  // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
+  // skyVS / fullscreenVS / l3SceneFS / overlay2dFS / strokeRibbonFS 等一批入口的
+  // push 块同时归零或变小。写死的 8 / 16 / 128 不会编译报错，校验层也不报
+  // （它只查范围是否越界，不查语义），只会在画面上静默错值。
+  // 反射拿不到就 fail-loud：那说明烘焙产物与源码不同步，不能猜个默认值继续跑。
+  {
+    auto push = res::reflect::max_push_constant_bytes(d.stages.data(),
+                                                     static_cast<res::u32>(d.stages.size()));
+    if (!push.ok()) {
+      std::fprintf(stderr, "[MB] 反射算不出 push constant 尺寸: %s\n",
+                   push.status().message.c_str());
+      std::abort();
+    }
+    d.push_constant_bytes = push.value();
+  }
   d.attachment.color_format = dev::Format::RGBA8_UNORM;
   d.attachment.has_depth = has_depth;
   d.attachment.samples = samples;
@@ -223,6 +230,8 @@ Thumbnail render_thumbnail(dev::IRenderDevice& device, SceneResources& res,
   td.extent = {cfg.width, cfg.height};
   td.with_depth = true;  // 缩略图也要正确遮挡
   td.format = dev::Format::RGBA8_UNORM;
+  // 缩略图与场景共用 SceneResources 里那一条实例化管线,所以采样数必须与它一致。
+  td.samples = cfg.samples > 1 ? cfg.samples : 1u;
   auto tgt = device.create_offscreen_target(td);
   if (!tgt.ok()) {
     out.error = "创建缩略图离屏目标失败: " + tgt.message();
@@ -306,7 +315,7 @@ Thumbnail render_thumbnail(dev::IRenderDevice& device, SceneResources& res,
     return out;
   }
   const ScenePC pc = make_pc(*camera);
-  if (auto s = cmd.value()->push_constants(0x11u, 0, sizeof(pc), &pc); !s.ok()) {
+  if (auto s = cmd.value()->push_constants(cmd.value()->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
     out.error = "push_constants 失败: " + s.message;
     return out;
   }
@@ -441,6 +450,12 @@ bool render_scene_area(dev::IRenderDevice& device, SceneResources& res,
   td.extent = {cw, ch};
   td.with_depth = true;
   td.format = dev::Format::RGBA8_UNORM;
+  // 与场景管线同采样数:场景内容画在这张离屏图上,再作为贴图合成进 UI 主目标。
+  // 若这里是 1 而管线是 N,管线与 render pass 形状不符 → vkCmdDraw 静默丢弃。
+  // 若这里和管线都是 1(曾经的默认),场景图压根没有 MSAA 边沿,后面无论 UI
+  // 主目标开几倍采样,合成时都只是"贴一张已经锯齿好的图",1x/4x 输出逐字节相同
+  // —— 这就是"UI 离屏开了 MSAA 却没效果"的真正原因。
+  td.samples = cfg.samples > 1 ? cfg.samples : 1u;
   auto tgt = device.create_offscreen_target(td);
   if (!tgt.ok()) return fail("创建场景离屏目标失败: " + tgt.message());
 
@@ -466,6 +481,9 @@ bool render_scene_area(dev::IRenderDevice& device, SceneResources& res,
     skyd.extent = {cw, ch};
     skyd.with_depth = false;  // 见上面 (2):天空管线本来就没有深度附件
     skyd.format = dev::Format::RGBA8_UNORM;
+    // 天空图要贴到同样开了 MSAA 的场景图上,两边采样数必须一致;
+    // 下面的 sd.target_shape.samples 跟着用同一个值。
+    skyd.samples = td.samples;
     auto sky_tgt = device.create_offscreen_target(skyd);
     if (!sky_tgt.ok()) return fail("创建天空离屏目标失败: " + sky_tgt.message());
 
@@ -474,7 +492,7 @@ bool render_scene_area(dev::IRenderDevice& device, SceneResources& res,
     mbp::SkyPassDesc sd = sky->desc();
     sd.target_shape.color_format = dev::Format::RGBA8_UNORM;
     sd.target_shape.has_depth = false;
-    sd.target_shape.samples = 1;
+    sd.target_shape.samples = skyd.samples;
     sd.cube = sky_cube;
     // 天空盒要求 Linear + ClampToEdge(面内回绕会把边缘拉成条纹)。
     sd.sampler.min_filter = res::FilterMode::Linear;
@@ -555,7 +573,7 @@ bool render_scene_area(dev::IRenderDevice& device, SceneResources& res,
       return fail("bind_pipeline 失败: " + s.message);
     }
     const ScenePC pc = make_pc(*camera);
-    if (auto s = cmd.value()->push_constants(0x11u, 0, sizeof(pc), &pc); !s.ok()) {
+    if (auto s = cmd.value()->push_constants(cmd.value()->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
       return fail("push_constants 失败: " + s.message);
     }
     if (auto s = cmd.value()->bind_vertex_buffer(vb->id(), 0, 0); !s.ok()) {

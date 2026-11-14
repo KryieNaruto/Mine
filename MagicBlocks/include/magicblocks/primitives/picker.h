@@ -39,9 +39,32 @@ struct PickHit {
   Vec3 normal{0.0f, 0.0f, 1.0f};
   // 命中的三角形在网格里的索引（`kNoTriangle` = 非三角网格命中）。
   std::uint32_t triangle = 0;
+  // `normal` 是否是本次命中的真法线。false 时 `normal` 是占位默认值,
+  // 调用方不得据此判断"该往哪个方向放东西"(见 GAP-P1)。
+  bool normal_known = false;
   bool valid() const { return distance >= 0.0f; }
 };
 inline constexpr std::uint32_t kNoTriangle = 0xFFFFFFFFu;
+
+// 窄相位回填结果。**为什么单独一个结构体而不是只回一个 t**:
+// 早先 `NarrowPhase` 的签名是 `bool(entity, ray, float* out_t)`,窄相位
+// 物理上无法把法线与三角形索引带回来,于是 `pick_scene` 在两条路径
+// (`pick_linear` / `pick_bvh`)里各自硬编码了一个 `normal = (0,0,1)`。
+// 后果是"积木落在哪里"永远按 +Z 走 —— 点顶面也往 +Z 放,肉眼极难发现,
+// 因为方块本来看起来就在那儿。这是 design §6.2 的 GAP-P1。
+// 现在把回填结果打包,窄相位想给什么就给什么,`pick_scene` 不再编造。
+struct PickNarrow {
+  // 从射线起点算起的距离(沿 `Ray::direction` 的 t)。
+  float t = -1.0f;
+  // 命中点的世界法线(单位向量,朝向射线来向)。
+  // 窄相位若给不出真法线,必须**留空**(默认值)并让 picker 报错,
+  // 而不是随便填一个 —— D8「失败即报错,不静默降级」。
+  Vec3 normal{0.0f, 0.0f, 0.0f};
+  // 命中的三角形索引;非三角网格(如 AABB 粗拾取)用 `kNoTriangle`。
+  std::uint32_t triangle = kNoTriangle;
+  // 窄相位是否真的填了 `normal`。false = 只有 t 可信,法线未知。
+  bool has_normal = false;
+};
 
 struct PickStats {
   std::uint32_t entities_tested = 0;
@@ -101,10 +124,15 @@ class IPicker {
 
   // 用屏幕点拾取场景里最近的 object。返回 false = 什么也没点到。
   //
-  // 宽相位用登记的 AABB；窄相位只能由调用方提供（picker 不认识网格格式）。
-  // 传 nullptr 的 `narrow` 就退化成"AABB 命中即算命中" —— 足够用于
-  // gizmo 的粗拾取与"选中某个积木"这类不要求精度的场景。
-  using NarrowPhase = bool (*)(std::uint32_t entity, const Ray& ray, float* out_t);
+  // 宽相位用登记的 AABB;窄相位只能由调用方提供(picker 不认识网格格式)。
+  //
+  // **法线契约(GAP-P1 修复后)**:
+  //   - 传了 `narrow` 且它 `has_normal = true` → `PickHit::normal` 是**真法线**;
+  //   - 传了 `narrow` 但它 `has_normal = false` → `PickHit::normal` 保留默认值
+  //     `(0,0,1)`,调用方**必须**自己判断(见 `PickHit::normal_known`);
+  //   - 传 `nullptr`(纯 AABB 粗拾取)→ 法线未知,`normal_known = false`。
+  // 无论如何都不会再出现"picker 自己编一个法线冒充真值"。
+  using NarrowPhase = bool (*)(std::uint32_t entity, const Ray& ray, PickNarrow* out);
   virtual bool pick_scene(const ICamera& camera, float px, float py, PickHit* out,
                           NarrowPhase narrow = nullptr) = 0;
 

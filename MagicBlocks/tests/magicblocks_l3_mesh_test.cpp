@@ -14,7 +14,7 @@
 
 namespace mbp = magicblocks::primitives;
 
-TEST(Mesh, VertexLayoutHasFourContiguousLocations) {
+TEST(Mesh, VertexLayoutHasLocationsZeroToThree) {
   const auto layout = mbp::mesh_vertex_layout();
   ASSERT_EQ(layout.bindings.size(), 1u);
   EXPECT_EQ(layout.bindings[0].binding, 0u);
@@ -22,9 +22,11 @@ TEST(Mesh, VertexLayoutHasFourContiguousLocations) {
   EXPECT_FALSE(layout.bindings[0].instanced);
 
   ASSERT_EQ(layout.attributes.size(), 4u);
-  // location 必须从 0 连续，不能跳号（L1 的硬规定）
+  // location 0..3 是**写死的**（mesh_vertex_layout 里的常量），这里断言的是它没被
+  // 改乱 —— 不是"L1 要求连续"。L1 只要求 location 不重复；跨流跳号是常态
+  // （实例流在 8..14），流内的 0..3 也只是 l3SceneVS 顶点流的反射产物。
   for (std::size_t i = 0; i < layout.attributes.size(); ++i) {
-    EXPECT_EQ(layout.attributes[i].location, i) << "location 出现跳号";
+    EXPECT_EQ(layout.attributes[i].location, i) << "mesh_vertex_layout 的 location 被改乱了";
     EXPECT_EQ(layout.attributes[i].binding, 0u);
   }
 }

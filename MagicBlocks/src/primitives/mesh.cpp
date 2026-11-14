@@ -17,7 +17,9 @@ VertexLayout mesh_vertex_layout() {
   vert_binding.instanced = false;
   layout.bindings.push_back(vert_binding);
 
-  // location 必须从 0 连续，不能跳号（L1 明确禁止）。
+  // 0..3 是**反射产物的事实**（l3SceneVS 的顶点流就是 location 0,1,2,3），不是
+  // L1 的规则 —— L1 现在唯一的硬约束是"location 不重复"，跨流允许跳号
+  // （实例流落在 8..14）。这里照抄反射结果即可。
   resources::VertexAttribute a{};
   a.binding = 0;
 

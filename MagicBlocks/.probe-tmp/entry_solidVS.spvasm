@@ -1,0 +1,51 @@
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %solidVS "solidVS" %gl_Position %entryPointParam_solidVS_vColor %v_inPosition %v_inColor
+               OpSource Slang 1
+               OpName %v_inColor "v.inColor"
+               OpName %v_inPosition "v.inPosition"
+               OpName %solidVSPushConstants_std430 "solidVSPushConstants_std430"
+               OpMemberName %solidVSPushConstants_std430 0 "view_proj"
+               OpName %solidVSpc "solidVSpc"
+               OpName %entryPointParam_solidVS_vColor "entryPointParam_solidVS.vColor"
+               OpName %solidVS "solidVS"
+               OpDecorate %v_inColor Location 1
+               OpDecorate %v_inPosition Location 0
+               OpDecorate %solidVSPushConstants_std430 Block
+               OpMemberDecorate %solidVSPushConstants_std430 0 Offset 0
+               OpMemberDecorate %solidVSPushConstants_std430 0 ColMajor
+               OpMemberDecorate %solidVSPushConstants_std430 0 MatrixStride 16
+               OpDecorate %gl_Position BuiltIn Position
+               OpDecorate %entryPointParam_solidVS_vColor Location 0
+       %void = OpTypeVoid
+          %9 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+        %int = OpTypeInt 32 1
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+      %int_0 = OpConstant %int 0
+    %v3float = OpTypeVector %float 3
+%_ptr_Input_v3float = OpTypePointer Input %v3float
+    %float_1 = OpConstant %float 1
+%mat4v4float = OpTypeMatrix %v4float 4
+%solidVSPushConstants_std430 = OpTypeStruct %mat4v4float
+%_ptr_PushConstant_solidVSPushConstants_std430 = OpTypePointer PushConstant %solidVSPushConstants_std430
+%_ptr_PushConstant_mat4v4float = OpTypePointer PushConstant %mat4v4float
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+  %v_inColor = OpVariable %_ptr_Input_v4float Input
+%v_inPosition = OpVariable %_ptr_Input_v3float Input
+  %solidVSpc = OpVariable %_ptr_PushConstant_solidVSPushConstants_std430 PushConstant
+%gl_Position = OpVariable %_ptr_Output_v4float Output
+%entryPointParam_solidVS_vColor = OpVariable %_ptr_Output_v4float Output
+    %solidVS = OpFunction %void None %9
+         %22 = OpLabel
+         %23 = OpLoad %v4float %v_inColor
+         %24 = OpLoad %v3float %v_inPosition
+         %25 = OpCompositeConstruct %v4float %24 %float_1
+         %26 = OpAccessChain %_ptr_PushConstant_mat4v4float %solidVSpc %int_0
+         %27 = OpLoad %mat4v4float %26
+         %28 = OpMatrixTimesVector %v4float %27 %25
+               OpStore %gl_Position %28
+               OpStore %entryPointParam_solidVS_vColor %23
+               OpReturn
+               OpFunctionEnd

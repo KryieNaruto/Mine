@@ -7,6 +7,7 @@
 //  - 每个用例都先跑一遍 allocator->validate(),内部不一致立刻红;
 //  - 门控用例(G4)在 ctest 侧跑脚本,不在这里重复实现。
 #include <gtest/gtest.h>
+#include "magicblocks/resources/shader_reflection.h"
 
 #include <array>
 #include <cmath>
@@ -79,14 +80,41 @@ std::unique_ptr<dev::IRenderDevice> require_sw_device() {
 // L1 只校验管线对象与光栅/深度状态映射,不重复验证着色器本身。
 res::PipelineDesc graphics_desc() {
   res::PipelineDesc p;
-  p.stages.push_back({res::ShaderStage::Vertex,
-                      reinterpret_cast<const std::uint8_t*>(mb::shaders::kFullscreenVert),
-                      mb::shaders::kFullscreenVertSize});
-  p.stages.push_back({res::ShaderStage::Fragment,
-                      reinterpret_cast<const std::uint8_t*>(mb::shaders::kFullscreenFrag),
-                      mb::shaders::kFullscreenFragSize});
-  p.vertexLayout.bindings.push_back({0, 12, false});
-  p.vertexLayout.attributes.push_back({0, 0, res::VertexFormat::Float3, 0});
+  // pName 必须是 SPIR-V 里真实的入口名：Slang 多入口之后不再叫 "main"。
+  res::ShaderModule vs{res::ShaderStage::Vertex,
+                       reinterpret_cast<const std::uint8_t*>(mb::shaders::kFullscreenVS),
+                       mb::shaders::kFullscreenVSSize};
+  vs.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kFullscreenVS");
+  res::ShaderModule fs{res::ShaderStage::Fragment,
+                       reinterpret_cast<const std::uint8_t*>(mb::shaders::kFullscreenFS),
+                       mb::shaders::kFullscreenFSSize};
+  fs.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kFullscreenFS");
+  p.stages.push_back(vs);
+  p.stages.push_back(fs);
+  // 顶点布局**必须来自反射**,不能手写。
+  //
+  // 踩过的坑（规则 I,2026-11-14）：这里原本硬编码
+  //     bindings.push_back({0, 12, false});
+  //     attributes.push_back({0, 0, res::VertexFormat::Float3, 0});
+  // 即"stride 12 + location 0 是 float3"。GLSL 时代 fullscreenVS 不读任何顶点属性
+  // （格位/颜色全由 gl_VertexIndex、gl_InstanceIndex 内建推导），所以一个没人消费的
+  // 假属性也不会报错。迁到 Slang 后 gl_VertexIndex 变成了 **Location 0 的 uint 属性**，
+  // 于是这份硬编码立刻变成两处违规：
+  //     Input-08733: Location 0 是 R32G32B32_SFLOAT，shader 要 uint32；
+  //     Input-07904: 缺 Location 1（v.gl_InstanceIndex）。
+  // 更要命的是 SwiftShader 在格式对不上时会去查 VK_FORMAT_UNDEFINED，
+  // 打一行 "UNSUPPORTED: Format: 0" 后**段错误** —— SELinux 上层只看到
+  // SEH 0xc0000005，完全看不出跟"顶点布局"有关，排查代价极高。
+  //
+  // 用 make_vertex_layout 而不是再手写一份：这也正是本次迁移的口径 ——
+  // 顶点布局的唯一权威是 slang 反射，测试里手抄一份就必然有一天抄漏。
+  auto lay = res::reflect::make_vertex_layout(res::reflect::EntryKey{"screen", "fullscreenVS", "vertex"});
+  if (lay.ok()) {
+    p.vertexLayout = lay.value();
+  } else {
+    // 反射失败说明产物/表坏了,不是本用例要考的事；留空让建管线处如实报错。
+    ADD_FAILURE() << "反射给不出 fullscreenVS 的顶点布局: " << lay.status().message;
+  }
   return p;
 }
 
@@ -639,12 +667,18 @@ TEST(Pipeline, DepthStateDefaultsAndConstWrite) {
 TEST(Pipeline, UsesPushConstantsOnly) {
   auto d = require_sw_device();
   if (!d) return;
+  // push 尺寸必须与反射一致（规则 I 的尺寸契约）。这里**不**再随手写 64：
+  // fullscreenVS/FS 在规则 I 落地后 push 块归零（顶点索引改走注入顶点属性），
+  // 写死 64 会直接撞上"声明 64 / 反射 0"的静态错值。
   res::PipelineDesc pd = graphics_desc();
-  pd.push_constant_bytes = 64;
+  auto pc = mb::resources::reflect::find_push_constants_by_entry(
+      pd.stages.front().entry_point);
+  ASSERT_TRUE(pc.ok()) << pc.status().message;
+  pd.push_constant_bytes = pc.value()->size_bytes;
   auto p = d->create_pipeline(pd);
   ASSERT_TRUE(p.ok()) << p.message();
   EXPECT_EQ(p.value()->descriptor_set_count(), 0u) << "R4:本轮不建描述符集";
-  EXPECT_EQ(p.value()->push_constant_bytes(), 64u);
+  EXPECT_EQ(p.value()->push_constant_bytes(), pc.value()->size_bytes);
 
   // 超出设备上限必须显式报错。
   res::PipelineDesc big = graphics_desc();
@@ -678,9 +712,38 @@ TEST(Command, RecordsAllOps) {
   ASSERT_TRUE(a->reserve_pages(res::MemoryKind::Uniform, 1).ok());
 
   // push constant 必须落在管线声明的区间内,否则是（正确的）InvalidArgument。
-  // 所以这里显式要一段 push constant 空间。
+  //
+  // 规则 I（2026-11-14）之后的构造方式：
+  //   fullscreenVS/FS 的反射 push 块都是 0（顶点索引改走注入顶点属性），
+  //   所以**不能**再凭空写 push_constant_bytes=64 —— 那 64 字节没有主人，
+  //   init() 会如实把 stageFlags 留成 0，随后 push_constants() 按
+  //   VUID-vkCmdPushConstants-offset-01795 拒绝（这正是本次要考的语义）。
+  //   本用例的目的是"push constant 命令能被录进命令流"，所以换用仓库里
+  //   真正声明了 push 的顶点入口 l3SceneVS（128B），尺寸从反射取。
   res::PipelineDesc pd = graphics_desc();
-  pd.push_constant_bytes = 64;
+  {
+    auto pc = mb::resources::reflect::find_push_constants_by_entry("l3SceneVS");
+    ASSERT_TRUE(pc.ok()) << pc.status().message;
+    // 用 l3SceneVS/l3SceneFS 这对**配套**入口顶替默认的 fullscreenVS/FS。
+    // 不能只换 VS：l3SceneVS 的输出（vColor/vUv…）必须由 l3SceneFS 对应接收，
+    // 否则校验层会报 OpEntryPoint-07754（两个阶段同名变量类型不一致）。
+    res::ShaderModule vs{res::ShaderStage::Vertex,
+                         reinterpret_cast<const std::uint8_t*>(mb::shaders::kL3SceneVS),
+                         mb::shaders::kL3SceneVSSize};
+    vs.entry_point = "l3SceneVS";
+    res::ShaderModule fs{res::ShaderStage::Fragment,
+                         reinterpret_cast<const std::uint8_t*>(mb::shaders::kL3SceneFS),
+                         mb::shaders::kL3SceneFSSize};
+    fs.entry_point = "l3SceneFS";
+    pd.stages[0] = vs;
+    pd.stages[1] = fs;
+    // 顶点布局同样来自反射，不手写（规则 I：反射是唯一权威）。
+    auto lay = res::reflect::make_vertex_layout(
+        res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"});
+    ASSERT_TRUE(lay.ok()) << lay.status().message;
+    pd.vertexLayout = lay.value();
+    pd.push_constant_bytes = pc.value()->size_bytes;
+  }
   auto pr = d->create_pipeline(pd);
   ASSERT_TRUE(pr.ok()) << pr.message();
   res::IPipeline* pl = pr.value().get();
@@ -734,7 +797,17 @@ TEST(Command, RecordsAllOps) {
   ASSERT_TRUE(cl->draw_instanced(din).ok());
 
   const float color[4] = {1.0f, 0.0f, 0.0f, 1.0f};
-  ASSERT_TRUE(cl->push_constants(0x1u, 0, sizeof(color), color).ok());
+  // 阶段位取管线**真实声明的**那份，不写死 0x1。
+  //
+  // 这条管线用的是 fullscreenVS/FS，两者的反射 push 块都是 0；下面为了考
+  // "push constant 命令能被录下来"显式声明了 push_constant_bytes=64，
+  // 于是 init() 走兜底把 stageFlags 置成 V|F。此时只推 0x1(VERTEX) 会让
+  // FRAGMENT 那一位落在"声明了却没人推"的状态 —— 正是
+  // VUID-vkCmdPushConstants-offset-01796 报的那条。
+  auto* vcl_stage = dynamic_cast<backend::VulkanCommandList*>(cl);
+  ASSERT_NE(vcl_stage, nullptr);
+  ASSERT_TRUE(cl->push_constants(vcl_stage->push_constant_stage_mask(), 0, sizeof(color), color)
+                  .ok());
 
   res::Viewport vpt;
   vpt.width = 16.0f;
@@ -788,6 +861,16 @@ TEST(Command, RejectsInvalidRecordingOrder) {
   ASSERT_TRUE(cl->begin_pass(rp).ok());
   EXPECT_EQ(cl->submit_and_wait().code, dev::StatusCode::InvalidArgument)
       << "未 end_pass 就提交必须拒绝";
+
+  // 断言做完之后必须把 pass 关掉再离开。
+  //
+  // 前半截是本用例**故意**制造的非法状态（提交半个 pass），这是正当的负向测试；
+  // 但"故意非法一次"和"让命令缓冲带着半个 pass 析构"是两件事：析构会直接
+  // vkEndCommandBuffer，于是再撞一条
+  //   VUID-vkEndCommandBuffer-commandBuffer-00060（pass 仍 active）
+  //   VUID-vkQueueSubmit-pCommandBuffers-00070（缓冲还是 unrecorded 态）
+  // 那是用例自己没有收尾，不是被测系统的问题 —— 负向断言不该留下真 ERROR。
+  EXPECT_TRUE(cl->end_pass().ok()) << "收尾 end_pass 必须成功";
 }
 
 // ================================================================ R5 上传路径
@@ -819,6 +902,52 @@ TEST(Upload, StagingGoesThroughAllocator) {
   const dev::u64 new_pages = after.vma_alloc_count - before.vma_alloc_count;
   EXPECT_EQ(new_pages, 0u) << "8 次上传不应新开 vma 页(应由 staging 桶复用)";
   EXPECT_TRUE(a->validate().ok()) << a->validate().message;
+}
+
+// 设备页**缓冲**上传必须归还暂存子块。
+//
+// 这是一条真实的线上事故回归：VulkanBuffer::flush_pending 有两个分支 ——
+// 目标可映射（Staging 用途）那条逐条 commit 后归还了暂存子块，目标在设备页
+// （Vertex/Index/Uniform）的那条却漏了。每帧上传一次就永久吃掉一个 64 KiB
+// 槽位，Host 页 8 MB / 64 KiB = 128 槽，约两秒后 Staging 桶耗干，此后所有
+// 上传都报 "当前页无空位 —— 请先 reserve_pages()"，画面停在坏掉的那一帧。
+//
+// 断言方式：连传多次之后，Staging 桶的活块占用必须回到上传前的水平（允许
+// 常驻开销，但不允许随上传次数线性增长）。
+TEST(Upload, DevicePageUploadReturnsStagingSlots) {
+  auto d = require_sw_device();
+  if (!d) return;
+  res::IMemoryAllocator* a = d->memory_allocator();
+  ASSERT_NE(a, nullptr);
+  ASSERT_TRUE(a->reserve_pages(res::MemoryKind::Staging, 1).ok());
+  ASSERT_TRUE(a->reserve_pages(res::MemoryKind::Vertex, 1).ok());
+
+  // 顶点用途 → 落在设备页，走的正是漏归还的那条分支。
+  res::BufferDesc bd;
+  bd.size = 64 * 1024;
+  bd.usage = res::BufferUsage::Vertex;
+  auto br = d->create_buffer(bd);
+  ASSERT_TRUE(br.ok()) << br.message();
+  res::IBuffer* buf = br.value().get();
+
+  std::vector<std::uint8_t> data(bd.size, 0x5a);
+  const std::size_t kStagingIdx = static_cast<std::size_t>(res::MemoryKind::Staging);
+
+  // 先跑一次，把"常驻"的那部分开销量出来作为基线。
+  ASSERT_TRUE(buf->upload(data.data(), data.size()).ok());
+  buf->flush_pending();
+  const dev::u64 baseline = a->stats().bucket_bytes_in_use[kStagingIdx];
+
+  const int kRounds = 40;
+  for (int i = 0; i < kRounds; ++i) {
+    const auto s = buf->upload(data.data(), data.size());
+    ASSERT_TRUE(s.ok()) << "第 " << i << " 次上传失败: " << s.message;
+    buf->flush_pending();
+  }
+
+  // 泄漏时这里会是 baseline + 40 × 64 KiB ≈ 2.5 MB。
+  EXPECT_EQ(a->stats().bucket_bytes_in_use[kStagingIdx], baseline)
+      << "设备页上传没有归还暂存子块（Staging 桶随上传次数线性增长）";  EXPECT_TRUE(a->validate().ok()) << a->validate().message;
 }
 
 // ================================================================ 整体一致性
@@ -971,9 +1100,309 @@ TEST(PipelineSampledTexture, RejectsOutOfRangeSlot) {
   ASSERT_TRUE(cl.value()->end_pass().ok());
 }
 
-// P0:命令录制 —— bind_sampled_texture 进入命令流,句柄按偏移打包(M3)。
-TEST(PipelineSampledTexture, RecordsIntoCommandStream) {
+// L1:draw_indexed 必须把 first_instance 保留进命令流。
+//
+// 这是一条**曾经真实存在、且完全静默**的缺陷的回归护栏:DrawArgs 里
+// first_instance 与 vertex_offset 是两个不同参数,而 RecordedCommand 只有一个
+// 有符号槽 i(被 vertex_offset 占用)。原先 draw_indexed 直接把 first_instance
+// 丢掉,设备态 vkCmdDrawIndexed 的第四参恒传 0。
+//
+// 后果不是报错,而是"每个 draw 都画第 0 个实例":调用方按索引切片传
+// first_instance=i,几何各自正确,颜色/材质却全部取自 0 号实例。涂鸦的 3D
+// 挤出体就是这样 —— 每笔位置对、颜色全串成同一笔的蓝色,屏幕上一块均匀色板,
+// 而 stats 里的 draw/index 计数完全正常,无处可查。
+//
+// 长期没被抓住的原因:此前唯一的实例化路径走 draw_instanced,draw_indexed
+// 从来没被传过非零的 first_instance。
+TEST(DrawIndexed, FirstInstanceSurvivesIntoCommandStream) {
   auto d = require_sw_device();
+  if (!d) return;
+
+  // 分页分配器不会自己长页:先预取 Index 桶的一页,否则 create_buffer
+  // 明确报"当前页无空位"(L1 既定契约,不是失败)。
+  ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Index, 1).ok());
+
+  res::PipelineDesc pd = graphics_desc();
+  auto pr = d->create_pipeline(pd);
+  ASSERT_TRUE(pr.ok()) << pr.message();
+  res::IPipeline* pl = pr.value().get();
+
+  res::BufferDesc ibd;
+  ibd.size = 4096;
+  ibd.usage = res::BufferUsage::Index;
+  auto ib = d->create_buffer(ibd);
+  ASSERT_TRUE(ib.ok()) << ib.message();
+
+  dev::TargetDesc td;
+  td.kind = dev::TargetDesc::Kind::Offscreen;
+  td.extent = {16, 16};
+  td.with_depth = false;
+  auto tgt = d->create_offscreen_target(td);
+  ASSERT_TRUE(tgt.ok()) << tgt.message();
+
+  auto cr = d->create_command_list();
+  ASSERT_TRUE(cr.ok()) << cr.message();
+  auto* vcl = dynamic_cast<mb::backend::VulkanCommandList*>(cr.value().get());
+  ASSERT_NE(vcl, nullptr);
+
+  res::RenderPassDesc rp;
+  rp.target = tgt.value().get();
+  rp.clear_color = true;
+  ASSERT_TRUE(vcl->begin_pass(rp).ok());
+  ASSERT_TRUE(vcl->bind_pipeline(pl, pl->hash()).ok());
+  ASSERT_TRUE(vcl->bind_index_buffer(ib.value()->id(), res::IndexFormat::UInt32, 0).ok());
+
+  res::DrawArgs di;
+  di.index_count = 6;
+  di.instance_count = 1;
+  di.first_index = 36;
+  di.vertex_offset = 0;
+  di.first_instance = 7;
+  ASSERT_TRUE(vcl->draw_indexed(di).ok()) << "合法参数不该被拒绝";
+
+  const mb::backend::RecordedCommand* drawn = nullptr;
+  for (const auto& c : vcl->recorded()) {
+    if (c.op == mb::backend::CommandOp::DrawIndexed) drawn = &c;
+  }
+  ASSERT_NE(drawn, nullptr) << "draw_indexed 必须进命令流";
+  EXPECT_EQ(drawn->a, 6u) << "index_count";
+  EXPECT_EQ(drawn->c, 36u) << "first_index";
+  // 关键断言:first_instance 必须落进 f[0](与 draw_instanced 同口径)。
+  EXPECT_EQ(static_cast<std::uint32_t>(drawn->f[0]), 7u)
+      << "first_instance 必须保留 —— 丢了会让每个切片都画第 0 个实例";
+  EXPECT_EQ(drawn->i, 0) << "vertex_offset 仍占用 i,不得被 first_instance 挤掉";
+
+  // pass 必须显式收尾再离开。
+  //
+  // 命令缓冲析构时它会 vkEndCommandBuffer；若此刻 render pass 还开着，验证层报
+  //   VUID-vkEndCommandBuffer-commandBuffer-00060
+  //   "there must not be an active render pass instance"
+  // 这条**不影响任何断言** —— 用例照样 PASSED，只是每帧一条 ERROR。
+  // 用例自己开的 pass 要自己关，这不是被测系统的责任。
+  ASSERT_TRUE(vcl->end_pass().ok());
+}
+
+// 对照:draw_indexed 与 draw_instanced 携带 first_instance 的方式必须一致,
+// 免得两条实例化路径各自漂移。
+TEST(DrawIndexed, FirstInstanceMatchesDrawInstanced) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Index, 1).ok());
+
+  res::PipelineDesc pd = graphics_desc();
+  auto pr = d->create_pipeline(pd);
+  ASSERT_TRUE(pr.ok()) << pr.message();
+  res::IPipeline* pl = pr.value().get();
+
+  res::BufferDesc ibd;
+  ibd.size = 4096;
+  ibd.usage = res::BufferUsage::Index;
+  auto ib = d->create_buffer(ibd);
+  ASSERT_TRUE(ib.ok()) << ib.message();
+
+  dev::TargetDesc td;
+  td.kind = dev::TargetDesc::Kind::Offscreen;
+  td.extent = {16, 16};
+  td.with_depth = false;
+  auto tgt = d->create_offscreen_target(td);
+  ASSERT_TRUE(tgt.ok()) << tgt.message();
+
+  auto cr = d->create_command_list();
+  ASSERT_TRUE(cr.ok()) << cr.message();
+  auto* vcl = dynamic_cast<mb::backend::VulkanCommandList*>(cr.value().get());
+  ASSERT_NE(vcl, nullptr);
+
+  res::RenderPassDesc rp;
+  rp.target = tgt.value().get();
+  rp.clear_color = true;
+  ASSERT_TRUE(vcl->begin_pass(rp).ok());
+  ASSERT_TRUE(vcl->bind_pipeline(pl, pl->hash()).ok());
+  ASSERT_TRUE(vcl->bind_index_buffer(ib.value()->id(), res::IndexFormat::UInt32, 0).ok());
+
+  res::DrawArgs di;
+  di.index_count = 3;
+  di.instance_count = 2;
+  di.first_index = 0;
+  di.first_instance = 5;
+  ASSERT_TRUE(vcl->draw_indexed(di).ok());
+
+  res::DrawArgs din;
+  din.vertex_count = 3;
+  din.instance_count = 2;
+  din.first_instance = 5;
+  ASSERT_TRUE(vcl->draw_instanced(din).ok());
+
+  std::uint32_t seen_indexed = 0;
+  std::uint32_t seen_instanced = 0;
+  bool have_indexed = false;
+  bool have_instanced = false;
+  for (const auto& c : vcl->recorded()) {
+    if (c.op == mb::backend::CommandOp::DrawIndexed) {
+      seen_indexed = static_cast<std::uint32_t>(c.f[0]);
+      have_indexed = true;
+    }
+    if (c.op == mb::backend::CommandOp::DrawInstanced) {
+      seen_instanced = static_cast<std::uint32_t>(c.f[0]);
+      have_instanced = true;
+    }
+  }
+  ASSERT_TRUE(have_indexed);
+  ASSERT_TRUE(have_instanced);
+  EXPECT_EQ(seen_indexed, seen_instanced)
+      << "draw_indexed 与 draw_instanced 必须用同一种方式携带 first_instance";
+  EXPECT_EQ(seen_indexed, 5u);
+
+  // 同 FirstInstanceSurvivesIntoCommandStream：用例自己开的 pass 要自己关，
+  // 否则命令缓冲析构时 vkEndCommandBuffer 撞 00060（PASSED 但每帧一条 ERROR）。
+  ASSERT_TRUE(vcl->end_pass().ok());
+}
+
+// ================================================================ draw_indexed 参数顺序
+//
+// 像素级回归：只有这里才能抓住"first_instance 被喂到 vertexOffset"这类错位。
+//
+// 背景（真实事故）：vulkan_device_frame.cpp 里写成
+//     vkCmdDrawIndexed(cmd, c.a, c.b, c.c, first_instance, 0);
+// 而该函数是 (cmd, indexCount, instanceCount, firstIndex, vertexOffset,
+// firstInstance) —— first_instance 落进了 vertexOffset，真正的 firstInstance
+// 恒为 0。于是每个切片都画第 0 个实例（颜色全错），并且顶点索引整体偏移
+// first_instance：切片的**最后一个索引越界**，对应的三角形被整片丢弃。
+// 屏幕现象是"灰色画布平面只剩一半（一个直角三角形）"，而 CPU 侧缓冲、
+// 索引切片、几何全都正确 —— 名字级断言（只查 f[0]）完全看不出，必须查像素。
+//
+// 本测试：一个 4 顶点矩形、6 个索引、first_instance = 1。
+//   若 vertexOffset 被错填成 1 → 第二个三角形 (0,2,3) 变成 (1,3,4)，
+//   索引 4 越界 → 矩形只剩一个三角形 → 左上角块是清屏色 → 断言失败。
+TEST(DrawIndexed, FirstInstanceDoesNotLeakIntoVertexOffset) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  constexpr dev::u32 kW = 32;
+  constexpr dev::u32 kH = 32;
+  ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Vertex, 1).ok());
+  ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Index, 1).ok());
+  ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Staging, 1).ok());
+
+  // 顶点：NDC，覆盖中心的矩形（比整屏小，留出边界便于判读）
+  const float verts[4][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, 0.5f}};
+  res::BufferDesc vbd;
+  vbd.size = sizeof(verts);
+  vbd.usage = res::BufferUsage::Vertex;
+  auto vb = d->create_buffer(vbd);
+  ASSERT_TRUE(vb.ok()) << vb.message();
+  ASSERT_TRUE(vb.value()->upload(verts, sizeof(verts)).ok());
+  vb.value()->flush_pending();  // 不 flush,Staging 批不提交 → 顶点是垃圾
+
+  // 索引：两个三角形共用对角线 0-2
+  const std::uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+  res::BufferDesc ibd;
+  ibd.size = sizeof(idx);
+  ibd.usage = res::BufferUsage::Index;
+  auto ib = d->create_buffer(ibd);
+  ASSERT_TRUE(ib.ok()) << ib.message();
+  ASSERT_TRUE(ib.value()->upload(idx, sizeof(idx)).ok());
+  ib.value()->flush_pending();  // 同上
+
+  res::PipelineDesc pd;
+  {
+    res::ShaderModule s{res::ShaderStage::Vertex,
+                        reinterpret_cast<const std::uint8_t*>(mb::shaders::kPixelRegressionVS),
+                        mb::shaders::kPixelRegressionVSSize};
+    s.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kPixelRegressionVS");
+    pd.stages.push_back(s);
+  }
+  {
+    res::ShaderModule s{res::ShaderStage::Fragment,
+                        reinterpret_cast<const std::uint8_t*>(mb::shaders::kPixelRegressionFS),
+                        mb::shaders::kPixelRegressionFSSize};
+    s.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kPixelRegressionFS");
+    pd.stages.push_back(s);
+  }
+  pd.vertexLayout.bindings.push_back({0, 8, false});
+  pd.vertexLayout.attributes.push_back({0, 0, res::VertexFormat::Float2, 0});
+  // 深度开关必须与目标同口径：目标没有深度附件，管线也不能要。
+  pd.depth.depthTest = false;
+  pd.depth.depthWrite = false;
+  // 不混合：输出就是最终像素，判据最直接。
+  pd.blend.enabled = false;
+  pd.raster.cull = res::CullMode::None;
+  pd.primitive = res::PrimitiveType::TriangleList;
+  pd.samples = 1;
+  pd.push_constant_bytes = 0;
+  auto pr = d->create_pipeline(pd);
+  ASSERT_TRUE(pr.ok()) << pr.message();
+
+  dev::TargetDesc td;
+  td.kind = dev::TargetDesc::Kind::Offscreen;
+  td.extent = {kW, kH};
+  td.with_depth = false;
+  td.format = dev::Format::RGBA8_UNORM;
+  auto tgt = d->create_offscreen_target(td);
+  ASSERT_TRUE(tgt.ok()) << tgt.message();
+
+  auto cr = d->create_command_list();
+  ASSERT_TRUE(cr.ok()) << cr.message();
+  res::ICommandList* cl = cr.value().get();
+
+  res::RenderPassDesc rp;
+  rp.target = tgt.value().get();
+  rp.clear_color = true;
+  rp.clear_color_rgba[0] = 0.0f;
+  rp.clear_color_rgba[1] = 0.0f;
+  rp.clear_color_rgba[2] = 0.0f;
+  rp.clear_color_rgba[3] = 1.0f;
+  rp.clear_depth = false;
+  ASSERT_TRUE(cl->begin_pass(rp).ok());
+
+  res::Viewport vp;
+  vp.width = static_cast<float>(kW);
+  vp.height = static_cast<float>(kH);
+  vp.min_depth = 0.0f;
+  vp.max_depth = 1.0f;
+  ASSERT_TRUE(cl->set_viewport(vp).ok());
+  res::ScissorRect sc{};
+  sc.width = kW;
+  sc.height = kH;
+  ASSERT_TRUE(cl->set_scissor(sc).ok());
+
+  ASSERT_TRUE(cl->bind_pipeline(pr.value().get(), pr.value()->hash()).ok());
+  ASSERT_TRUE(cl->bind_vertex_buffer(vb.value()->id(), 0, 0).ok());
+  ASSERT_TRUE(cl->bind_index_buffer(ib.value()->id(), res::IndexFormat::UInt32, 0).ok());
+
+  res::DrawArgs da;
+  da.index_count = 6;
+  da.instance_count = 1;
+  da.first_index = 0;
+  da.vertex_offset = 0;
+  da.first_instance = 1;  // ← 正是它曾被错喂给 vertexOffset
+  ASSERT_TRUE(cl->draw_indexed(da).ok());
+  ASSERT_TRUE(cl->end_pass().ok());
+  const dev::Status sub = d->submit_command_list(*cl);
+  ASSERT_TRUE(sub.ok()) << sub.message;
+
+  std::vector<std::uint8_t> px(static_cast<std::size_t>(kW) * kH * 4, 0);
+  ASSERT_TRUE(tgt.value()->readback_rgba8(px.data(), px.size()).ok());
+
+  // 一个像素的红通道（pixel_regression.frag 输出纯红，清屏色红=0）。
+  auto lum = [&](int x, int y) -> int { return px[(static_cast<std::size_t>(y) * kW + x) * 4 + 0]; };
+
+  // 矩形在 NDC 里覆盖画面中间一半 → 像素 [8,24) × [8,24)。
+  // 四个象限各取一点：左上(10,10) 与 右下(21,21) 分属**不同三角形**
+  // —— 沿对角线 (0)-(2) 切开，0=(8,24) 1=(24,24) 2=(24,8) 3=(8,8)。
+  // 左上点落在三角形 (0,2,3) 里，右下落 (0,1,2)。只要有一个是清屏色，
+  // 就说明有个三角形没画出来。
+  EXPECT_GT(lum(10, 10), 8) << "三角形 (0,2,3) 缺失 —— 顶点索引整体偏移了";
+  EXPECT_GT(lum(21, 21), 8) << "三角形 (0,1,2) 缺失";
+  EXPECT_GT(lum(10, 21), 8) << "三角形 (0,2,3) 缺失（左下取样）";
+  EXPECT_GT(lum(21, 10), 8) << "三角形 (0,1,2) 缺失（右上取样）";
+  // 矩形之外必须是清屏色：确认没有把顶点拉到画面外。
+  EXPECT_LT(lum(1, 1), 8) << "矩形左上角之外不该有内容";
+  EXPECT_LT(lum(30, 30), 8) << "矩形右下角之外不该有内容";
+}
+
+// P0:命令录制 —— bind_sampled_texture 进入命令流,句柄按偏移打包(M3)。
+TEST(PipelineSampledTexture, RecordsIntoCommandStream) {  auto d = require_sw_device();
   if (!d) return;
   res::IMemoryAllocator* a = d->memory_allocator();
   ASSERT_NE(a, nullptr);
@@ -1085,7 +1514,17 @@ TEST(SyncModel, BufferLifecycleAcrossFrameRing) {
   // 兼容(VUID-vkCmdDraw-renderPass-02684),否则 validation 直接报红。
   // 这里要的只是"命令流里引用这块顶点缓冲",不需要深度语义,故显式关掉。
   res::PipelineDesc pd = graphics_desc();
-  pd.push_constant_bytes = 64;
+  // 不设 push_constant_bytes：
+  //
+  // 曾写 `pd.push_constant_bytes = 64;`，理由是"测 push 前要有个合法的 range"。
+  // 但 graphics_desc() 用的是 fullscreenVS/fullscreenFS，而这两个入口的产物里
+  // **没有任何 push 块**（反射表 `// push constant：无`）。声明 64B 等于让管线
+  // 声称"我要用 64 字节 push"，而没有任何阶段认领它 —— Vulkan 上这是
+  // VUID-VkPushConstantRange-stageFlags-requiredbitmask（stageFlags 不能为 0），
+  // 而退成 V|F 又会让 range 里出现无人推的悬空区间。
+  //
+  // 本用例要验的是同步/帧环语义（缓冲引用计数、退休栈），跟 push constant 无关，
+  // 所以正确做法是**声明 shader 真实拥有的东西**：什么都不声明。
   pd.depth.depthTest = false;
   pd.depth.depthWrite = false;
   auto pr = d->create_pipeline(pd);
@@ -1331,24 +1770,44 @@ TEST(SyncModel, UiAndSdkChannelsStayIndependent) {
 
   // ---- SDK 通道:一条命令流,用 fullscreen 自检网格画出 4x4 色块 ----
   //
-  // 【管线形状必须与 fullscreen.vert 的约定逐位一致】
-  // 那个着色器**不读顶点缓冲**,格位与颜色全部由 gl_VertexIndex /
-  // gl_InstanceIndex 程序化推导(见 shaders/fullscreen.vert 顶部注释),
-  // 所以:
-  //   - 不能设 push_constant_bytes(声明了却没有 shader 用 → 布局不一致);
-  //   - 不能声明顶点输入(graphics_desc() 绑的属性没人消费,只会让
-  //     校验层报 "attribute not consumed");
-  //   - 绘制必须是 6 顶点 x 16 实例(TRIANGLE_LIST 四边形 x 4x4 格)。
-  // 这正是 draw_selftest_grid() 用的形状。曾经这里沿用 graphics_desc()
-  // 并只画 3 个顶点,结果是整屏只剩清屏色(纯黑)、实例 0 的红点根本落不进去,
-  // 而且不报错 —— 那会让本用例的"通道独立性"判据整个失去判别力。
+  // 【管线形状必须与 fullscreen.vert 的顶点输入契约逐位一致】
+  //
+  // ⚠️ 规则 I 之后这里的结论**反过来了**。旧注释写的是"不能声明顶点输入",
+  // 因为 GLSL 时代 gl_VertexIndex / gl_InstanceIndex 是驱动内建,没有属性可绑。
+  // 迁到 Slang 后它们被注入成两个真正的 `uint` 顶点属性:
+  //     Location 0 = gl_VertexIndex、Location 1 = gl_InstanceIndex、都是 R32_UINT
+  // 于是**必须**声明布局并绑缓冲,否则校验层报:
+  //     Input-08733: Location 0 的格式不是 uint32
+  //     Input-07904: 缺 Location 1(v.gl_InstanceIndex)
+  // 而 SwiftShader 在格式对不上时会去查 VK_FORMAT_UNDEFINED,打一行
+  // "UNSUPPORTED: Format: 0" 然后**段错误** —— 进程直接消失,看不出跟布局有关。
+  //
+  // 布局不再手写:它来自 slang 反射,这样"期望形状"和"产物"共用同一个权威来源
+  // （这正是本次迁移的核心口径 —— 顶点布局只认反射）。
+  //
+  // 仍然不设 push_constant_bytes:fullscreenVS/FS 的产物里没有任何 push 块
+  // （声明了却没有 shader 用会让布局不一致）。
+  // 绘制必须是 6 顶点 x 16 实例(TRIANGLE_LIST 四边形 x 4x4 格)。
   res::PipelineDesc pd;
-  pd.stages.push_back({res::ShaderStage::Vertex,
-                       reinterpret_cast<const std::uint8_t*>(mb::shaders::kFullscreenVert),
-                       mb::shaders::kFullscreenVertSize});
-  pd.stages.push_back({res::ShaderStage::Fragment,
-                       reinterpret_cast<const std::uint8_t*>(mb::shaders::kFullscreenFrag),
-                       mb::shaders::kFullscreenFragSize});
+  {
+    auto lay = res::reflect::make_vertex_layout(res::reflect::EntryKey{"screen", "fullscreenVS", "vertex"});
+    ASSERT_TRUE(lay.ok()) << "反射给不出 fullscreenVS 的顶点布局: " << lay.status().message;
+    pd.vertexLayout = lay.value();
+  }
+  {
+    res::ShaderModule s{res::ShaderStage::Vertex,
+                        reinterpret_cast<const std::uint8_t*>(mb::shaders::kFullscreenVS),
+                        mb::shaders::kFullscreenVSSize};
+    s.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kFullscreenVS");
+    pd.stages.push_back(s);
+  }
+  {
+    res::ShaderModule s{res::ShaderStage::Fragment,
+                        reinterpret_cast<const std::uint8_t*>(mb::shaders::kFullscreenFS),
+                        mb::shaders::kFullscreenFSSize};
+    s.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kFullscreenFS");
+    pd.stages.push_back(s);
+  }
   pd.depth.depthTest = false;
   pd.depth.depthWrite = false;
   // ⚠️ depthConstWrite 也必须显式关掉。create_pipeline 的派生规则是
@@ -1377,7 +1836,7 @@ TEST(SyncModel, UiAndSdkChannelsStayIndependent) {
     s = cl->bind_pipeline(pl, pl->hash());
     if (!s.ok()) return s;
     res::DrawArgs da;
-    da.vertex_count = 6;          // fullscreen.vert 的 6 顶点四边���
+    da.vertex_count = 6;          // fullscreen.vert 的 6 顶点四边形
     da.instance_count = kCols * kRows;  // 4x4 色块;实例 0 = 左上角纯红标定点
     s = cl->draw(da);
     if (!s.ok()) return s;

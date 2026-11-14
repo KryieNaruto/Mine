@@ -368,9 +368,26 @@ class RecorderImpl final : public IRecorder {
     state_ = RecorderState::Replaying;
     replay_target_ = pass_target;
 
+    const bool in_pass_before = target.in_pass();
     Status s = replay_into(stream, target);
     replay_target_ = nullptr;
     state_ = RecorderState::Idle;
+
+    // 回放中途失败必须把**这次回放自己开的** pass 收掉。
+    //
+    // 回放是"照着流逐条重录"：流里可能在第 k 条上引用了一条未登记的管线，
+    // 而第 0 条已经把 begin_pass 录进去了。这时 target 停在 pass 内，
+    // 调用方拿着一个失败的返回值就走了 —— 命令列表析构时 vkEndCommandBuffer 撞
+    //   VUID-vkEndCommandBuffer-commandBuffer-00060 (pass 仍 active)
+    //   VUID-vkQueueSubmit-pCommandBuffers-00070  (缓冲还是 unrecorded)
+    // 两条都是真 ERROR，却与"缺管线必须硬失败"这条被测行为无关 —— 是回放自己
+    // 留下的残局。W3「帧内任一失败 → 整帧作废」本来就要求失败后状态干净。
+    //
+    // 只收拾**本次回放造成的**那层 pass：进来时若已有一个（多嵌套），
+    // 那是调用方的状态，不归我们管。收尾失败不覆盖原始错误，只做尽力而为。
+    if (!s.ok() && !in_pass_before && target.in_pass()) {
+      target.end_pass();
+    }
     // 回放结果**留给调用方**:命令列表里必须是重录出来的整帧,调用方据此
     // submit_and_wait 或比对 command_count()。早先这里调了 target.reset(),
     // 会把刚重录好的命令全部丢掉(replay 后 command_count() 恒为 0)。
@@ -428,6 +445,20 @@ class RecorderImpl final : public IRecorder {
                                   resources::u32) override {
         return Status::Ok_();
       }
+      // 命名槽位表(X1 扩展)的三条命令:同上,回放路径上只重录,不落设备。
+      Status bind_sampled_cube(const resources::ResourceId&, const resources::ResourceId&,
+                               resources::u32) override {
+        return Status::Ok_();
+      }
+      Status bind_sampled_texture_at(const resources::ResourceId&, const resources::ResourceId&,
+                                     resources::u32) override {
+        return Status::Ok_();
+      }
+      // 空实现没有描述符集布局可查:如实返回 false(D8:查不到就是查不到,
+      // 绝不猜一个 Texture2D 出去)。
+      bool descriptor_slot_kind(resources::u32, resources::DescriptorKind*) override {
+        return false;
+      }
       // 契约(`ICommandList::sync_resources`)明写:"纯软件态是空操作"。
       // 这里正是纯软件态 —— 回放路径上没有设备、没有登记表,也**不需要**有:
       // 命令流本身已经由 recorded_ 保存,资源反查由真正执行它的
@@ -440,6 +471,11 @@ class RecorderImpl final : public IRecorder {
       bool recording() const override { return true; }
       bool in_pass() const override { return false; }
       resources::u32 command_count() const override { return 0; }
+      // 回放路径上没有真实的 push constant 契约可查:命令流里已经逐条记下了
+      // 每个 push 的 stage 位,真执行时由 VulkanCommandList 按管线反射校验。
+      // 这里如实返回 0(表示"无约束"),而不是猜一个 Vertex|Fragment 出去 ——
+      // 猜错会让回放路径的校验结论失真。
+      resources::u32 push_constant_stage_mask() const override { return 0; }
       void reset() override {}
       Status submit_and_wait() override { return Status::Ok_(); }
     } sink;

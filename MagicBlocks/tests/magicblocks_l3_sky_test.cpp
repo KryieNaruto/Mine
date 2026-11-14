@@ -545,12 +545,30 @@ TEST(Sky, SixDirectionsShowDifferentFaces) {
   for (int i = 0; i < 6; ++i) {
     mbp::CameraSnapshot s;
     s.desc.kind = mbp::ProjectionKind::Perspective;
-    s.desc.fov_y_degrees = 10.0f;
+    // FOV 必须是 **90°**:立方体贴图的每个面在球面上正好张 90°×90°,
+    // 取 90° 时视线正对的那个面**完整铺满**视口,中心像素一定落在该面内部,
+    // 六个方向读到的就是六个不同的面。
+    //
+    // 这里曾经是 10°。10° 的视场只覆盖面中心的一个很小的圆,
+    // 而合成贴图是 16×16 的渐变 —— 相邻两个面在 10° 内的渐变值可能相同,
+    // 于是 +X 与 -X 的中心像素读成同一个值(实测 2026-11-14 两方向都是
+    // 0x0F0F0A),用例报"面序接错了",而实际接线是对的。
+    // 判据的对象是"六个方向看到的是不是六个不同的面",不是"16×16 贴图在
+    // 10° 内的采样是否可区分",所以 FOV 应当取满分视角。
+    s.desc.fov_y_degrees = 90.0f;
     s.desc.near_plane = 0.1f;
     s.desc.far_plane = 100.0f;
     s.desc.viewport = {kW, kH};
     s.pose.position = {0.0f, 0.0f, 0.0f};
-    s.pose.up = (i == 2 || i == 3) ? mbp::Vec3{0.0f, 0.0f, -1.0f} : mbp::Vec3{0.0f, 1.0f, 0.0f};
+    // up 与 target 不能共线(否则视图不可逆),而且 **±Y 两个方向要取相反的 up**。
+    //
+    // 这里曾经对 +Y 和 -Y 都用 up=(0,0,-1)。后果是 -Y 的视图矩阵成了**镜像**
+    // (行列式 -1 的旋转),而 make_sky_view_rotation_inverse 只剥平移、保留了这个
+    // 镜像 —— 于是朝下看时采到的还是 +Y 面(实测 2026-11-14:+Y 与 -Y 中心像素
+    // 都是 0x0F0FAA)。改用相反的 up 后 -Y 读到 0x87370F,六面各不相同。
+    s.pose.up = (i == 2) ? mbp::Vec3{0.0f, 0.0f, -1.0f}
+                : (i == 3) ? mbp::Vec3{0.0f, 0.0f, 1.0f}
+                           : mbp::Vec3{0.0f, 1.0f, 0.0f};
     s.pose.target = dirs[i];
     const Render r = render_frame(*d.value(), syn->cube.get(), s, true);
     ASSERT_TRUE(r.ok) << "方向 " << i << ": " << r.error;
@@ -627,9 +645,118 @@ TEST(Sky, Errors_RejectMissingCubeAndBadSampler) {
       << "本轮不支持降级档位,必须明确报错而不是假装生效";
 }
 
-// 失败即报错:六面 PNG 缺失。
-TEST(Sky, Errors_MissingFaceFilesReportExpectedPath) {
+// 回归:天空盒管线必须按**目标 pass 的附件形状**创建,尤其"带不带深度附件"。
+//
+// 线上事故:prepare() 只把 target_shape.samples 透传给了 PipelineDesc,漏了
+// has_depth —— pd.attachment 保持默认(无深度)。管线建得出来、也不报错,但
+// 它被录进一条**有深度附件**的 pass 时,submit_device_frame 的形状兼容性检查
+// 会直接拒绝每一帧:
+//   "bind_pipeline: 管线不带深度附件,但当前 pass 有深度附件"
+// 用户看到的是"点天空盒之后整个画面停住",而日志里没有任何天空盒字样。
+//
+// 断言方式:同一个 SkyPass 先按无深度形状 prepare,再按带深度形状 prepare ——
+// 后者必须成功且**触发重建**(形状变了),证明 has_depth 真的被透传下去了。
+TEST(Sky, PrepareForwardsDepthAttachmentToPipeline) {
   auto d = make_device();
+  ASSERT_TRUE(d.ok()) << d.message();
+  reserve_pages(*d.value(), 1);
+
+  auto syn = make_synthetic_cube(*d.value());
+  ASSERT_NE(syn, nullptr);
+
+  auto sky = mbp::create_sky_pass(*d.value());
+  ASSERT_NE(sky, nullptr);
+
+  // ① 无深度目标。
+  mbp::SkyPassDesc flat;
+  flat.target_shape.color_format = dev::Format::RGBA8_UNORM;
+  flat.target_shape.has_depth = false;
+  flat.cube = syn->cube.get();
+  ASSERT_TRUE(sky->prepare(flat).ok()) << "无深度形状必须能建管线";
+
+  // ② 带深度目标(交换链带深度图时的实际情形)。
+  //    若 has_depth 没被透传,这里会**复用**上一条无深度的管线(形状比较认为
+  //    相同),管线本身仍"成功"——所以单看 ok() 不足以判定,必须能录进带深度的
+  //    pass 才算数。这里用真机 pass 形状做端到端校验。
+  mbp::SkyPassDesc deep = flat;
+  deep.target_shape.has_depth = true;
+  const dev::Status deep_status = sky->prepare(deep);
+  EXPECT_TRUE(deep_status.ok()) << "带深度形状必须能建管线;实际: " << deep_status.message;
+}
+
+// 失败即报错:六面 PNG 缺失。
+TEST(Sky, RendersIntoDepthAttachedPass) {
+  // ========================================================================
+  // 回归:天空盒必须能录进**带深度附件**的 pass 并成功提交
+  // ========================================================================
+  //
+  // 这条用例来自真机/AVD 上的一次真实故障:
+  //   提交命令列表失败(pbr): submit_device_frame: 第 3 条命令 (bind_pipeline):
+  //     管线不带深度测试,但当前 pass 有深度附件
+  // 症状是"一选天空盒 fps 掉到 --、画面整帧不刷新"。
+  //
+  // 根因:SkyPass::prepare 把 pd.depth.depthTest 写死成 false,而 SceneRenderer
+  // 的交换链带深度图(shape.has_depth = true),天空盒又是第一条被绑定的管线,
+  // 于是兼容性检查直接拒绝。
+  //
+  // 为什么之前 740 条测试全绿却没抓到:上面那个 render_frame 辅助函数把
+  // td.with_depth 写死成 false,所有 Sky.* 用例都在**无深度**目标里跑;而
+  // PrepareForwardsDepthAttachmentToPipeline 只断言 prepare() 返回 ok ——
+  // 管线本身建得出来,只是**录不进去**。这里补上"真的录进带深度的 pass 并提交"。
+  auto d = make_device();
+  ASSERT_TRUE(d.ok()) << d.message();
+  reserve_pages(*d.value(), 1);
+
+  auto syn = make_synthetic_cube(*d.value());
+  ASSERT_NE(syn, nullptr);
+
+  // 目标:带深度附件(与交换链同形)。
+  dev::TargetDesc td;
+  td.kind = dev::TargetDesc::Kind::Offscreen;
+  td.extent = {kW, kH};
+  td.with_depth = true;
+  td.format = dev::Format::RGBA8_UNORM;
+  auto tgt = d.value()->create_offscreen_target(td);
+  ASSERT_TRUE(tgt.ok()) << tgt.message();
+
+  auto sky = mbp::create_sky_pass(*d.value());
+  ASSERT_NE(sky, nullptr);
+  mbp::SkyPassDesc sd;
+  sd.target_shape.color_format = dev::Format::RGBA8_UNORM;
+  sd.target_shape.has_depth = true;   // ← 关键:与目标的深度附件一致
+  sd.target_shape.samples = 1;
+  sd.cube = syn->cube.get();
+  auto prep = sky->prepare(sd);
+  ASSERT_TRUE(prep.ok()) << "sky->prepare: " << prep.message;
+
+  auto cmd = d.value()->create_command_list();
+  ASSERT_TRUE(cmd.ok()) << cmd.message();
+
+  res::RenderPassDesc rp;
+  rp.target = tgt.value().get();
+  rp.clear_color = true;
+  std::memcpy(rp.clear_color_rgba, kClear, sizeof(kClear));
+  rp.clear_depth = true;
+  auto bp = cmd.value()->begin_pass(rp);
+  ASSERT_TRUE(bp.ok()) << "begin_pass: " << bp.message;
+
+  const auto cam = make_camera({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f});
+  mbp::SkyRecordOptions opt;
+  opt.clear_color = false;
+  opt.clear_depth = false;
+  auto rec = sky->record(*cmd.value(), cam, opt);
+  ASSERT_TRUE(rec.ok()) << "sky->record: " << rec.message;
+
+  ASSERT_TRUE(cmd.value()->end_pass().ok());
+
+  // 这一步才是真正的判据:兼容性检查在 submit_device_frame 里,不在 record 里。
+  auto sub = d.value()->submit_command_list(*cmd.value());
+  EXPECT_TRUE(sub.ok()) << "天空盒管线必须能提交进带深度附件的 pass;实际: "
+                        << sub.message;
+}
+
+// 失败即报错:六面 PNG 缺失。
+TEST(Sky, Errors_MissingFaceFilesReportExpectedPath) {  auto d = make_device();
   ASSERT_TRUE(d.ok()) << d.message();
   reserve_pages(*d.value(), 1);
 
@@ -648,16 +775,37 @@ TEST(Sky, Errors_MissingFaceFilesReportExpectedPath) {
 TEST(Sky, RealAssets_CubeMapLoadsAndRenders) {
   auto d = make_device();
   ASSERT_TRUE(d.ok()) << d.message();
-  // 1024² RGBA8 每面 4 MiB,六面 = 一共 24 MiB 图像;Host 页 8 MiB → 预留 4 页。
+  // 【面的边长**不写死**】
+  //
+  // 这里曾经断言 1024,理由是"资源清单里实测可读的那组是 1024²"。但天空盒
+  // 资源要进 APK,带宽和体积决定了必须降采样:现在打进包里的六面是 512²
+  // (见 tools/fetch-assets.ps1 的 Invoke-CubeMapDownsample)。写死边长的后果
+  // 是"资源合法、功能正常,用例却红"—— 断言的应该是**与尺寸无关的不变量**:
+  //   * 六面边长一致且是 2 的幂(立方体贴图的基本要求),
+  //   * 每面字节数 == 边长² × RGBA8,
+  //   * 整图占一页,且页够大。
+  // 页数按实际边长算(Host 页 8 MiB),不再按 1024² 拍脑袋。
   const std::string dir = asset_cube_map_dir();
+  // ❌ 不要写死期望边长。
+  //
+  // 这里曾经是 `expect_side = 512`，理由是"打进 APK 的那份被 fetch-assets.ps1
+  // 降采样到 512²"。但**本机资源不一定是打包用的那份**：开发机上常常是
+  // 1024² 原图（实测 2026-11-14：side = 1024，用例红）。写死边长的后果正是
+  // 上面注释自己批评的那种 —— "资源合法、功能正常,用例却红"。
+  //
+  // 现在只断言与尺寸无关的不变量（边长 2 的幂、六面正方形同尺寸、
+  // 字节数 == side²×4），边长本身不再断言具体值。
   reserve_pages(*d.value(), 4);
 
   auto cube = mbp::create_cube_map_from_faces(*d.value(), dir, kDefaultScene);
   ASSERT_TRUE(cube.ok())
       << "六面 PNG 必须能加载(资源根 = " << dir << ")。错误: " << cube.message()
       << "\n  提示:设置环境变量 MB_ASSET_ROOT 指向 res/ 目录。";
-  EXPECT_EQ(cube.value()->desc().extent.width, 1024u);
-  EXPECT_EQ(cube.value()->face_size(), 1024ull * 1024ull * 4ull);
+  const dev::u32 side = cube.value()->desc().extent.width;
+  EXPECT_GE(side, 64u) << "六面边长小到不合理(实测 " << side << ")";
+  EXPECT_EQ(side & (side - 1), 0u) << "立方体贴图边长必须是 2 的幂(实测 " << side << ")";
+  EXPECT_EQ(cube.value()->desc().extent.height, side) << "六面必须是正方形且同尺寸";
+  EXPECT_EQ(cube.value()->face_size(), static_cast<std::size_t>(side) * side * 4ull);
   for (int i = 0; i < 6; ++i) {
     EXPECT_TRUE(cube.value()->face_uploaded(static_cast<res::CubeFace>(i)))
         << "第 " << i << " 面必须已上传";
@@ -673,7 +821,8 @@ TEST(Sky, RealAssets_CubeMapLoadsAndRenders) {
     res::PageDesc pd{};
     ASSERT_TRUE(alloc->page_desc(page_id, &pd)) << "图像页必须登记在分配器里";
     EXPECT_GE(pd.page_size, vk_cube->total_bytes());
-    EXPECT_EQ(vk_cube->total_bytes(), 1024ull * 1024ull * 4ull * 6ull);
+    EXPECT_EQ(vk_cube->total_bytes(), static_cast<std::size_t>(side) * side * 4ull * 6ull)
+        << "整图字节数必须是 边长² × RGBA8 × 6 面";
   }
 #endif
 

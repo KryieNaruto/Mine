@@ -122,7 +122,13 @@ struct EntityId {
   // 号段不被误用，并且让 "gen == kExhaustedGen 一定是无效句柄" 成为可依赖性质。
   static constexpr u32 kExhaustedGen = std::numeric_limits<u32>::max();
 
-  bool valid() const { return index != kGenIndexMask; }
+  // ⚠️ 用 `< kGenIndexMask` 而不是 `!= kGenIndexMask`：
+  // 默认构造给的是 `numeric_limits<u32>::max()`（0xFFFFFFFF），它 ≥ kGenIndexMask，
+  // 必须一起判无效。写成 `!=` 会让 `kInvalidEntity.valid()` 返回 true ——
+  // 表现为"查不到实体却报告拿到了一个有效句柄"，调用方据此去 despawn 就会打到
+  // 不存在的实体上。判定写 `<` 之后，任何 ≥ kGenIndexMask 的值都是无效句柄，
+  // 与 world.cpp 里 `index >= EntityId::kGenIndexMask` 的越界判据完全一致。
+  bool valid() const { return index < kGenIndexMask; }
   bool operator==(const EntityId& o) const { return index == o.index && gen == o.gen; }
   bool operator!=(const EntityId& o) const { return !(*this == o); }
 };

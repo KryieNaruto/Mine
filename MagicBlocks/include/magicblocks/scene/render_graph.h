@@ -16,6 +16,19 @@
 //     (RenderGraph.ValidateIsIdempotent)。
 //   - **先写后读**:读一个还没被任何 pass 写过的附件 = 非法(RejectsReadBeforeWrite);
 //     引用不存在的 producer、前向引用(读后面的 pass 的输出)同样非法。
+//
+// ------------------------------------------------------------------ DAG 分析层
+//
+// 上面那些是**合法性**约束。本文件另外提供一层**只读分析**(`analyze()`),
+// 它不改变执行序,只回答"这张图的结构是什么":
+//   - 每个 pass 的真实前驱/后继(二部图:pass ↔ 资源)
+//   - 每个资源的首读/末读 pass 下标(生命周期)
+//   - 可裁剪的 pass 集合(从没人读其输出的末端整条反向传播)
+//   - 环检测(Kahn)
+//
+// **为什么分析自动、执行仍按声明序**:命令流哈希是 L2 硬契约,golden 与回放都依赖它。
+// 让依赖图决定执行序会打破该契约。所以 `ExecutionOrder::DependencySorted` 只作为
+// **诊断输出**给出(`order_dependency`),当前**不**被任何执行路径消费。
 #pragma once
 
 #include <cstddef>
@@ -28,6 +41,42 @@
 #include "magicblocks/scene/types.h"
 
 namespace magicblocks::scene {
+
+// ---------------------------------------------------------------- 资源身份(A)
+//
+// **为什么需要它**:`AttachmentRef` 原先只带 `IRenderTarget*`。指针无法区分
+// "同一块 target 被两个 pass 复用"与"两个恰好同址的不同资源",也就无法回答
+// "谁最后读这块资源"。把**身份**(handle)与**解析结果**(指针)分开之后,
+// 生命周期分析才有依据。
+//
+// 设计取舍:
+//   - `id` 由**声明顺序**发号,从 1 起,0 为无效哨兵。同一次构建内稳定可复现。
+//   - 现有调用方(只用 `make_external` / `make_pass_output`)不受影响:
+//     这两个工厂会把 `handle` 置为无效,分析层再退化为按指针归并 —— 见
+//     `analyze()` 的"无身份资源"说明。**旧代码不需要改**。
+struct ResourceHandle {
+  enum class Kind : std::uint8_t {
+    Unknown = 0,  // 未指定(旧调用方)。分析时按 raw 指针归并。
+    Color = 1,
+    Depth = 2,
+    Buffer = 3,
+  };
+
+  Kind kind = Kind::Unknown;
+  std::uint32_t id = 0;  // 0 = 无效
+
+  bool valid() const { return id != 0; }
+
+  static ResourceHandle make(Kind k, std::uint32_t resource_id) {
+    ResourceHandle h;
+    h.kind = k;
+    h.id = resource_id;
+    return h;
+  }
+
+  bool operator==(const ResourceHandle& o) const { return kind == o.kind && id == o.id; }
+  bool operator!=(const ResourceHandle& o) const { return !(*this == o); }
+};
 
 // 附件引用。
 //
@@ -46,8 +95,15 @@ struct AttachmentRef {
   IRenderTarget* external = nullptr;        // source == ExternalTarget 时必填
   std::size_t producer_pass = 0;            // source == PassOutput 时有效
 
+  // 资源身份(A 阶段新增)。默认无效 = 沿用旧行为(按指针归并)。
+  ResourceHandle handle{};
+
   static AttachmentRef make_external(IRenderTarget* target);
   static AttachmentRef make_pass_output(std::size_t producer_pass);
+
+  // 带身份的版本。语义与上面两个一致,只是额外声明"我指的是哪个资源"。
+  static AttachmentRef make_external(IRenderTarget* target, ResourceHandle h);
+  static AttachmentRef make_pass_output(std::size_t producer_pass, ResourceHandle h);
 };
 
 // 一个 pass 的声明。
@@ -84,6 +140,54 @@ struct GraphValidation {
   std::string message;          // 人读说明
 };
 
+// ---------------------------------------------------------------- 依赖分析(B)
+
+// 一条 pass→pass 依赖边:`from` 必须排在 `to` 之前(因为 to 读了 from 的输出)。
+struct GraphEdge {
+  std::size_t from = 0;
+  std::size_t to = 0;
+  ResourceHandle handle{};  // 该边上流动的资源(可能无效 = 旧式按指针归并)
+
+  bool operator==(const GraphEdge& o) const {
+    return from == o.from && to == o.to && handle == o.handle;
+  }
+};
+
+// 一个资源的生命周期:先由 `writer` 写,由 `readers` 读。
+struct ResourceLifetime {
+  ResourceHandle handle{};
+  std::size_t writer = 0;                // 产出该资源的 pass 下标
+  std::vector<std::size_t> readers;      // 读它的 pass 下标(升序)
+  std::size_t first_read = 0;            // 最小读者下标;无读者时为 writer
+  std::size_t last_read = 0;             // 最大读者下标;无读者时为 writer
+  bool has_readers = false;              // 无读者 ⇒ 该资源可被裁掉(连同其 writer 链)
+};
+
+// `analyze()` 的结果。**纯诊断**:任何字段都不影响执行序。
+struct GraphAnalysis {
+  // 声明序(即实际执行序)。与 `order_dependency` 相等时说明声明序本身就是拓扑序。
+  std::vector<std::size_t> order_declared;
+  // 依赖拓扑序(Kahn,同层按声明序打破平局 ⇒ 结果确定、可复现)。
+  // **仅供诊断**:执行路径不消费它,见文件头"为什么分析自动、执行仍按声明序"。
+  std::vector<std::size_t> order_dependency;
+
+  std::vector<GraphEdge> edges;
+  std::vector<ResourceLifetime> lifetimes;
+
+  // 可从图里裁掉的 pass(没人读其输出,且不是图的汇 —— 或者其唯一的消费者也被裁了)。
+  // 按声明序升序。**裁剪尚未生效**,当前只报告。
+  std::vector<std::size_t> culled_passes;
+
+  // 环检测结果。false ⇒ 图有环(fail-loud)。
+  bool acyclic = true;
+  // 有环时参与环的 pass 下标(可能不全,但至少给出一处可定位的证据)。
+  std::vector<std::size_t> cycle_passes;
+
+  // 声明的顺序是否本身就是合法拓扑序。正常情况恒为 true(validate 禁止前向引用),
+  // 单独暴露是为了在放开前向引用后仍能报出问题。
+  bool declaration_order_is_topological = true;
+};
+
 class IRenderGraph {
  public:
   IRenderGraph(const IRenderGraph&) = delete;
@@ -107,6 +211,15 @@ class IRenderGraph {
 
   // 校验整张图。幂等、不改状态。
   virtual GraphValidation validate() const = 0;
+
+  // 依赖分析。**幂等、不改状态**(与 validate 同口径)。
+  // 调用前提:应当先 `validate()` 通过 —— 对非法图做分析会得到无意义结果,
+  // 但本函数仍然不会崩(越界引用一律忽略)。
+  virtual GraphAnalysis analyze() const = 0;
+
+  // 把依赖图导出成 Graphviz DOT 文本。诊断用,失败时打印可一眼看出依赖错在哪。
+  // `graph_name` 为空时用 "render_graph"。
+  virtual std::string dump_graphviz(const char* graph_name = nullptr) const = 0;
 
  protected:
   IRenderGraph() = default;

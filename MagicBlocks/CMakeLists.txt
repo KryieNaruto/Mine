@@ -51,19 +51,6 @@ endif()
 if(NOT ANDROID)
   find_package(Vulkan REQUIRED)
 endif()
-if(ANDROID)
-  # NDK 自带 glslc：$NDK/shader-tools/<host>/glslc
-  if(NOT Vulkan_GLSLC_EXECUTABLE)
-    file(GLOB _ndk_glslc "$ENV{ANDROID_NDK_HOME}/shader-tools/*/glslc"
-         "$ENV{ANDROID_NDK_HOME}/shader-tools/*/glslc.exe")
-    if(_ndk_glslc)
-      list(GET _ndk_glslc 0 Vulkan_GLSLC_EXECUTABLE)
-    endif()
-  endif()
-endif()
-if(NOT Vulkan_GLSLC_EXECUTABLE)
-  find_program(Vulkan_GLSLC_EXECUTABLE glslc REQUIRED)
-endif()
 
 # --- VMA v3.5.0(spec C7 / M1 的唯一分配器实现) ---
 # 纯头文件库:池里只产出 include/vk_mem_alloc.h,没有 CMake 包。
@@ -74,34 +61,266 @@ if(NOT EXISTS "${MB_VMA_INCLUDE}/vk_mem_alloc.h")
   message(FATAL_ERROR "缺少 VMA 头:${MB_VMA_INCLUDE}/vk_mem_alloc.h\n"
                       "先运行 tools/build-deps.py --variant ${_variant} 产出 vma-v3.5.0")
 endif()
-message(STATUS "MagicBlocks: variant=${_variant} glslc=${Vulkan_GLSLC_EXECUTABLE} vma=${MB_VMA_INCLUDE}")
+message(STATUS "MagicBlocks: variant=${_variant} vma=${MB_VMA_INCLUDE}")
 
-# --- shader:GLSL → glslc → SPIR-V → 内嵌 C++ 头(运行期无文件路径依赖) ---
+# --- shader:GLSL → (构建期) Slang → SPIR-V + 反射 → 内嵌 C++ 头 ---
+#
 # 只有 Vertex / Fragment 两种 stage(G1:禁止几何着色器)。
+#
+# 为什么改成 Slang 而不是继续用 glslc:
+#   glslc 只给出 SPIR-V,顶点布局/描述符绑定只能靠在 C++ 里手写常量维护 ——
+#   早就出现过"手写的 48B 步长 vs 立方体 36B 顶点"对不上、几何炸开的事故。
+#   Slang 自带反射,可以让 toolchain 从 shader 源直接输出**真值**。
+#
+# 为什么反射必须在**构建期**算完、把结果烤成头文件:
+#   Android NDK 里没有 slangc / slang.dll / slang.lib,设备端做不了反射。
+#   两端共读同一份构建期产物,是唯一可行形态。
+#
+# 数据流(two-step,刻意不做成"一步到底"):
+#   1. 源 GLSL(shaders/*.vert|frag) --mb_glsl2slang(host)--> shaders/slang/*.slang
+#      这一步是**一次性迁移**产物,已入库;构建时只在源更新时才重跑。
+#      保留 .slang 文本是为了让迁移规则可逐条 review —— 黑盒转换不可接受。
+#   2. shaders/slang/*.slang --mb_shader_tool(host, in-process Slang)-->
+#        ${CMAKE_CURRENT_BINARY_DIR}/magicblocks_shaders.h          (SPIR-V 内嵌,符号名契约不变)
+#        ${CMAKE_CURRENT_BINARY_DIR}/magicblocks_shader_reflection.h (反射真值)
+#
+# 两个工具都**只在 host 构建**(它们链接 host 的 slang.lib)。Android 交叉编译时
+# 不能在同一个 CMake 工程里直接编它们 —— 交叉工具链会把你导向 NDK 的目标编译器。
+# 因此约定:Android 侧**只消费**已经生成好的两个头文件(由 host 构建产物提供),
+# 见 MB_PREGENERATED_SHADER_HEADER 的说明。
 set(MB_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
-set(MB_SHADER_SPV)
+set(MB_SLANG_DIR "${MB_SHADER_DIR}/slang")
+set(MB_TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+
 # cube.* 是 demo 用着色器（不属于 SDK 的任何层），证明 L0~L3 已能渲染透视 3D。
 # l3_scene_textured.* 是 P0 纹理采样通道用的一对（F-ST 印章：颜色+深度双贴图）。
-set(MB_SHADER_NAMES fullscreen.vert fullscreen.frag ui_overlay.vert ui_overlay.frag l2_scene.vert l2_scene.frag cube.vert cube.frag stroke_ribbon.vert stroke_ribbon.frag l3_scene.vert l3_scene.frag l3_scene_textured.vert l3_scene_textured.frag pixel_regression.vert pixel_regression.frag overlay2d.vert overlay2d.frag sky.vert sky.frag solid.vert solid.frag)
-foreach(_s ${MB_SHADER_NAMES})
-  get_filename_component(_ext ${_s} EXT)
-  string(SUBSTRING ${_ext} 1 -1 _stage)
-  set(_spv "${CMAKE_CURRENT_BINARY_DIR}/${_s}.spv")
-  add_custom_command(
-    OUTPUT ${_spv}
-    COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=${_stage}
-            -o ${_spv} ${MB_SHADER_DIR}/${_s}
-    DEPENDS ${MB_SHADER_DIR}/${_s}
-    VERBATIM)
-  list(APPEND MB_SHADER_SPV ${_spv})
+#
+# ★ 已迁移到「一个 .slang = 一条渲染风格管线」的模块形态：
+#   每个 .slang 同时容纳该管线的 VS 与 FS 入口，用 [shader("vertex")] /
+#   [shader("fragment")] 标注。24 个 shader 收敛成 6 个模块。
+#   入口名带模块前缀（l3SceneVS / skyFS …），因此一个模块里的多个入口
+#   天然拥有互不冲突的 C++ 符号名（mb_shader_tool 按入口名出符号）。
+#
+# 入口规格："<相对 MB_SLANG_DIR 的路径>:<stage>:<entry>"
+#   scene.slang   : L3 场景（平涂 + 纹理印章）        4 入口
+#   pbr.slang     : 移动端 PBR                        2 入口
+#   sky.slang     : 天空盒                            2 入口
+#   overlay.slang : UI 叠加层 / 2D 叠加 / 描边条      6 入口
+#   screen.slang  : 全屏三角形 / L2 场景              4 入口
+#   debug.slang   : 立方体 / 像素回归 / 纯色          6 入口
+set(MB_SHADER_SPECS
+  "scene.slang:vertex:l3SceneVS"
+  "scene.slang:fragment:l3SceneFS"
+  "scene.slang:vertex:l3SceneTexturedVS"
+  "scene.slang:fragment:l3SceneTexturedFS"
+
+  "pbr.slang:vertex:pbrSceneVS"
+  "pbr.slang:fragment:pbrSceneFS"
+
+  "sky.slang:vertex:skyVS"
+  "sky.slang:fragment:skyFS"
+
+  "overlay.slang:vertex:uiOverlayVS"
+  "overlay.slang:fragment:uiOverlayFS"
+  "overlay.slang:vertex:overlay2dVS"
+  "overlay.slang:fragment:overlay2dFS"
+  "overlay.slang:vertex:strokeRibbonVS"
+  "overlay.slang:fragment:strokeRibbonFS"
+
+  "screen.slang:vertex:fullscreenVS"
+  "screen.slang:fragment:fullscreenFS"
+  "screen.slang:vertex:l2SceneVS"
+  "screen.slang:fragment:l2SceneFS"
+
+  "debug.slang:vertex:cubeVS"
+  "debug.slang:fragment:cubeFS"
+  "debug.slang:vertex:pixelRegressionVS"
+  "debug.slang:fragment:pixelRegressionFS"
+  "debug.slang:vertex:solidVS"
+  "debug.slang:fragment:solidFS"
+)
+
+# 转换器产物模式，必须与 MB_SHADER_SPECS 指向的那一代产物一致：
+#   per-file : <name>.<stage>.slang，一文件一入口（main）
+#   modules  : <group>.slang，一模块多具名入口
+#
+# ★ 从 MB_SHADER_SPECS 推导，不让人手动填第二遍。
+#   手填的第二处必然与第一处不同步，而不同步的表现是"检查通过但构建用了错的产物"，
+#   正是 tools/check_conv_fresh.cmake 要防的那类沉默错误在更高一层的重演。
+#   判据：spec 的文件名是否含 ".vert.slang" / ".frag.slang"。
+#   两代混用是错误状态（会各生成一份 SPIR-V、符号名可能撞），直接硬失败。
+set(MB_CONV_MODE "")
+set(_mb_perfile_hits 0)
+set(_mb_module_hits 0)
+foreach(_spec ${MB_SHADER_SPECS})
+  if(_spec MATCHES "^(.*/)?[^/:]+\\.(vert|frag)\\.slang:")
+    math(EXPR _mb_perfile_hits "${_mb_perfile_hits} + 1")
+  else()
+    math(EXPR _mb_module_hits "${_mb_module_hits} + 1")
+  endif()
 endforeach()
+if(_mb_perfile_hits GREATER 0 AND _mb_module_hits GREATER 0)
+  message(FATAL_ERROR
+    "MB_SHADER_SPECS 混用了两代 .slang 产物（per-file ${_mb_perfile_hits} 条 / "
+    "modules ${_mb_module_hits} 条）。两代并存会各生成一份 SPIR-V 且符号名可能相撞。"
+    "请让全部 spec 指向同一代产物，并删除另一代的 .slang 文件。")
+elseif(_mb_perfile_hits GREATER 0)
+  set(MB_CONV_MODE "per-file")
+else()
+  set(MB_CONV_MODE "modules")
+endif()
+message(STATUS "MagicBlocks: 转换器模式 ${MB_CONV_MODE}（${_mb_perfile_hits} per-file / ${_mb_module_hits} modules）")
+
+
+# 顶点流类型映射（仅 modules 模式的转换器需要；per-file 模式下不参与）。
+# 形式 "v=<MeshVert>,i=<InstAttr>"：告诉转换器按哪些名字切分流参数。
+set(MB_STREAM_TYPES "v=MeshVert,i=InstAttr")
+
 set(MB_SHADER_HEADER "${CMAKE_CURRENT_BINARY_DIR}/magicblocks_shaders.h")
-add_custom_command(
-  OUTPUT ${MB_SHADER_HEADER}
-  COMMAND ${Python3_EXECUTABLE} ${MB_SHADER_DIR}/embed_shaders.py
-          ${MB_SHADER_HEADER} ${MB_SHADER_SPV}
-  DEPENDS ${MB_SHADER_SPV} ${MB_SHADER_DIR}/embed_shaders.py
-  VERBATIM)
+set(MB_REFLECTION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/magicblocks_shader_reflection.h")
+
+# --- Android:不编工具,直接消费 host 预生成的头 ---
+#
+# NDK 里没有 slangc/slang.dll/slang.lib,设备端做不了反射;所以在 host 上把反射
+# 算好、把结果烤成头文件,Android 侧只 include 它。这不是"降级",而是这个约束下
+# 唯一成立的形态:反射的**输入**是 shader 源,源不变则结果不变,天然可缓存。
+#
+# 头文件放仓库内(shaders/generated/),随源码一起提交,保证:
+#   - APK 里不会带 slang 二进制(体积 + 许可都干净)
+#   - 没有 Vulkan SDK 的构建机上也能编 Android
+#   - 生成物可 diff、可 review(与 .slang 源一起构成可审计契约)
+set(MB_GENERATED_DIR "${MB_SHADER_DIR}/generated")
+if(ANDROID)
+  set(MB_SHADER_HEADER "${MB_GENERATED_DIR}/magicblocks_shaders.h")
+  set(MB_REFLECTION_HEADER "${MB_GENERATED_DIR}/magicblocks_shader_reflection.h")
+  foreach(_h ${MB_SHADER_HEADER} ${MB_REFLECTION_HEADER})
+    if(NOT EXISTS "${_h}")
+      message(FATAL_ERROR
+        "缺少预生成的 shader 头:${_h}\n"
+        "Android 构建不编译 mb_shader_tool(NDK 里没有 Slang)。请在 host 上先跑:\n"
+        "  cmake --build <host-build-dir> --target mb_shaders\n"
+        "它会把两个头生成到 MagicBlocks/shaders/generated/,再回来编 Android。")
+    endif()
+  endforeach()
+  message(STATUS "MagicBlocks: Android 使用预生成 shader 头 ${MB_GENERATED_DIR}")
+  add_custom_target(mb_shaders)
+else()
+  # --- host:构建期工具 mb_shader_tool,链接 host 的 slang.lib ---
+  set(MB_SLANG_ROOT "" CACHE PATH "Slang SDK 根目录(含 Bin/slang.dll、Include/slang、Lib/slang.lib)")
+  if(NOT MB_SLANG_ROOT)
+    if(DEFINED ENV{VULKAN_SDK})
+      set(MB_SLANG_ROOT "$ENV{VULKAN_SDK}")
+    endif()
+  endif()
+  if(NOT MB_SLANG_ROOT OR NOT EXISTS "${MB_SLANG_ROOT}/Include/slang/slang.h")
+    message(FATAL_ERROR
+      "找不到 Slang SDK:MB_SLANG_ROOT='${MB_SLANG_ROOT}'\n"
+      "需要 <root>/Include/slang/slang.h、<root>/Lib/slang.lib、<root>/Bin/slang.dll。\n"
+      "Vulkan SDK 1.4+ 自带 slang;可用 -DMB_SLANG_ROOT=<VulkanSDK 路径> 指定。")
+  endif()
+  message(STATUS "MagicBlocks: slang=${MB_SLANG_ROOT}")
+
+  # 生成物落到 shaders/generated/,与 Android 侧消费的是同一路径 ——
+  # host 编一次、Android 直接用,不存在"两边各烤一份可能不一致"的窗口。
+  set(MB_SHADER_HEADER "${MB_GENERATED_DIR}/magicblocks_shaders.h")
+  set(MB_REFLECTION_HEADER "${MB_GENERATED_DIR}/magicblocks_shader_reflection.h")
+
+  add_executable(mb_shader_tool "${MB_TOOLS_DIR}/mb_shader_tool.cpp")
+  target_include_directories(mb_shader_tool PRIVATE "${MB_SLANG_ROOT}/Include/slang")
+  target_compile_features(mb_shader_tool PRIVATE cxx_std_20)
+  if(MSVC)
+    target_compile_options(mb_shader_tool PRIVATE /utf-8 /EHsc)
+  endif()
+  target_link_libraries(mb_shader_tool PRIVATE "${MB_SLANG_ROOT}/Lib/slang.lib")
+  # 运行期要能找到 slang.dll(Windows 上不在同目录会直接 0xC0000135)
+  if(WIN32)
+    add_custom_command(TARGET mb_shader_tool POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${MB_SLANG_ROOT}/Bin/slang.dll" "$<TARGET_FILE_DIR:mb_shader_tool>/slang.dll"
+      VERBATIM)
+  endif()
+
+  # 反射头依赖"所有 .slang"。用显式 DEPENDS 而不是依赖目录内容 ——
+  # 依赖目录不会因内容变化触发重跑,这类坑很难查。
+  set(MB_SLANG_SOURCES)
+  foreach(_spec ${MB_SHADER_SPECS})
+    string(REGEX REPLACE ":.*$" "" _rel "${_spec}")
+    list(APPEND MB_SLANG_SOURCES "${MB_SLANG_DIR}/${_rel}")
+  endforeach()
+
+  # 两个头是**消费方 .cpp 直接 #include** 的文件，而它们又是构建期才生成的。
+  # 这件事在本项目踩过两次坑，都写在这里，别删：
+  #   1) 头在首次生成前 MSVC 扫不到（/showIncludes 只有头存在时才有那条记录）；
+  #   2) 头生成后，ninja 的 .ninja_deps 里这条 .cpp 记录实测是 "#deps 0" ——
+  #      文件级依赖**根本没进图**，于是头重生成后使用方不重编。表现是：反射头
+  #      换成新内容，magicblocks-cube-demo 里内嵌的仍是旧 SPIR-V（1.4），
+  #      只有运行期 spirv-val 才炸，删掉 exe 才暴露。
+  # 所以顺序与重编都不能靠扫描器，必须显式声明（见下面 mb_shader_headers）。
+  # ★ 防坑检查：转换器源码比 .slang 产物新 → 硬失败，提示重跑。
+  #
+  # 背景（一次真实的全团队阻塞）：mb_glsl2slang 是独立可执行文件，不在构建图里；
+  # mb_shaders 消费的是已提交的 .slang 成品。所以"改了转换器源码但没重跑转换"
+  # 会让构建用旧产物 —— 更糟的是构建**照样成功**，给人虚假信心。
+  # 详见 tools/check_conv_fresh.cmake 的文件头。
+  #
+  # 用 target 而不是 add_custom_command(OUTPUT ...)：后者需要产物才能挂依赖，
+  # 而这里要的是"每次 mb_shaders 之前都查一遍"，与产物是否存在无关。
+  add_custom_target(mb_check_converter
+    COMMAND ${CMAKE_COMMAND}
+            -DTOOL_SRC=${MB_TOOLS_DIR}/mb_glsl2slang.cpp
+            -DOUT_DIR=${MB_SLANG_DIR}
+            -DMODE=${MB_CONV_MODE}
+            -DSTREAM_TYPES=${MB_STREAM_TYPES}
+            -P ${MB_TOOLS_DIR}/check_conv_fresh.cmake
+    COMMENT "检查 mb_glsl2slang 产物是否过期"
+    VERBATIM)
+
+  add_custom_command(
+    OUTPUT ${MB_SHADER_HEADER} ${MB_REFLECTION_HEADER}
+    COMMAND mb_shader_tool
+            --out-shaders ${MB_SHADER_HEADER}
+            --out-reflection ${MB_REFLECTION_HEADER}
+            --source-root ${MB_SLANG_DIR}
+            ${MB_SHADER_SPECS}
+    DEPENDS mb_shader_tool ${MB_SLANG_SOURCES} "${MB_TOOLS_DIR}/mb_shader_tool.cpp"
+    COMMENT "Slang 编译 + 反射:${MB_GENERATED_DIR}"
+    VERBATIM)
+  add_custom_target(mb_shaders DEPENDS ${MB_SHADER_HEADER} ${MB_REFLECTION_HEADER})
+  # 恢复挂载（2026-11-13 收工）：转换器已冻结，迁移期结束。
+  #
+  # 这一行不是"锦上添花"，它拦的是一类**构建照样成功**的静默错误：
+  # 改了转换器源码 → 重编了转换器 → 但没重跑转换 → mb_shaders 拿旧 .slang
+  # 去编 → 产物里的东西和源码里的规则对不上，而构建报成功。
+  # 本次规则 I 改载体时就真的踩到一次：.slang 停在 20:50，转换器是 22:11 才编的，
+  # 构建"通过"但 skyVS 仍是 push=4B/streams=0 的旧契约。
+  add_dependencies(mb_shaders mb_check_converter)
+endif()
+
+# 谁 include 这两个 shader 头，就得先有它们、并且头一变就要重编。
+# include 目录、构建顺序、重编触发三件事都收在这一个 INTERFACE 目标里，
+# 使用方只需要 mb_use_shader_headers(<target>)。
+add_library(mb_shader_headers INTERFACE)
+target_include_directories(mb_shader_headers INTERFACE "${MB_GENERATED_DIR}")
+if(TARGET mb_shaders)
+  add_dependencies(mb_shader_headers mb_shaders)
+  # ★ 把头本身当成使用方的**源文件**列进去。这一条是唯一能在 ninja 里"让头变成
+  #   使用方的输入"的写法：add_dependencies 只表达"先构建谁"，不表达"谁比谁新"；
+  #   而扫描器那条路已经证明不可靠（见上面 do-not-delete 的说明）。
+  #   副作用为零：.h 不会被编译，也不会被塞进静态库的接口头集合。
+  set(MB_SHADER_HEADER_FILES ${MB_SHADER_HEADER} ${MB_REFLECTION_HEADER})
+  set_source_files_properties(${MB_SHADER_HEADER_FILES} PROPERTIES
+    HEADER_FILE_ONLY ON
+    GENERATED ON)
+endif()
+
+# 把 mb_shader_headers 挂到某个 target 上。PUBLIC：include 目录要传给它的
+# 下游（magicblocks → 各 CLI 的 .cpp 也直接 #include 这两个头）。
+function(mb_use_shader_headers target)
+  target_link_libraries(${target} PUBLIC mb_shader_headers)
+  if(TARGET mb_shaders)
+    add_dependencies(${target} mb_shaders)
+  endif()
+endfunction()
 
 # --- magicblocks:渲染引擎 SDK 核心库(本轮只有 L0 device/ + Vulkan 后端) ---
 #
@@ -142,6 +361,9 @@ add_library(magicblocks STATIC
   include/magicblocks/resources/texture.h
   include/magicblocks/resources/pipeline.h
   include/magicblocks/resources/command.h
+  # 命名槽位表(DescriptorSlot):additive 扩 X1 的单 binding 纹理数组模型,
+  # 让 PBR/IBL 能把"天空盒 cube / 辐照度 cube / 预滤波 cube / BRDF LUT"分槽。
+  include/magicblocks/resources/descriptor.h
   # --- L2 场景层(spec §4 L2 S1-S9):公开头 ---
   include/magicblocks/scene/types.h
   include/magicblocks/scene/scene.h
@@ -212,6 +434,12 @@ add_library(magicblocks STATIC
   src/scene/render_graph_impl.cpp
   src/scene/feature_registry.cpp
   src/scene/recorder.cpp
+  # L1 描述符槽位表的纯逻辑部分(校验/查找;与后端无关,故放在 resources 层)
+  src/resources/descriptor.cpp
+  # L1 shader 反射契约: 构建期烘焙的顶点输入/描述符/push constant 表 + 校验器。
+  # 表本体在 src/resources/shader_reflection_table.h(与 .cpp 同目录的私有头)。
+  # 这一层是"顶点布局的机器可对账来源",取代各处手写 VertexLayout。
+  src/resources/shader_reflection.cpp
   # UI 消费层本体(不含任何 Vk* 符号)
   src/ui/overlay_impl.h
   src/ui/overlay_renderer.cpp
@@ -250,6 +478,15 @@ add_library(magicblocks STATIC
   # L3 预设模型目录:扫描/加载/上传(模型名是数据,UI 不认识)
   include/magicblocks/primitives/model_catalog.h
   src/primitives/model_catalog.cpp
+  # L3 世界网格:格点占用查询 + 沿 +Y 洪水找空位(总 spec P10,F-BL/F-VX/印章共用)
+  include/magicblocks/primitives/world_grid.h
+  src/primitives/world_grid.cpp
+  # L3 基于图像的照明(IBL):漫反射辐照度/镜面预过滤/BRDF LUT 的 CPU 侧生成 + 上传
+  include/magicblocks/primitives/ibl.h
+  src/primitives/ibl.cpp
+  # L3 材质预设集合:命名 PBR 预设 + 查询/校验/序列化(UI 材质面板的数据源)
+  include/magicblocks/primitives/material_presets.h
+  src/primitives/material_presets.cpp
   src/core/device_factory.cpp
   src/core/image_io.h
   src/core/image_io.cpp
@@ -268,8 +505,20 @@ add_library(magicblocks STATIC
   src/features/stack/shape_template.cpp
   src/features/stack/stack_command.cpp
   src/features/stack/stack_session.cpp
-  ${MB_SHADER_HEADER})
+  # ---- L4 玩法层：魔法积木(F-BL) ----
+  # 只依赖 L3 的 world_grid.h 取 Cell/GridSpec(design Q-BL-9),
+  # 不依赖设备与相机,所以这些模块能脱离引擎做纯逻辑单测。
+  src/features/blocks/block_document.cpp
+  src/features/blocks/block_placement.cpp
+  src/features/blocks/block_meshes.cpp
+  src/features/blocks/block_scene.cpp
+  src/features/blocks/block_render.cpp
+  src/features/blocks/block_session.cpp)
 target_include_directories(magicblocks PUBLIC include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR} ${MB_VMA_INCLUDE})
+# shader 头（magicblocks_shaders.h / magicblocks_shader_reflection.h）的消费者。
+# PUBLIC：这两个头是被各 CLI 的 .cpp 直接 #include 的，库自己的 PRIVATE include
+# 不会传给 exe；构建顺序与"头变了就重编"也随 INTERFACE 目标一起传播。
+mb_use_shader_headers(magicblocks)
 # Android：池里的 tess2 是 Windows 二进制，不能链进 arm64。直接从源码编。
 if(ANDROID)
   set(_tess2_root "${MINE_ROOT}/third_party/_src/libtess2-v1.0.2")
@@ -490,7 +739,8 @@ endif()
 # 而它编译期看不出来、运行期也不报错。所以把它单独编成一个目标，让 gtest 能断言：
 # JNI .so 与 magicblocks_test 链接同一份源文件，测的就是上真机的那份代码。
 add_library(magicblocks_android_scene
-  src/android/scene_renderer.cpp)
+  src/android/scene_renderer.cpp
+  src/android/sketch_session.cpp)
 target_include_directories(magicblocks_android_scene PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(magicblocks_android_scene PUBLIC
@@ -519,6 +769,21 @@ include(GoogleTest)
 add_executable(magicblocks_test
   tests/magicblocks_test.cpp
   tests/magicblocks_l1_test.cpp
+  # 2026-11-12：L1 命名槽位表(descriptorSlots)扩展 —— PBR/IBL 需要
+  # "天空盒 cube + 辐照度 cube + 预滤波 cube + BRDF LUT"四张不同用途的采样槽,
+  # x1 的单 binding 纹理数组表达不了。这份用例同时钉住"新行为正确"与
+  # "x1 通路逐字节不变"。
+  tests/magicblocks_l1_descriptor_test.cpp
+  # 2026-11-13：L1 shader 反射契约对账 —— 表 ↔ CPU 结构体(offsetof 逐字段)、
+  # 表 ↔ L1 布局、以及校验器"真的会响"。钉住 48B/36B 顶点不能混用这一历史事故。
+  tests/magicblocks_l1_shader_reflection_test.cpp
+  # 2026-11-13：手写反射表 ↔ 生成反射头 的逐字段对账。
+  # 这是"手写表暂时保留"这个决定成立的前提：两条通路一旦分岔，这里必须先红。
+  tests/magicblocks_l1_reflection_reconcile_test.cpp
+  # 2026-11-14：门控 —— 手写顶点布局必须与 shader 反射逐条对齐。
+  # 同一起"手写 location 漂移"事故在 src/ 与 tests/ 各复发过一次，两次都没有
+  # 自动化对账兜着；本文件把"布局 == 反射"变成可执行的红线。
+  tests/magicblocks_l1_vertex_layout_gate_test.cpp
   tests/ui_test.cpp
   tests/magicblocks_l2_test.cpp
   tests/magicblocks_l3_test.cpp
@@ -535,6 +800,7 @@ add_executable(magicblocks_test
   tests/magicblocks_l3_m3_test.cpp
   tests/magicblocks_l3_loader_test.cpp
   tests/magicblocks_l3_bvh_test.cpp
+  tests/magicblocks_l3_world_grid_test.cpp
   tests/magicblocks_l3_outline_test.cpp
   tests/magicblocks_l3_pathstyle_test.cpp
   tests/magicblocks_l3_stroke_test.cpp
@@ -542,13 +808,24 @@ add_executable(magicblocks_test
   tests/magicblocks_l3_sky_test.cpp
   # 2026-11-11：L3 预设测试模型目录（扫描/加载/归一化/上传/失败语义）
   tests/magicblocks_l3_model_catalog_test.cpp
-  tests/magicblocks_l4_sketch_test.cpp
+  # 2026-11-12：L3 基于图像的照明（IBL）CPU 预计算 —— 辐照度/预滤波/BRDF LUT
+  tests/magicblocks_l3_ibl_test.cpp
+  # 2026-11-12：L3 材质预设集合 —— 命名 PBR 预设/校验/序列化/与材质表联动
+  tests/magicblocks_l3_material_presets_test.cpp
   tests/magicblocks_l4_sketch_canvas_test.cpp
   tests/magicblocks_l4_stack_test.cpp
   tests/magicblocks_l4_stack_session_test.cpp
   tests/magicblocks_l4_stack_golden_test.cpp
   tests/magicblocks_l4_stack_lock_camera_test.cpp
   tests/magicblocks_l4_stack_command_test.cpp
+  # 2026-11-12：魔法积木(F-BL)—— 文档三条不变量(I1 顺序/I2 id 不复用/I3 同格唯一)
+  tests/magicblocks_l4_blocks_test.cpp
+  # 2026-11-12：魔法积木(F-BL)—— 吸附/泛洪/落点(design §6.3 六条规则 + §6.4 泛洪)
+  tests/magicblocks_l4_blocks_placement_test.cpp
+  # 2026-11-12：魔法积木(F-BL)—— 外形网格/镜像差量/出图与 draw 预算(design §7 + §9.1)
+  tests/magicblocks_l4_blocks_render_test.cpp
+  # 2026-11-12：魔法积木(F-BL)—— 交互会话状态机(design §8 Q-BL-4/5/10,验收 A7)
+  tests/magicblocks_l4_blocks_session_test.cpp
   tests/magicblocks_msaa_test.cpp
   # 2026-11-11：像素级 MSAA 回归（真实光栅 + 真实提交 + 真实读回）。
   # 与上面的能力自证测试分工不同：那份验"caps 报得对不对"，这份验"像素软不软"。
@@ -612,6 +889,20 @@ add_test(NAME magicblocks_gate_uig2_single_submit
 add_test(NAME magicblocks_gate_ui_scripts_selftest
   COMMAND ${MB_PY} -m unittest discover -s ${MINE_ROOT}/tools/tests -p "test_ui_check_scripts.py")
 
+# --- VUID 假绿门禁(用户 2026-11-14 裁定) ---
+# 规则:任何一次测试运行的 stderr 里 `[vk-ERROR]` 必须为 0 次,否则整体判失败。
+# 只数 gtest 的 PASSED 不够 —— 实测 10 个 Recorder/SteadyState 用例
+# gtest 全绿却各带 2~4 次 vk-ERROR(管线在真实驱动上创建失败)。
+#
+# 这里只放**门禁自身的自测**;因为 `magicblocks_gate_scripts_selftest` 已经跑
+# 整个 test_check_scripts.py,这里只挑出新类,避免重复执行两份。
+#
+# 全量放行请用(不进 ctest,因为要占用 vulkan 资源锁且耗时长):
+#   python tools/run_gated_tests.py --build-dir MagicBlocks/build-integrate
+add_test(NAME magicblocks_gate_vk_error_selftest
+  COMMAND ${MB_PY} -m unittest discover -s ${MINE_ROOT}/tools/tests
+          -p "test_check_scripts.py" -k TestNoVkErrorGate)
+
 # --- CLI 级 CTest:端到端(无窗口离屏) ---
 set(MB_CLI_OUT "${CMAKE_CURRENT_BINARY_DIR}/cli_out")
 file(MAKE_DIRECTORY ${MB_CLI_OUT})
@@ -643,6 +934,63 @@ set_tests_properties(magicblocks_cli_ui_render_png magicblocks_cli_ui_stats
 add_test(NAME magicblocks_cli_ui_bad_arg
   COMMAND magicblocks-ui-cli render --bogus 1)
 set_tests_properties(magicblocks_cli_ui_bad_arg PROPERTIES WILL_FAIL TRUE)
+
+# --- CLI 级 CTest:F-BL(魔法积木)的 blocks 入口(design §9.3) ---
+#
+# blocks 保留既有 L3 实例化演示身份,新增参数只改变出图内容。
+# 这里只钉"入口能跑通 + 参数被接受",不含像素比对 ——
+# 像素 golden 由 L3_FBL golden 用例与 blocks-sim 的脚本验收负责。
+add_test(NAME magicblocks_cli_blocks
+  COMMAND magicblocks-l3-cli blocks --width 320 --height 200 --blocks 12
+          --output ${MB_CLI_OUT}/blocks.png)
+add_test(NAME magicblocks_cli_blocks_shape
+  COMMAND magicblocks-l3-cli blocks --width 320 --height 200 --blocks 8
+          --shape cylinder --palette 0.9,0.3,0.2
+          --cam-yaw 30 --cam-pitch 25
+          --output ${MB_CLI_OUT}/blocks_shape.png)
+# --shape 取非法名字必须退出码 2,而不是悄悄退回 cube(D8)
+add_test(NAME magicblocks_cli_blocks_bad_shape
+  COMMAND magicblocks-l3-cli blocks --width 64 --height 64 --blocks 2
+          --shape pyramid --output ${MB_CLI_OUT}/blocks_bad.png)
+set_tests_properties(magicblocks_cli_blocks_bad_shape PROPERTIES WILL_FAIL TRUE)
+# --shape imported 缺 --obj 必须报错(外形数据只能来自文件)
+add_test(NAME magicblocks_cli_blocks_imported_needs_obj
+  COMMAND magicblocks-l3-cli blocks --width 64 --height 64 --blocks 2
+          --shape imported --output ${MB_CLI_OUT}/blocks_noobj.png)
+set_tests_properties(magicblocks_cli_blocks_imported_needs_obj PROPERTIES WILL_FAIL TRUE)
+# --grid-cells 尚未实现,必须明确拒绝而不是静默忽略(D8)
+add_test(NAME magicblocks_cli_blocks_grid_cells_unimplemented
+  COMMAND magicblocks-l3-cli blocks --width 64 --height 64 --blocks 2
+          --grid-cells 8 --output ${MB_CLI_OUT}/blocks_grid.png)
+set_tests_properties(magicblocks_cli_blocks_grid_cells_unimplemented
+  PROPERTIES WILL_FAIL TRUE)
+
+# --- blocks-sim:F-BL 的**主验收**入口(design §9.2 复现 + §9.3 脚本回放) ---
+#
+# 这条用例与上面几条的区别:它跑的是**真正的交互状态机**(BlockSession),
+# 脚本里的每条 `expect` 都是一次断言(块数/选中 id/doc_hash/状态)。
+# 任意一条不符 → 退出码 1 且**不写 PNG**,所以"图出来了"本身就等于
+# "所有交互断言都过了"。这是 F-BL 里唯一能证明"点一下真的多一块"的用例。
+set(MB_SIM_GOLDEN "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/golden_blocks_script.txt")
+add_test(NAME magicblocks_blocks_sim_golden_script
+  COMMAND magicblocks-l3-cli blocks-sim --width 640 --height 400
+          --script ${MB_SIM_GOLDEN}
+          --output ${MB_CLI_OUT}/blocks_sim_golden.png)
+# 同一份脚本跑两次必须逐字节相同(§9.2 的"录制 vs 回放"判据)。
+add_test(NAME magicblocks_blocks_sim_deterministic
+  COMMAND ${CMAKE_COMMAND}
+          -DCLI=$<TARGET_FILE:magicblocks-l3-cli>
+          -DSCRIPT=${MB_SIM_GOLDEN}
+          -DOUTA=${MB_CLI_OUT}/blocks_sim_a.png
+          -DOUTB=${MB_CLI_OUT}/blocks_sim_b.png
+          -DGOLDEN=${CMAKE_CURRENT_SOURCE_DIR}/tests/data/golden_blocks.png
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/verify_blocks_sim.cmake)
+# 脚本语法错误必须报错退出,不能被当成空脚本"成功"跑完。
+add_test(NAME magicblocks_blocks_sim_bad_script
+  COMMAND magicblocks-l3-cli blocks-sim --width 64 --height 64
+          --script ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/bad_blocks_script.txt
+          --output ${MB_CLI_OUT}/blocks_sim_bad.png)
+set_tests_properties(magicblocks_blocks_sim_bad_script PROPERTIES WILL_FAIL TRUE)
 
 # --- CLI 级 CTest:L2 场景层录制/回放/复现(spec §5 命令模式,plans-l2 §6.4) ---
 # `record` 同时产出命令流(--record,二进制)与离屏 PNG(--output)。

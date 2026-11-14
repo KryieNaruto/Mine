@@ -85,8 +85,18 @@ struct DeviceFrameStats {
 // 需要"像素已经落地"的调用方(读回 / present)必须自己等:
 //   - present:present_current() 等 render_finished 信号量(swapchain 侧负责);
 //   - 读回:readback_rgba8() 内部先 wait_latest_frame()。
+// 【2026-11-13 规则 I 追加参数】fallback_index_vb 是设备持有的常驻"兜底索引缓冲"
+// （内容 0,1,2,…，见 VulkanRenderDevice::ensure_fallback_index_buffer）。
+//
+// 为什么需要它：gl_VertexIndex / gl_InstanceIndex 在 Slang 里不再是驱动内建，而是
+// Location 0/1 的 uint **顶点属性**。Vulkan 要求「vertex 入口引用到的 binding 必须有
+// 绑定」（VUID-vkCmdDraw-None-04007）；而"只靠序号程序化出图"的绘制（全屏三角形、
+// 4x4 自检网格）本来就没有自己的顶点数据。这里在 draw 时补绑这块常驻缓冲，
+// 让那些绘制既能满足规范、又能拿到正确的 0..N 序号。
+// 传 VK_NULL_HANDLE 表示"不补绑"（老调用方/纯软件态）。
 device::Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& list,
-                                   DeviceFrameStats* out_stats, VulkanSyncCore* core);
+                                   DeviceFrameStats* out_stats, VulkanSyncCore* core,
+                                   VkBuffer fallback_index_vb = VK_NULL_HANDLE);
 
 // ---------------------------------------------------------------- 目标缓存
 //

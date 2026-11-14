@@ -1,0 +1,7 @@
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=1 samples=1
+缩略图: 5/5 成功(48x36)
+场景: bunny @ (54,46 41x42)
+缩略图合成: 0 条
+wrote E:\workspace\myspace\Mine\MagicBlocks\.probe-tmp\_verify_t12_msaa1.png (96x96)

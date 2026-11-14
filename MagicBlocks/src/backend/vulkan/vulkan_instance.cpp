@@ -1,6 +1,7 @@
 // MagicBlocks —— Vulkan 后端:实例与校验层
 #include "backend/vulkan/vulkan_instance.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,8 +46,25 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(
     } else if (types & VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT) {
       type = "PERFORMANCE";
     }
-    std::fprintf(stderr, "[vk-%s][%s] %s\n", severity_name(severity), type,
+    // PROBE: 给每条校验消息打上单调时钟序号，用来与代码里埋的探针交叉定位。
+    // 没有这个序号时，"日志里只有一条 vkCreateShaderModule 报错"根本无法判断
+    // 它发生在哪一次调用上 —— 而本次排查里恰恰是所有探针都没触发、报错却出现了。
+    std::fprintf(stderr, "[vk-%s][%s] t=%lld %s\n", severity_name(severity), type,
+                 static_cast<long long>(
+                     std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count()),
                  data->pMessage != nullptr ? data->pMessage : "(no message)");
+    // PROBE: 校验消息自身携带的对象/命令缓冲句柄链。vkCreateShaderModule 这条
+    // VUID 只打一句话、不带任何上下文时，唯一的机械线索就是 pObjects——
+    // 它能说明"到报错为止这一帧建到哪一步了"，比在代码里逐个埋探针可靠。
+    std::fprintf(stderr, "    [vk-ctx] objects=%u\n", data->objectCount);
+    for (std::uint32_t i = 0; i < data->objectCount && i < 6u; ++i) {
+      std::fprintf(stderr, "    [vk-ctx]   obj[%u] type=%d handle=%p name=%s\n", i,
+                   static_cast<int>(data->pObjects[i].objectType),
+                   reinterpret_cast<const void*>(data->pObjects[i].objectHandle),
+                   data->pObjects[i].pObjectName != nullptr ? data->pObjects[i].pObjectName : "");
+    }
     std::fflush(stderr);
   }
   return VK_FALSE;  // 不中止

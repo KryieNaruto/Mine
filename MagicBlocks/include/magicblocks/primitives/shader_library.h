@@ -136,6 +136,9 @@ struct PushConstantsFrame {
 struct ShaderModuleRef {
   const std::uint8_t* spirv = nullptr;
   std::size_t size_bytes = 0;
+  // SPIR-V 里的 OpEntryPoint 名字。Slang 多入口模块之后不再有 "main"，
+  // 必须由创建内嵌表的一方从反射表反查后填入；为空时建管线会 fail-loud。
+  const char* entry_point = nullptr;
   bool valid() const { return spirv != nullptr && size_bytes >= 4 && (size_bytes % 4) == 0; }
 };
 

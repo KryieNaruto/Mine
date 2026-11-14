@@ -1,0 +1,190 @@
+; SPIR-V
+; Version: 1.5
+; Generator: Khronos Slang Compiler; 0
+; Bound: 110
+; Schema: 0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %l3SceneTexturedVS "l3SceneTexturedVS" %l3SceneTexturedVSuStampTex %l3SceneTexturedVSpc %gl_Position %entryPointParam_l3SceneTexturedVS_vNormal %entryPointParam_l3SceneTexturedVS_vWorldPos %entryPointParam_l3SceneTexturedVS_vColor %entryPointParam_l3SceneTexturedVS_vUv %entryPointParam_l3SceneTexturedVS_vRoughness %entryPointParam_l3SceneTexturedVS_vMetallic %entryPointParam_l3SceneTexturedVS_vEmissive %v_inPosition %v_inNormal %v_inColor %v_inUv %i_inModel0 %i_inModel1 %i_inModel2 %i_inModel3 %i_inBaseColor %i_inMaterial %i_inMaterial2
+               OpSource Slang 1
+               OpName %i_inModel0 "i.inModel0"
+               OpName %i_inModel1 "i.inModel1"
+               OpName %i_inModel2 "i.inModel2"
+               OpName %i_inModel3 "i.inModel3"
+               OpName %model "model"
+               OpName %v_inUv "v.inUv"
+               OpName %l3SceneTexturedVSuStampTex "l3SceneTexturedVSuStampTex"
+               OpName %sampled "sampled"
+               OpName %i_inMaterial2 "i.inMaterial2"
+               OpName %relief "relief"
+               OpName %up "up"
+               OpName %v_inPosition "v.inPosition"
+               OpName %v_inNormal "v.inNormal"
+               OpName %l3SceneTexturedVSPushConstants_std430 "l3SceneTexturedVSPushConstants_std430"
+               OpMemberName %l3SceneTexturedVSPushConstants_std430 0 "view_proj"
+               OpMemberName %l3SceneTexturedVSPushConstants_std430 1 "normal_matrix"
+               OpName %l3SceneTexturedVSpc "l3SceneTexturedVSpc"
+               OpName %v_inColor "v.inColor"
+               OpName %i_inBaseColor "i.inBaseColor"
+               OpName %i_inMaterial "i.inMaterial"
+               OpName %entryPointParam_l3SceneTexturedVS_vNormal "entryPointParam_l3SceneTexturedVS.vNormal"
+               OpName %entryPointParam_l3SceneTexturedVS_vWorldPos "entryPointParam_l3SceneTexturedVS.vWorldPos"
+               OpName %entryPointParam_l3SceneTexturedVS_vColor "entryPointParam_l3SceneTexturedVS.vColor"
+               OpName %entryPointParam_l3SceneTexturedVS_vUv "entryPointParam_l3SceneTexturedVS.vUv"
+               OpName %entryPointParam_l3SceneTexturedVS_vRoughness "entryPointParam_l3SceneTexturedVS.vRoughness"
+               OpName %entryPointParam_l3SceneTexturedVS_vMetallic "entryPointParam_l3SceneTexturedVS.vMetallic"
+               OpName %entryPointParam_l3SceneTexturedVS_vEmissive "entryPointParam_l3SceneTexturedVS.vEmissive"
+               OpName %l3SceneTexturedVS "l3SceneTexturedVS"
+               OpDecorate %i_inModel0 Location 8
+               OpDecorate %i_inModel1 Location 9
+               OpDecorate %i_inModel2 Location 10
+               OpDecorate %i_inModel3 Location 11
+               OpDecorate %v_inUv Location 3
+               OpDecorate %l3SceneTexturedVSuStampTex Binding 0
+               OpDecorate %l3SceneTexturedVSuStampTex DescriptorSet 0
+               OpDecorate %i_inMaterial2 Location 14
+               OpDecorate %v_inPosition Location 0
+               OpDecorate %v_inNormal Location 1
+               OpDecorate %l3SceneTexturedVSPushConstants_std430 Block
+               OpMemberDecorate %l3SceneTexturedVSPushConstants_std430 0 Offset 0
+               OpMemberDecorate %l3SceneTexturedVSPushConstants_std430 0 ColMajor
+               OpMemberDecorate %l3SceneTexturedVSPushConstants_std430 0 MatrixStride 16
+               OpMemberDecorate %l3SceneTexturedVSPushConstants_std430 1 Offset 64
+               OpMemberDecorate %l3SceneTexturedVSPushConstants_std430 1 ColMajor
+               OpMemberDecorate %l3SceneTexturedVSPushConstants_std430 1 MatrixStride 16
+               OpDecorate %v_inColor Location 2
+               OpDecorate %i_inBaseColor Location 12
+               OpDecorate %i_inMaterial Location 13
+               OpDecorate %gl_Position BuiltIn Position
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vNormal Location 0
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vWorldPos Location 1
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vColor Location 2
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vUv Location 3
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vRoughness Location 4
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vRoughness Flat
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vMetallic Location 5
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vMetallic Flat
+               OpDecorate %entryPointParam_l3SceneTexturedVS_vEmissive Location 6
+       %void = OpTypeVoid
+         %30 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %v3float = OpTypeVector %float 3
+    %v2float = OpTypeVector %float 2
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+%mat4v4float = OpTypeMatrix %v4float 4
+%_ptr_Input_v2float = OpTypePointer Input %v2float
+         %38 = OpTypeImage %float 2D 2 0 0 1 Unknown
+         %39 = OpTypeSampledImage %38
+%_ptr_UniformConstant_39 = OpTypePointer UniformConstant %39
+    %float_0 = OpConstant %float 0
+       %bool = OpTypeBool
+%float_9_99999997en07 = OpConstant %float 9.99999997e-07
+    %float_1 = OpConstant %float 1
+         %45 = OpConstantComposite %v3float %float_0 %float_0 %float_1
+%_ptr_Input_v3float = OpTypePointer Input %v3float
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+%l3SceneTexturedVSPushConstants_std430 = OpTypeStruct %mat4v4float %mat4v4float
+%_ptr_PushConstant_l3SceneTexturedVSPushConstants_std430 = OpTypePointer PushConstant %l3SceneTexturedVSPushConstants_std430
+%_ptr_PushConstant_mat4v4float = OpTypePointer PushConstant %mat4v4float
+%mat3v3float = OpTypeMatrix %v3float 3
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%_ptr_Output_v3float = OpTypePointer Output %v3float
+%_ptr_Output_v2float = OpTypePointer Output %v2float
+%_ptr_Output_float = OpTypePointer Output %float
+ %i_inModel0 = OpVariable %_ptr_Input_v4float Input
+ %i_inModel1 = OpVariable %_ptr_Input_v4float Input
+ %i_inModel2 = OpVariable %_ptr_Input_v4float Input
+ %i_inModel3 = OpVariable %_ptr_Input_v4float Input
+     %v_inUv = OpVariable %_ptr_Input_v2float Input
+%l3SceneTexturedVSuStampTex = OpVariable %_ptr_UniformConstant_39 UniformConstant
+%i_inMaterial2 = OpVariable %_ptr_Input_v4float Input
+%v_inPosition = OpVariable %_ptr_Input_v3float Input
+ %v_inNormal = OpVariable %_ptr_Input_v3float Input
+%l3SceneTexturedVSpc = OpVariable %_ptr_PushConstant_l3SceneTexturedVSPushConstants_std430 PushConstant
+  %v_inColor = OpVariable %_ptr_Input_v4float Input
+%i_inBaseColor = OpVariable %_ptr_Input_v4float Input
+%i_inMaterial = OpVariable %_ptr_Input_v4float Input
+%gl_Position = OpVariable %_ptr_Output_v4float Output
+%entryPointParam_l3SceneTexturedVS_vNormal = OpVariable %_ptr_Output_v3float Output
+%entryPointParam_l3SceneTexturedVS_vWorldPos = OpVariable %_ptr_Output_v3float Output
+%entryPointParam_l3SceneTexturedVS_vColor = OpVariable %_ptr_Output_v4float Output
+%entryPointParam_l3SceneTexturedVS_vUv = OpVariable %_ptr_Output_v2float Output
+%entryPointParam_l3SceneTexturedVS_vRoughness = OpVariable %_ptr_Output_float Output
+%entryPointParam_l3SceneTexturedVS_vMetallic = OpVariable %_ptr_Output_float Output
+%entryPointParam_l3SceneTexturedVS_vEmissive = OpVariable %_ptr_Output_v3float Output
+%l3SceneTexturedVS = OpFunction %void None %30
+         %57 = OpLabel
+         %58 = OpLoad %v4float %i_inModel0
+         %59 = OpLoad %v4float %i_inModel1
+         %60 = OpLoad %v4float %i_inModel2
+         %61 = OpLoad %v4float %i_inModel3
+      %model = OpCompositeConstruct %mat4v4float %58 %59 %60 %61
+         %62 = OpLoad %v2float %v_inUv
+         %63 = OpLoad %39 %l3SceneTexturedVSuStampTex
+    %sampled = OpImageSampleExplicitLod %v4float %63 %62 Lod %float_0
+         %64 = OpCompositeExtract %float %sampled 1
+         %65 = OpLoad %v4float %i_inMaterial2
+         %66 = OpCompositeExtract %float %65 1
+         %67 = OpExtInst %float %1 FMax %66 %float_0
+     %relief = OpFMul %float %64 %67
+         %up = OpVectorShuffle %v3float %60 %60 0 1 2
+         %68 = OpExtInst %float %1 Length %up
+         %69 = OpFOrdGreaterThan %bool %68 %float_9_99999997en07
+               OpSelectionMerge %70 None
+               OpBranchConditional %69 %71 %72
+         %71 = OpLabel
+         %73 = OpCompositeConstruct %v3float %68 %68 %68
+         %74 = OpFDiv %v3float %up %73
+               OpBranch %70
+         %72 = OpLabel
+               OpBranch %70
+         %70 = OpLabel
+         %75 = OpPhi %v3float %74 %71 %45 %72
+         %76 = OpLoad %v3float %v_inPosition
+         %77 = OpCompositeConstruct %v4float %76 %float_1
+         %78 = OpMatrixTimesVector %v4float %model %77
+         %79 = OpVectorShuffle %v3float %78 %78 0 1 2
+         %80 = OpVectorTimesScalar %v3float %75 %relief
+         %81 = OpFAdd %v3float %79 %80
+         %82 = OpCompositeExtract %float %81 0
+         %83 = OpCompositeInsert %v4float %82 %78 0
+         %84 = OpCompositeExtract %float %81 1
+         %85 = OpCompositeInsert %v4float %84 %83 1
+         %86 = OpCompositeExtract %float %81 2
+         %87 = OpCompositeInsert %v4float %86 %85 2
+         %88 = OpVectorShuffle %v3float %87 %87 0 1 2
+         %89 = OpLoad %v3float %v_inNormal
+         %90 = OpAccessChain %_ptr_PushConstant_mat4v4float %l3SceneTexturedVSpc %int_1
+         %91 = OpLoad %mat4v4float %90
+         %92 = OpCompositeExtract %v4float %91 0
+         %93 = OpVectorShuffle %v3float %92 %92 0 1 2
+         %94 = OpCompositeExtract %v4float %91 1
+         %95 = OpVectorShuffle %v3float %94 %94 0 1 2
+         %96 = OpCompositeExtract %v4float %91 2
+         %97 = OpVectorShuffle %v3float %96 %96 0 1 2
+         %98 = OpCompositeConstruct %mat3v3float %93 %95 %97
+         %99 = OpMatrixTimesVector %v3float %98 %89
+        %100 = OpLoad %v4float %v_inColor
+        %101 = OpLoad %v4float %i_inBaseColor
+        %102 = OpFMul %v4float %100 %101
+        %103 = OpLoad %v4float %i_inMaterial
+        %104 = OpCompositeExtract %float %103 3
+        %105 = OpCompositeExtract %float %65 0
+        %106 = OpVectorShuffle %v3float %103 %103 0 1 2
+        %107 = OpAccessChain %_ptr_PushConstant_mat4v4float %l3SceneTexturedVSpc %int_0
+        %108 = OpLoad %mat4v4float %107
+        %109 = OpMatrixTimesVector %v4float %108 %87
+               OpStore %gl_Position %109
+               OpStore %entryPointParam_l3SceneTexturedVS_vNormal %99
+               OpStore %entryPointParam_l3SceneTexturedVS_vWorldPos %88
+               OpStore %entryPointParam_l3SceneTexturedVS_vColor %102
+               OpStore %entryPointParam_l3SceneTexturedVS_vUv %62
+               OpStore %entryPointParam_l3SceneTexturedVS_vRoughness %104
+               OpStore %entryPointParam_l3SceneTexturedVS_vMetallic %105
+               OpStore %entryPointParam_l3SceneTexturedVS_vEmissive %106
+               OpReturn
+               OpFunctionEnd

@@ -51,6 +51,7 @@
 #include "magicblocks/resources/buffer.h"
 #include "magicblocks/resources/command.h"
 #include "magicblocks/resources/pipeline.h"
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
 
 namespace dev = magicblocks::device;
@@ -580,51 +581,38 @@ std::unique_ptr<mbp::ICamera> make_camera(const Capture& c) {
 // l3_cli 是可执行程序的内部函数，跨可执行文件共享会把两个 CLI 的构建绑在一起。
 res::PipelineDesc scene_pipeline_desc(std::uint32_t samples) {
   res::PipelineDesc d;
+  // 顶点布局**全部来自反射契约**，不再手写 location。
+  //
+  // 历史（2026-11-14）：这里曾手敲 `attr(4..10, ...)`，数字照 .slang 源码抄。
+  // slangc 对多参数 vertex entry point 按"参数累积基址 + 源码声明值"分配 location，
+  // `l3SceneVS(MeshVert v, InstAttr i /*声明 4..10*/)` 的实例参数实际落在 **8..14**。
+  // 引擎挂在 4..10、驱动按 8..14 取 → 实例矩阵读到邻位垃圾 → 空图且零报错。
   {
-    res::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::Vertex);
-    vb.instanced = false;
-    d.vertexLayout.bindings.push_back(vb);
+    const res::reflect::EntryKey vs_key{"scene", "l3SceneVS", "vertex"};
+    auto layout = res::reflect::make_vertex_layout(vs_key);
+    if (!layout.ok()) {
+      // fail-loud：布局拿不到就无法建管线，退回手写值等于把错位请回来。
+      std::fprintf(stderr,
+                   "[MB][fsk_cli] 反射产出顶点布局失败（入口 scene/l3SceneVS/vertex）: %s\n",
+                   layout.status().message.c_str());
+      std::abort();
+    }
+    d.vertexLayout = layout.value();
   }
-  {
-    res::VertexInputBinding vb;
-    vb.binding = 1;
-    vb.stride = sizeof(mbp::InstanceAttribs);
-    vb.instanced = true;
-    d.vertexLayout.bindings.push_back(vb);
-  }
-  auto attr = [&d](std::uint32_t loc, std::uint32_t b, res::VertexFormat f, std::uint32_t off) {
-    res::VertexAttribute a;
-    a.location = loc;
-    a.binding = b;
-    a.format = f;
-    a.offset = off;
-    d.vertexLayout.attributes.push_back(a);
-  };
-  attr(0, 0, res::VertexFormat::Float3, 0);
-  attr(1, 0, res::VertexFormat::Float3, 16);
-  attr(2, 0, res::VertexFormat::UByte4Norm, 32);
-  attr(3, 0, res::VertexFormat::Float2, 36);
-  attr(4, 1, res::VertexFormat::Float4, 0);
-  attr(5, 1, res::VertexFormat::Float4, 16);
-  attr(6, 1, res::VertexFormat::Float4, 32);
-  attr(7, 1, res::VertexFormat::Float4, 48);
-  attr(8, 1, res::VertexFormat::Float4, 64);
-  attr(9, 1, res::VertexFormat::Float4, 80);
-  attr(10, 1, res::VertexFormat::Float4, 96);
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneVert);
-    m.size_bytes = magicblocks::shaders::kL3_sceneVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneVS);
+    m.size_bytes = magicblocks::shaders::kL3SceneVSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneFrag);
-    m.size_bytes = magicblocks::shaders::kL3_sceneFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneFS);
+    m.size_bytes = magicblocks::shaders::kL3SceneFSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneFS");
     d.stages.push_back(m);
   }
   d.blend.enabled = true;
@@ -637,7 +625,23 @@ res::PipelineDesc scene_pipeline_desc(std::uint32_t samples) {
   d.raster.cull = res::CullMode::Back;
   d.samples = samples == 0 ? 1u : samples;
   d.primitive = res::PrimitiveType::TriangleList;
-  d.push_constant_bytes = 128;
+  // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
+  //
+  // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
+  // skyVS / fullscreenVS / l3SceneFS / overlay2dFS / strokeRibbonFS 等一批入口的
+  // push 块同时归零或变小。写死的 8 / 16 / 128 不会编译报错，校验层也不报
+  // （它只查范围是否越界，不查语义），只会在画面上静默错值。
+  // 反射拿不到就 fail-loud：那说明烘焙产物与源码不同步，不能猜个默认值继续跑。
+  {
+    auto push = res::reflect::max_push_constant_bytes(d.stages.data(),
+                                                     static_cast<res::u32>(d.stages.size()));
+    if (!push.ok()) {
+      std::fprintf(stderr, "[MB] 反射算不出 push constant 尺寸: %s\n",
+                   push.status().message.c_str());
+      std::abort();
+    }
+    d.push_constant_bytes = push.value();
+  }
   return d;
 }
 
@@ -921,7 +925,7 @@ int render_to_png(const Capture& c, const CpuResult& r, const std::string& outpu
   pc.normal_matrix[15] = 1.0f;
   constexpr dev::u32 kStageVertex = 0x1u;
   constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(kStageVertex | kStageFragment, 0, sizeof(pc), &pc); !s.ok()) {
+  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
     std::fprintf(stderr, "[fsk] push_constants 失败: %s\n", s.message.c_str());
     return 1;
   }

@@ -47,8 +47,14 @@ class VulkanRenderDevice final : public device::IRenderDevice {
   //
   // 设备不支持时**不报错**：退回 1x 并在 stderr/Android log 说明原因 ——
   // MSAA 不可用绝不该挡住上屏。
+  //
+  // with_depth = true 时同时给**每张**交换链图建一张共享的 D16 深度图
+  // （交换链本身不可能带深度）。建不出来时同样静默退回"无深度"，
+  // 调用方用 VulkanSwapchain::has_depth() 问，据此决定管线深度开关 ——
+  // 三处（目标 / pass / 管线）必须同口径，否则 vkCmdDraw 被静默丢弃。
   device::Result<std::unique_ptr<device::ISwapchain>> create_swapchain_with_msaa(
-      const device::NativeSurface& surface, device::Extent2D extent, std::uint32_t msaa_samples);
+      const device::NativeSurface& surface, device::Extent2D extent, std::uint32_t msaa_samples,
+      bool with_depth = false);
 
   device::IFrameSync* frame_sync() override { return frame_sync_.get(); }
   // G8 / t13: expose the shaped-pipeline factory to L3 through the L0 abstraction.
@@ -180,6 +186,23 @@ class VulkanRenderDevice final : public device::IRenderDevice {
   // 现在 put/fence/命令缓冲/延迟销毁全部收敛到 VulkanSyncCore 的 N 槽上,N 与
   // IFrameSync::in_flight_count() 是**同一个数**(DeviceDesc::in_flight_frames),不再两套口径。
   std::unique_ptr<VulkanSyncCore> sync_core_;
+  // ---- 规则 I：常驻"兜底索引缓冲" ----
+  //
+  // 内容 0,1,2,…（kFallbackIndexCount 个 uint32）。gl_VertexIndex 在 Slang 里是
+  // Location 0 的 uint 顶点属性，Vulkan 要求入口引用到的 binding 必须有绑定
+  // （VUID-vkCmdDraw-None-04007）。"只靠序号程序化出图"的绘制（全屏三角形、
+  // 4x4 自检网格、网格覆盖层）自己没有顶点数据，就由设备替它补绑这块缓冲。
+  //
+  // 为什么放在设备上而不是每次提交临时建：它是**只读常量数据**，每帧建/毁纯属浪费，
+  // 而且必须活得比命令缓冲久（提交是异步的，GPU 可能还在读它）。
+  // 生命周期等于 VkDevice —— 析构顺序天然正确。
+  VkBuffer fallback_index_vb_ = VK_NULL_HANDLE;
+  // 分配器给的专用页 id（G4：内存只能有一条路径，所以这里记页而不是 VkDeviceMemory）。
+  static constexpr std::uint32_t kNoFallbackPage = 0xFFFFFFFFu;
+  std::uint32_t fallback_index_page_ = kNoFallbackPage;
+  // 惰性创建（第一次真正需要补绑时才建）。失败返回 false，调用方不会静默降级。
+  bool ensure_fallback_index_buffer();
+  void destroy_fallback_index_buffer();
   bool logical_ready_ = false;
   // ResourceId → 缓冲实现指针(见 bind_known_buffers 的说明)。
   // 设备不拥有这些对象(所有权在调用方的 unique_ptr),这里只存裸指针;

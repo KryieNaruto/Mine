@@ -63,6 +63,8 @@ ShaderModule to_module(ShaderStage stage, const ShaderModuleRef& ref) {
   m.stage = stage;
   m.spirv = ref.spirv;
   m.size_bytes = ref.size_bytes;
+  // 入口名必须跟着字节码一起走：漏了它，管线创建拿到 pName=nullptr → fail-loud。
+  m.entry_point = ref.entry_point;
   return m;
 }
 

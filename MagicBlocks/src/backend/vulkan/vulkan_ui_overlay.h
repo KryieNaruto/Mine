@@ -97,6 +97,33 @@ class UiOverlayPass {
   // 稳态帧只 memcpy,0 次分配、0 次 map/unmap(G4 + spec §6 G5)。
   resources::ResourceId instance_chunk_{};
   std::uint8_t* instance_mapped_ = nullptr;
+
+  // 规则 I 的索引载体。
+  //
+  // uiOverlayVS 的 Location 0/1 是注入的 gl_VertexIndex / gl_InstanceIndex
+  // （uint，见 shaders/CONVENTIONS.md 规则 I）。它们必须由**顶点绑定**提供。
+  //
+  // ★ 这里曾经写成"8 字节常量缓冲，内容恒为 {0,0}"，理由是"UI 索引恒从 0 起、
+  //   只要绑定合法就行"。**那个理由完全错了**，症状是整张图空白：
+  //   shader 里 `c = kCorners[gl_VertexIndex]`、`base = gl_InstanceIndex * 2`，
+  //   两个索引恒为 0 ⇒ 每个四边形都读第 0 条实例、且四个顶点全塌缩到
+  //   kCorners[0]=(0,0) ⇒ 退化三角形、一个像素都不产生。
+  //   校验层此时是**零报错**的（绑定合法、格式合法），只有画面上什么都没有。
+  //
+  // 所以载体必须是"逐顶点、逐实例递增"的真实数据：
+  //   第 (i, n) 个元素 = { vertexIndex = i & 3, instanceIndex = n }
+  // 一共需要 4 * instance_count 个元素，8 字节/元素。绘制前按当前实例数重写，
+  // 一次 memcpy（持久映射，不额外分配）。
+  //
+  // 不复用 instance_buffer_：它的 stride 是 kBytesPerInstance，与索引流的
+  // 8 字节契约不符，硬绑上去等于用错 stride 读实例数据。
+  VkBuffer index_carrier_buffer_ = VK_NULL_HANDLE;
+  resources::ResourceId index_carrier_chunk_{};
+  std::uint8_t* index_carrier_mapped_ = nullptr;
+  std::uint32_t index_carrier_capacity_ = 0;  // 能容纳多少个实例(=元素数/4)
+  static constexpr std::uint32_t kIndexCarrierStride = 8;   // 2 × uint32
+  static constexpr std::uint32_t kUiVertexCount = 4;        // 每条 UI 图元 4 个顶点
+  device::Status ensure_index_carrier(std::uint32_t instance_count);
   VkRenderPass render_pass_ = VK_NULL_HANDLE;
   VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline pipeline_ = VK_NULL_HANDLE;
@@ -104,6 +131,11 @@ class UiOverlayPass {
   VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet desc_set_ = VK_NULL_HANDLE;
   std::uint32_t draw_calls_ = 0;
+  // uiOverlayVS 反射出的 push 块字节数（0 = 该入口不声明 push）。
+  // 布局建 range 与下面 vkCmdPushConstants 推数据**两端都读这一个数**：
+  // 分成两份维护时，"布局声明 8 / 实际推 8 / shader 读 16"这类错位不会报错，
+  // 只会让画面随栈上残留值随机漂移（VUID-vkCmdPushConstants-size-00369 也指不到根因）。
+  std::uint32_t push_bytes_ = 0;
   bool ready_ = false;
 };
 

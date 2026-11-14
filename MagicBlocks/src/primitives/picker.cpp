@@ -240,6 +240,7 @@ class Picker final : public IPicker {
     float best = kInf;
     std::uint32_t best_entity = 0;
     bool found = false;
+    PickNarrow best_narrow{};
 
     for (const ObjectEntry& o : objects_) {
       ++stats_.entities_tested;
@@ -254,22 +255,28 @@ class Picker final : public IPicker {
         continue;
       }
 
-      float hit_t = t;
-      if (narrow != nullptr && !narrow(o.entity, ray, &hit_t)) continue;
-      if (hit_t < best) {
-        best = hit_t;
+      PickNarrow narrow_hit;
+      narrow_hit.t = t;
+      if (narrow != nullptr && !narrow(o.entity, ray, &narrow_hit)) continue;
+      if (narrow_hit.t < best) {
+        best = narrow_hit.t;
         best_entity = o.entity;
+        best_narrow = narrow_hit;
         found = true;
       }
     }
 
     if (!found) return false;
     if (out) {
+      // **不再编造法线**(GAP-P1):窄相位给了真法线就用它,没给就明确标
+      // `normal_known = false`,让调用方自己决定能不能用 —— 而不是像以前那样
+      // 悄悄写一个 (0,0,1),让"点顶面却往 +Z 放方块"这种 bug 无声存在。
       out->entity = best_entity;
       out->distance = best;
       out->point = ray.origin + ray.direction * best;
-      out->normal = Vec3{0.0f, 0.0f, 1.0f};
-      out->triangle = kNoTriangle;
+      out->normal = best_narrow.normal;
+      out->normal_known = best_narrow.has_normal;
+      out->triangle = best_narrow.triangle;
     }
     return true;
   }
@@ -336,6 +343,7 @@ class Picker final : public IPicker {
     float best = kInf;
     std::uint32_t best_entity = 0;
     bool found = false;
+    PickNarrow best_narrow{};
 
     // 显式栈，避免递归深度不确定（对象极多且分布退化时深度可达 n）。
     std::uint32_t stack[64];
@@ -393,11 +401,13 @@ class Picker final : public IPicker {
           ++stats_.pruned;
           continue;
         }
-        float hit_t = ot;
-        if (narrow != nullptr && !narrow(o.entity, ray, &hit_t)) continue;
-        if (hit_t < best) {
-          best = hit_t;
+        PickNarrow narrow_hit;
+        narrow_hit.t = ot;
+        if (narrow != nullptr && !narrow(o.entity, ray, &narrow_hit)) continue;
+        if (narrow_hit.t < best) {
+          best = narrow_hit.t;
           best_entity = o.entity;
+          best_narrow = narrow_hit;
           found = true;
         }
       }
@@ -405,11 +415,13 @@ class Picker final : public IPicker {
 
     if (!found) return false;
     if (out) {
+      // 与 pick_linear **逐字段一致**的写回(测试比对的就是这个)。
       out->entity = best_entity;
       out->distance = best;
       out->point = ray.origin + ray.direction * best;
-      out->normal = Vec3{0.0f, 0.0f, 1.0f};
-      out->triangle = kNoTriangle;
+      out->normal = best_narrow.normal;
+      out->normal_known = best_narrow.has_normal;
+      out->triangle = best_narrow.triangle;
     }
     return true;
   }

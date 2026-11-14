@@ -113,6 +113,8 @@ class FakeCommandList final : public mb::resources::ICommandList {
   bool in_pass() const override { return false; }
   void reset() override { commands = 0; }
   mb::resources::Status submit_and_wait() override { ++submits; return {}; }
+  // 替身没有真实管线可查:返回 0 表示"无约束",与 NullCommandList 同一口径。
+  mb::resources::u32 push_constant_stage_mask() const override { return 0; }
 
   mb::resources::Status bind_pipeline(mb::resources::IPipeline*, ui::u64) override { return {}; }
   mb::resources::Status bind_vertex_buffer(const mb::resources::ResourceId&, ui::u32,
@@ -160,6 +162,25 @@ class FakeCommandList final : public mb::resources::ICommandList {
         "FakeCommandList 是测试替身,没有资源登记表,不支持 sync_resources()");
   }
   int sync_resources_calls = 0;
+  // 命名槽位表(descriptorSlots)的三条命令:替身只记录"被调用过",不做真绑定。
+  mb::resources::Status bind_sampled_cube(const mb::resources::ResourceId& cube,
+                                          const mb::resources::ResourceId& sampler,
+                                          ui::u32 binding) override {
+    cube_binds.push_back({cube, sampler, binding});
+    ++commands;
+    return {};
+  }
+  mb::resources::Status bind_sampled_texture_at(const mb::resources::ResourceId& texture,
+                                                const mb::resources::ResourceId& sampler,
+                                                ui::u32 binding) override {
+    named_texture_binds.push_back({texture, sampler, binding});
+    ++commands;
+    return {};
+  }
+  // descriptor_slot_kind:替身没有描述符集布局 —— 如实返回 false(查不到就是查不到)。
+  bool descriptor_slot_kind(ui::u32, mb::resources::DescriptorKind*) override { return false; }
+  std::vector<SampledBind> cube_binds;
+  std::vector<SampledBind> named_texture_binds;
   mb::resources::Status begin_pass(const mb::resources::RenderPassDesc&) override { return {}; }
   mb::resources::Status end_pass() override { return {}; }
 };

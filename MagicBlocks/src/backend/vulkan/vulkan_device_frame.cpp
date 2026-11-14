@@ -38,6 +38,7 @@
 #include "backend/vulkan/vulkan_device_frame.h"
 
 #include <cstring>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -243,7 +244,8 @@ VkRenderPass create_pass(VkDevice device, const PassShape& shape, std::string* e
 }  // namespace
 
 Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& list,
-                           DeviceFrameStats* out_stats, VulkanSyncCore* core) {
+                           DeviceFrameStats* out_stats, VulkanSyncCore* core,
+                           VkBuffer fallback_index_vb) {
   DeviceFrameStats stats{};
   if (ctx.device == VK_NULL_HANDLE || ctx.queue == VK_NULL_HANDLE) {
     return Status::InitFailed("submit_device_frame: 设备未初始化");
@@ -327,6 +329,22 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
   };
 
   bool in_pass = false;
+  // 当前命令缓冲里"已经绑定过顶点缓冲"的 binding 集合（每次 BindVertexBuffer 记下）。
+  //
+  // 为什么需要跟踪：规则 I 之后，fullscreenVS / l2SceneVS / uiOverlayVS / skyVS 的
+  // gl_VertexIndex 是 **Location 0 的 uint 顶点属性**。Vulkan 规定
+  //   「vertex shader 入口引用到的 binding 必须有绑定（可以为 VK_NULL_HANDLE 缓冲）」
+  // （VUID-vkCmdDraw-None-04007）。旧代码里有调用方不绑任何顶点缓冲就画（GLSL 时代
+  // gl_VertexIndex 是驱动内建，合法），现在会撞这条 VUID；而 SwiftShader 在
+  // 顶点布局里有未绑定 binding 时会读到无效数据并**段错误**，
+  // 上层只能看到 SEH 0xc0000005，完全看不出与顶点绑定有关。
+  //
+  // 对这类"只靠内建序号出图"的绘制，正确做法不是让它带着空 binding 去画，而是把
+  // **兜底索引缓冲**（内容 0..N-1）补绑上去 —— 这样 shader 拿到的序号依然正确，
+  // 且不依赖调用方记得绑一块自己根本不用的缓冲。
+  std::set<std::uint32_t> bound_vertex_bindings;
+  // 当前绑定的管线是否声明了顶点 binding 0（见 BindPipeline / Draw 分支）。
+  bool current_pipeline_binds_location0 = false;
   // 本帧**真的绑定给 GPU 用过**的资源(去重)。
   //
   // 只收"翻译成功、真的发出了 vkCmdBind*"的那一条 —— 命令流里记了句柄但因
@@ -356,6 +374,10 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
   bool depth_written_this_frame = false;
   // 当前 pass 是否挂了深度附件（供 EndPass 更新上面的标志）。
   bool current_pass_has_depth = false;
+  // 当前 pass 的附件形状 + 有效性。BindPipeline 用它检查"这条管线能不能在这个
+  // pass 里用"——不兼容的绑定会让 vkCmdDraw 被**静默丢弃**（见 BindPipeline 分支）。
+  PassShape pass_shape{};
+  bool pass_shape_valid = false;
   float viewport_w = 0.0f;
   float viewport_h = 0.0f;
 
@@ -417,7 +439,7 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         shape.color_format = vk_format_of(target->color_format());
         // 深度:只有当目标真的带深度附件时才挂。
         shape.has_depth = target->depth_attachment().valid;
-        shape.depth_format = VK_FORMAT_D16_UNORM;
+        shape.depth_format = VK_FORMAT_D16_UNORM; // PROBE-D1
         shape.samples = target->samples() == 0 ? 1u : target->samples();
         shape.from_swapchain = from_swapchain;
         // clear 标志来自录制流的 f[5] / f[6]（见下方 clears 注释里的编码口径）。
@@ -427,6 +449,8 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         // 不接这两个标志的话，第三个 pass 会把前两个 pass 画的积木整帧擦成清屏色。
         shape.clear_color = c.f[5] > 0.5f;
         current_pass_has_depth = shape.has_depth;
+        pass_shape = shape;
+        pass_shape_valid = true;
         // 深度:首个带深度附件的 pass 强制清（内容未定义，不清就没法做深度测试）；
         // 之后才真正按调用方的 clear_depth 标志决定 LOAD。
         if (shape.has_depth && !depth_written_this_frame) {
@@ -601,6 +625,7 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         }
         vkCmdEndRenderPass(cmd);
         in_pass = false;
+        pass_shape_valid = false;
         // 该 pass 已对深度附件做过 loadOp（CLEAR 或 LOAD）并 storeOp=STORE，
         // 从此本帧的深度内容就是"定义过的"了，后续 pass 可以安全地 LOAD。
         if (current_pass_has_depth) depth_written_this_frame = true;
@@ -614,7 +639,24 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
                        ": 管线不是本设备的 VulkanPipeline(是否用了纯软件态管线?)");
           break;
         }
+        // 【致命坑·深度】管线自带的 VkRenderPass 必须和**当前 pass 实际用的**
+        // render pass 在"有没有深度附件"这一项上一致,否则 vkCmdDraw 会被驱动
+        // **静默丢弃**——不报错、不崩溃,只留一张干净的清屏色。OBJ 模型"深度错乱
+        // /模型不见了"就是一个源。这里只比 has_depth:颜色格式/采样数由
+        // create_pipeline 的 shape 决定,target 侧另有既有校验,不在这里重复。
+        if (pass_shape_valid) {
+          const backend::AttachmentShape& ps = pipe->attachment_shape();
+          if (ps.has_depth != pass_shape.has_depth) {
+            s = fail_cmd(idx, "bind_pipeline",
+                         ps.has_depth
+                             ? ": 管线带深度附件,但当前 pass 没有深度附件"
+                             : ": 管线不带深度附件,但当前 pass 有深度附件");
+            break;
+          }
+        }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline());
+        // 供 draw 判断是否需要补绑兜底索引缓冲（见 CommandOp::Draw 分支的说明）。
+        current_pipeline_binds_location0 = pipe->vertex_binding_count() > 0;
         ++stats.pipeline_binds;
         break;
       }
@@ -629,6 +671,7 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         const VkDeviceSize off = static_cast<VkDeviceSize>(c.off64);
         const VkBuffer vkb = buf->vk_buffer();
         vkCmdBindVertexBuffers(cmd, c.a, 1, &vkb, &off);
+        bound_vertex_bindings.insert(c.a);
         break;
       }
       case CommandOp::BindIndexBuffer: {
@@ -647,6 +690,26 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
           s = fail_cmd(idx, "draw", ": 不在 pass 内");
           break;
         }
+        // 规则 I：当前管线若声明了顶点 binding 0，而本次录制从没绑过它，
+        // 就补绑兜底索引缓冲（内容 0..N-1）。
+        //
+        // 为什么必须有这一步：fullscreenVS/l2SceneVS/uiOverlayVS/skyVS 的
+        // gl_VertexIndex 现在是 Location 0 的 uint 顶点属性，Vulkan 要求
+        // 「入口引用到的 binding 必须有绑定」（VUID-vkCmdDraw-None-04007）。
+        // 不补的话 SwiftShader 会读到无效顶点数据并**段错误**。
+        // 对 sky 那条"只靠内建序号出图"的路径，绑 0,1,2 恰好就是它要的语义。
+        if (bound_vertex_bindings.find(0) == bound_vertex_bindings.end() &&
+            current_pipeline_binds_location0) {
+          if (fallback_index_vb == VK_NULL_HANDLE) {
+            s = fail_cmd(idx, "draw",
+                         ": 管线需要顶点 binding 0 但调用方没绑，且设备没有兜底索引缓冲"
+                         "（规则 I：gl_VertexIndex 是顶点属性，不能留空 binding 去画）");
+            break;
+          }
+          const VkDeviceSize zero_off = 0;
+          vkCmdBindVertexBuffers(cmd, 0, 1, &fallback_index_vb, &zero_off);
+          bound_vertex_bindings.insert(0);
+        }
         vkCmdDraw(cmd, c.a, c.b, c.c, 0);
         ++stats.draw_calls;
         stats.instances += c.b;
@@ -657,7 +720,19 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
           s = fail_cmd(idx, "draw_indexed", ": 不在 pass 内");
           break;
         }
-        vkCmdDrawIndexed(cmd, c.a, c.b, c.c, c.i, 0);
+        // first_instance 存在 f[0]（见 vulkan_command.cpp 的 draw_indexed）。
+        //
+        // 【参数顺序】vkCmdDrawIndexed(cmd, indexCount, instanceCount, firstIndex,
+        //                             vertexOffset, firstInstance) —— 共 6 个参数。
+        // 曾经这里写成 (…, c.c, first_instance, 0)：把 first_instance 喂给了
+        // **vertexOffset**，而真正的 firstInstance 恒为 0。后果是每个切片都
+        // 画第 0 个实例（颜色全错），同时顶点索引整体偏移 len(first_instance)
+        // —— 切片 k 的最后一个索引因此越界，它对应的那个三角形被整片丢弃。
+        // 实测现象：灰色画布平面只剩一半（一个直角三角形），
+        // 而几何、CPU 侧缓冲、索引切片全都正确，极难定位。
+        const std::uint32_t first_instance = static_cast<std::uint32_t>(c.f[0]);
+        const std::uint32_t vertex_offset = static_cast<std::uint32_t>(c.i);
+        vkCmdDrawIndexed(cmd, c.a, c.b, c.c, vertex_offset, first_instance);
         ++stats.draw_calls;
         stats.instances += c.b;
         stats.indices += c.a * c.b;
@@ -733,10 +808,41 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
                        ": 该管线没有描述符集(sampled_texture_slots==0?),无法重放绑定");
           break;
         }
-        // 录制侧把槽位存在 cmd.a(见 vulkan_command.cpp:794)。
+        // 录制侧把槽位存在 cmd.a(见 vulkan_command.cpp 的 record_sampled_binding)。
+        // **命名槽位表(bind_sampled_texture_at)走的也是这条 op** —— 两种语义只有
+        // 录制期的"binding 号 vs array 下标"校验不同,回放动作完全一样:
+        // 描述符已在录制期写进该管线的 set,这里只需把整个 set 绑上。
         const VkDescriptorSet ds = pipe->vk_descriptor_set();
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
                                 1, &ds, 0, nullptr);
+        break;
+      }
+      case CommandOp::BindSampledCube: {
+        // 命名槽位表里的立方体贴图绑定:与下面 BindSampledTexture 的唯一区别在
+        // **录制期**已经做完了(句柄必须是已登记的 cube、采样器必须能带
+        // CUBE_COMPATIBLE 位 —— 见 vulkan_command.cpp 的 record_sampled_binding)。
+        // 回放侧要做的仍然是"把该管线的描述符集绑上",因为描述符写入
+        // (write_sampled_texture)在录制期就已完成,回放只负责让它生效。
+        //
+        // 单独列一条而不是落进 default:default 是硬失败,不列就一定会炸;
+        // 列出来同时说明了"这条 op 是被有意支持的"。
+        if (!in_pass) {
+          s = fail_cmd(idx, "bind_sampled_cube", ": 不在 pass 内");
+          break;
+        }
+        VulkanPipeline* pipe = pipeline_before(idx);
+        if (pipe == nullptr || !pipe->has_vk_pipeline()) {
+          s = fail_cmd(idx, "bind_sampled_cube", ": 此前没有绑定本设备的 VulkanPipeline");
+          break;
+        }
+        if (!pipe->has_descriptor_set()) {
+          s = fail_cmd(idx, "bind_sampled_cube",
+                       ": 该管线没有描述符集(descriptorSlots 为空?),无法重放绑定");
+          break;
+        }
+        const VkDescriptorSet cds = pipe->vk_descriptor_set();
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
+                                1, &cds, 0, nullptr);
         break;
       }
       default: {

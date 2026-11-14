@@ -1,6 +1,7 @@
 // MagicBlocks —— Vulkan 后端:L1 命令列表实现(R3 / M3 / G5)
 #include "backend/vulkan/vulkan_command.h"
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -70,6 +71,8 @@ const char* command_op_name(CommandOp op) {
       return "end_pass";
     case CommandOp::BindSampledTexture:
       return "bind_sampled_texture";
+    case CommandOp::BindSampledCube:
+      return "bind_sampled_cube";
   }
   return "?";
 }
@@ -223,6 +226,16 @@ Status VulkanCommandList::bind_pipeline(IPipeline* pipeline, u64 pipeline_hash) 
   bound_.pipeline = pipeline;
   bound_.hash = h;
   bound_.push_constant_bytes = pipeline->push_constant_bytes();
+  // push range 的 stage 位是 VulkanPipeline 的生效值（按反射算出来，见其 init()）。
+  //
+  // 这里**不用** pipeline->desc().push_constant_bytes 之类的软状态：设备态下真正生效的是
+  // 建 VkPipelineLayout 时用的那份，两者必须同源，否则校验用的口径和驱动的口径会漂移。
+  // 非 Vulkan 后端（软状态）没有这个概念，保持 0 表示"不做阶段校验"。
+  bound_.push_constant_stage_mask = 0;
+  if (auto* vk_p = dynamic_cast<VulkanPipeline*>(pipeline); vk_p != nullptr) {
+    bound_.push_constant_stage_mask = vk_p->push_constant_stage_mask();
+  }
+  bound_.push_constant_stage_mask = pipeline->push_constant_stage_mask();
 
   RecordedCommand cmd;
   cmd.op = CommandOp::BindPipeline;
@@ -404,6 +417,14 @@ Status VulkanCommandList::draw_indexed(const DrawArgs& args) {
   cmd.b = args.instance_count;
   cmd.c = args.first_index;
   cmd.i = args.vertex_offset;
+  // first_instance 与 vertex_offset 是**两个**不同的参数，但 RecordedCommand
+  // 只有一个有符号槽 i（已被 vertex_offset 占用）。原先这里直接把
+  // first_instance 丢掉，设备态 vkCmdDrawIndexed 的第四参恒传 0 ——
+  // 后果是"每个 draw 都画第 0 个实例"：调用方按切片传 first_instance=i，
+  // 屏幕上却全部颜色/材质都取自 0 号实例，几何各自正确、只有颜色整体跑偏，
+  // 属于看不出错在哪儿的静默缺陷。
+  // 这里与 draw_instanced 同口径，把 first_instance 存进 f[0]。
+  cmd.f[0] = static_cast<float>(args.first_instance);
   append(cmd);
   return Status::Ok_();
 }
@@ -451,6 +472,31 @@ Status VulkanCommandList::push_constants(u32 stage_mask, u32 offset, u32 size_by
     return Status::Invalid("ICommandList::push_constants: offset+size=" +
                            std::to_string(offset + size_bytes) + " 超过管线 push constant 大小 " +
                            std::to_string(bound_.push_constant_bytes));
+  }
+  // 阶段校验：只能往"layout 里真的声明了这个 stage 的 range"的阶段推。
+  //
+  // Vulkan 的规则是逐字节、逐 stage 的（VUID-vkCmdPushConstants-offset-01795）：
+  // 你声明的每一个 stage 位，layout 里都必须有一段 range 覆盖 [offset, offset+size)
+  // 且包含那个 stage。本后端的 layout 只声明**一份** range，它的 stageFlags 由
+  // VulkanPipeline::init() 按反射算（"哪个阶段真声明了 push 块就给哪个阶段"）。
+  // 所以这里拿 bound_.push_constant_stage_mask 做子集判定，就是那条规则的正确落地。
+  //
+  // 为什么不"多给几个 stage 就放过"：曾经全仓库写死 Vertex|Fragment，
+  // 于是 l3SceneFS=0、skyVS=0 这类"FS/VS 根本没 push 块"的管线一律报
+  // 01795（实测 54 次）。把 range 扩大是把错误从"声明少了一段"变成"多声明一段
+  // 没人推的悬空区间"（那正是之前 46 次 01796 的形态），换个方向迁就而已，不是修。
+  // 真正的原因是调用方声明了不属于它的阶段，所以这里**大声拒绝**，让调用点改对。
+  if (bound_.push_constant_stage_mask != 0 &&
+      (stage_mask & ~bound_.push_constant_stage_mask) != 0) {
+    char want[16];
+    char have[16];
+    std::snprintf(want, sizeof(want), "0x%02x", stage_mask);
+    std::snprintf(have, sizeof(have), "0x%02x", bound_.push_constant_stage_mask);
+    return Status::Invalid(
+        std::string("ICommandList::push_constants: 请求的阶段 ") + want +
+        " 超出了当前管线声明的 push stage " + have +
+        "（该管线某些阶段没有 push constant 块，不能对它们推常量；"
+        "见 shaders/RULE_I_DECISION.md）。请改用管线实际声明的 stage 位");
   }
   if (vk_recording_) {
     auto* vk_pipeline = dynamic_cast<VulkanPipeline*>(bound_.pipeline);
@@ -603,8 +649,23 @@ Status VulkanCommandList::begin_pass(const RenderPassDesc& pass) {
       att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       // IRenderTarget::readback_rgba8 的契约是"目标末态 GENERAL"(见 vulkan_target.cpp),
-      // 因此这里 UNDEFINED → GENERAL,读回路径的 GENERAL → TRANSFER_SRC 屏障才能成立。
-      att[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      // 因此 final 恒为 GENERAL;initial 必须跟随 loadOp 走。
+      //
+      // ⚠️ 这里曾经无条件写 VK_IMAGE_LAYOUT_UNDEFINED,而 loadOp 是按
+      // pass.clear_color 选 CLEAR / LOAD 的 —— 于是 clear_color=false 时得到
+      // "loadOp=LOAD + initialLayout=UNDEFINED" 这组自相矛盾的组合:
+      //   VUID-VkAttachmentDescription-format-06699
+      //   "loadOp is LOAD, then initialLayout must not be UNDEFINED"
+      // 它**不会**让任何断言失败,只在录制的每个 LOAD pass 上留一条 ERROR。
+      //
+      // 语义上也只有一种自洽写法:
+      //   CLEAR → UNDEFINED(反正要清,旧内容无所谓)
+      //   LOAD  → GENERAL  (要保留旧内容,就得说明它现在就在 GENERAL;
+      //                     上一 pass 的 finalLayout 正是 GENERAL,首尾相接)
+      // 与 vulkan_device_frame.cpp 的 create_pass() 必须同口径 —— 那两处是同一
+      // 条规则的两种实现,任一单独改都会让两条出图路径分叉。
+      att[0].initialLayout = pass.clear_color ? VK_IMAGE_LAYOUT_UNDEFINED
+                                              : VK_IMAGE_LAYOUT_GENERAL;
       att[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
       VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
       VkSubpassDescription sub{};
@@ -648,8 +709,20 @@ Status VulkanCommandList::begin_pass(const RenderPassDesc& pass) {
       rbi.renderPass = vk_render_pass_;
       rbi.framebuffer = vk_framebuffer_;
       rbi.renderArea = {{static_cast<int32_t>(ax), static_cast<int32_t>(ay)}, {aw, ah}};
-      rbi.clearValueCount = 1;
-      rbi.pClearValues = &clear;
+      // clearValueCount 必须跟随调用方声明的 clear_color，不能无条件给 1。
+      //
+      // 后端建的 render pass，其附件 loadOp 是按 pass.clear_color 选 CLEAR / LOAD 的
+      // （见本文件建 vk_render_pass_ 的那一段）。所以"不清屏"的那次 begin_pass 里，
+      // 附件的 loadOp 是 LOAD，此时再给 clearValueCount = 1 就是前后自相矛盾：
+      //   - pClearValues 会被**静默忽略**（清屏根本没发生，与调用方意图一致，但白给）；
+      //   - 验证层每次都报一条：
+      //     "This render pass does not have ... loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR
+      //      but VkRenderPassBeginInfo.clearValueCount > 0. ... will be ignored and no
+      //      attachments will be cleared."
+      // 实测这条警告在 stack_render 的双 pass（pass B 不清屏）等路径上大量出现，
+      // 淹没真正的问题。给 0 才是对"这次不打算清任何附件"的诚实描述。
+      rbi.clearValueCount = pass.clear_color ? 1u : 0u;
+      rbi.pClearValues = pass.clear_color ? &clear : nullptr;
       vkCmdBeginRenderPass(vk_cmd_, &rbi, VK_SUBPASS_CONTENTS_INLINE);
       has_vk_pass_target_ = true;
       // 未显式设置视口/裁剪时,给一个覆盖整个 render area 的默认值
@@ -708,78 +781,145 @@ Status VulkanCommandList::end_pass() {
   return Status::Ok_();
 }
 
-// ---------------------------------------------------------------- P0 命令 12(X1)
-
 Status VulkanCommandList::bind_sampled_texture(const ResourceId& texture,
                                                const ResourceId& sampler, u32 slot) {
   // `texture` 也可以是**立方体贴图**的句柄(R1 扩展)。立方体贴图的 page_id 是
   // 保留值 0xFFFFFFFC,不是 kInvalidPage → valid() 通过,这里无需特判。
-  // 录制期校验:未开 pass / 未绑管线 → InvalidArgument(与 draw 同口径)。
-  if (!in_pass_) {
-    return Status::Invalid("ICommandList::bind_sampled_texture: 不在 pass 内");
-  }
+  //
+  // 语义与 P0(X1) 完全一致(BindSide::Auto:句柄在 cube 表里就走立方体贴图那一侧),
+  // 只是实现搬进了三兄弟共用的 record_sampled_binding —— 否则三份几乎相同的
+  // 录制/反查/描述符写代码必然漂移。
+  return record_sampled_binding(CommandOp::BindSampledTexture, "bind_sampled_texture", texture,
+                                "texture", sampler, slot, BindSide::Auto);
+}
+
+// ---------------------------------------------------------------- 命名槽位表(加法扩展)
+
+// bind_sampled_texture / bind_sampled_texture_at / bind_sampled_cube 的公共实现。
+//
+// kind 决定**只走哪一侧**:
+//   Auto    —— 旧口径,句柄在 cube 表里就算立方体贴图(历史行为,一字不改);
+//   Cube    —— 必须命中 cube 表,否则 InvalidArgument;
+//   Texture —— 必须命中 2D 纹理表,否则 InvalidArgument。
+//
+// 强制侧的意义:命名槽位表里"这个 binding 是 Cube 还是 Texture2D"是**布局契约**,
+// 靠猜句柄种类会把调用方的错误绑法变成"花屏但没人报错"。
+Status VulkanCommandList::record_sampled_binding(CommandOp op, const char* what,
+                                                 const ResourceId& resource, const char* res_what,
+                                                 const ResourceId& sampler, u32 binding,
+                                                 BindSide side) {
+  if (!in_pass_) return Status::Invalid(std::string("ICommandList::") + what + ": 不在 pass 内");
   if (bound_.pipeline == nullptr) {
-    return Status::Invalid("ICommandList::bind_sampled_texture: 未绑定管线");
+    return Status::Invalid(std::string("ICommandList::") + what + ": 未绑定管线");
   }
-  if (!texture.valid()) {
-    return Status::Invalid("ICommandList::bind_sampled_texture: texture 句柄无效");
+  const u32 declared = bound_.pipeline->declared_texture_slots();
+
+  // 越界 / 未声明的 binding 一律 InvalidArgument,绝不静默丢弃(否则画面"没纹理"且不报错)。
+  //
+  // 命名槽位表按 binding 号寻址:旧模型的 array 下标 < sampled_texture_slots 同样成立
+  // (合成槽位表就是 binding=i 的 N 个槽),所以这里统一用 declared_texture_slots()。
+  const bool named = !bound_.pipeline->desc().descriptorSlots.empty();
+  const resources::DescriptorSlot* slot_desc = nullptr;
+  if (named) {
+    // TODO(set1): 此调用点需按 (set,binding) 二元组重审。现在全表只有 set0，
+    // 所以传 0；一旦材质侧引入 set1，这里必须知道当前在录的是哪个 set。
+    slot_desc =
+        resources::find_descriptor_slot_in_set(bound_.pipeline->desc().descriptorSlots,
+                                               /*set=*/0, binding);
+    if (slot_desc == nullptr) {
+      return Status::Invalid(std::string("ICommandList::") + what + ": binding " +
+                             std::to_string(binding) +
+                             " 没有在 PipelineDesc::descriptorSlots 里声明"
+                             "(命名槽位表按 binding 号寻址,不是数组下标)");
+    }
+    // 布局契约先于设备态:布局说这里是 Cube,就不能绑 2D 纹理(反之亦然)。
+    const DescriptorKind want = slot_desc->kind;
+    const DescriptorKind got =
+        side == BindSide::Cube ? DescriptorKind::Cube : DescriptorKind::Texture2D;
+    if (want != got) {
+      return Status::Invalid(std::string("ICommandList::") + what + ": binding " +
+                             std::to_string(binding) + " 声明为 " +
+                             (want == DescriptorKind::Cube ? "Cube" : "Texture2D") + ",但这里绑的是 " +
+                             (got == DescriptorKind::Cube ? "Cube(立方体贴图)" : "Texture2D(2D 纹理)"));
+    }
+  } else if (side == BindSide::Cube) {
+    // 旧模型只有纹理数组语义(合成的槽位表全是 Texture2D),cube 必须显式声明。
+    return Status::Invalid(std::string("ICommandList::") + what +
+                           ": 当前管线没有声明命名槽位表(PipelineDesc::descriptorSlots),"
+                           "不能按 binding 绑立方体贴图");
+  } else if (binding >= declared) {
+    return Status::Invalid(std::string("ICommandList::") + what + ": slot " +
+                           std::to_string(binding) + " 越界(当前管线只声明了 " +
+                           std::to_string(declared) +
+                           " 个采样槽;PipelineDesc::sampled_texture_slots / descriptorSlots)");
+  }
+  (void)slot_desc;
+
+  if (!resource.valid()) {
+    return Status::Invalid(std::string("ICommandList::") + what + ": " +
+                           std::string(res_what) + " 句柄无效");
   }
   if (!sampler.valid()) {
-    return Status::Invalid("ICommandList::bind_sampled_texture: sampler 句柄无效");
-  }
-  // slot 越界 → InvalidArgument,绝不静默丢弃(否则画面"没纹理"且不报错)。
-  const u32 declared = bound_.pipeline->sampled_texture_slots();
-  if (slot >= declared) {
-    return Status::Invalid("ICommandList::bind_sampled_texture: slot " + std::to_string(slot) +
-                           " 越界(当前管线只声明了 " + std::to_string(declared) +
-                           " 个采样纹理槽;PipelineDesc::sampled_texture_slots)");
+    return Status::Invalid(std::string("ICommandList::") + what + ": sampler 句柄无效");
   }
 
   if (vk_recording_ && has_ctx_) {
-    // 设备态:此刻就把描述符写进去并绑定。描述符写入按 slot 覆盖,
+    // 设备态:此刻就把描述符写进去并绑定。描述符写入按 binding 覆盖,
     // 同一帧内后写生效(与 Vulkan 的 descriptor 语义一致)。
     //
-    // 注意:公共接口只给 ResourceId(M3 值语义),所以设备态必须先由
-    // remember_texture_sampler(tex_id, ITexture*, smp_id, ISampler*) 登记过,
-    // 否则拿不到 VkImageView/VkSampler —— 此时明确报 Unsupported,
-    // 绝不当成"绑成功了但没纹理"。
+    // 公共接口只给 ResourceId(M3 值语义),所以设备态必须先由
+    // remember_texture_sampler / remember_cube_map 登记过,否则拿不到
+    // VkImageView/VkSampler —— 此时明确报 Unsupported,绝不当成"绑成功了但没纹理"。
     auto* vk_pipeline = dynamic_cast<VulkanPipeline*>(bound_.pipeline);
     if (vk_pipeline == nullptr) {
-      return Status::Unsupported(
-          "ICommandList::bind_sampled_texture: 设备态只支持 VulkanPipeline 实现");
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 设备态只支持 VulkanPipeline 实现");
     }
     if (!vk_pipeline->has_descriptor_set()) {
-      return Status::Unsupported(
-          "ICommandList::bind_sampled_texture: 该管线没有设备态描述符集");
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 该管线没有设备态描述符集");
     }
     // 反查表可能在本次 bind 之前又新增了资源(最常见:begin_pass 之后才
     // create_sampler/create_texture)。这里再同步一次,保证"用到时是最新的"。
     (void)sync_resources();
-    ITexture* tex = texture_at(texture);
     ISampler* smp = sampler_at(sampler);
     if (smp == nullptr) {
-      return Status::Unsupported(
-          "ICommandList::bind_sampled_texture: 未登记该采样器对象(设备态需要真实 ISampler*)");
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 未登记该采样器对象(设备态需要真实 ISampler*)");
     }
     auto* vk_smp = dynamic_cast<VulkanSampler*>(smp);
     if (vk_smp == nullptr || !vk_smp->has_vk_sampler()) {
-      return Status::Unsupported(
-          "ICommandList::bind_sampled_texture: 采样器不是设备态创建的(无 VkSampler)");
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 采样器不是设备态创建的(无 VkSampler)");
     }
 
-    // 立方体贴图(R1 扩展):句柄在 cube 表里 → view 是 VIEW_TYPE_CUBE,
-    // 描述符里的采样器必须带 CUBE_COMPATIBLE 位。ISampler 是全局复用对象
-    // (按 SamplerDesc 去重),不能为 cube 改它的创建参数,所以在这里用**同一份
-    // SamplerDesc** 另建一个带该位的 VkSampler(带缓存的工厂,同 desc 只建一次)。
+    // 句柄 → VkImageView。强制侧在这里兑现成明确的错误,而不是"绑了个黑图"。
     VkImageView view = VK_NULL_HANDLE;
     VkSampler sample_obj = vk_smp->vk_sampler();
     bool cube_compatible = false;
-    if (auto* cube = cube_map_at(texture)) {
+    ICubeMap* cube = cube_map_at(resource);
+    ITexture* tex = texture_at(resource);
+    if (side == BindSide::Cube) {
+      if (cube == nullptr) {
+        return Status::Unsupported(std::string("ICommandList::") + what +
+                                   ": 该句柄不是已登记的立方体贴图");
+      }
+    } else if (side == BindSide::Texture) {
+      if (tex == nullptr) {
+        return Status::Unsupported(std::string("ICommandList::") + what +
+                                   ": 该句柄不是已登记的 2D 纹理");
+      }
+    }
+
+    if (cube != nullptr) {
       auto* vk_cube = dynamic_cast<VulkanCubeMap*>(cube);
       if (vk_cube == nullptr || !vk_cube->has_vk_image() || vk_cube->vk_view() == VK_NULL_HANDLE) {
-        return Status::Unsupported(
-            "ICommandList::bind_sampled_texture: 立方体贴图不是设备态创建的(无 VkImageView)");
+        return Status::Unsupported(std::string("ICommandList::") + what +
+                                   ": 立方体贴图不是设备态创建的(无 VkImageView)");
       }
+      // ISampler 是全局复用对象(按 SamplerDesc 去重),不能为 cube 改它的创建参数,
+      // 所以用**同一份 SamplerDesc** 另建一个带 CUBE_COMPATIBLE 位的 VkSampler
+      // (带缓存的工厂,同 desc 只建一次)。
       const Status cs = cube_sampler_for(ctx_, vk_smp->desc(), &sample_obj);
       if (!cs.ok()) return cs;
       view = vk_cube->vk_view();
@@ -787,16 +927,16 @@ Status VulkanCommandList::bind_sampled_texture(const ResourceId& texture,
     } else if (tex != nullptr) {
       auto* vk_tex = dynamic_cast<VulkanTexture*>(tex);
       if (vk_tex == nullptr || !vk_tex->has_vk_view()) {
-        return Status::Unsupported(
-            "ICommandList::bind_sampled_texture: 纹理不是设备态创建的(无 VkImageView)");
+        return Status::Unsupported(std::string("ICommandList::") + what +
+                                   ": 纹理不是设备态创建的(无 VkImageView)");
       }
       view = vk_tex->vk_view();
     } else {
-      return Status::Unsupported(
-          "ICommandList::bind_sampled_texture: 未登记该纹理/立方体贴图对象"
-          "(设备态需要真实 ITexture*/ICubeMap*)");
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 未登记该纹理/立方体贴图对象"
+                                 "(设备态需要真实 ITexture*/ICubeMap*)");
     }
-    const Status ws = vk_pipeline->write_sampled_texture(slot, view, sample_obj, cube_compatible);
+    const Status ws = vk_pipeline->write_sampled_texture(binding, view, sample_obj, cube_compatible);
     if (!ws.ok()) return ws;
     const VkDescriptorSet ds = vk_pipeline->vk_descriptor_set();
     vkCmdBindDescriptorSets(vk_cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -804,9 +944,9 @@ Status VulkanCommandList::bind_sampled_texture(const ResourceId& texture,
   }
 
   RecordedCommand cmd;
-  cmd.op = CommandOp::BindSampledTexture;
-  set_resource(&cmd, texture);  // resource = 纹理(M3:命令流只记偏移)
-  cmd.a = slot;                 // 槽位
+  cmd.op = op;
+  set_resource(&cmd, resource);  // resource = 纹理/立方体贴图(M3:命令流只记偏移)
+  cmd.a = binding;               // 槽位(旧模型:array 下标;新模型:binding 号)
   cmd.sampler = sampler;
   // 采样器句柄的 page_id 是 kSamplerPage(见 handles.h),超出 pack() 的 16 位页号
   // 宽度,所以**不要求**打包成功;采样器的稳定身份就是 id(= slot_index),
@@ -814,9 +954,39 @@ Status VulkanCommandList::bind_sampled_texture(const ResourceId& texture,
   cmd.packed_sampler = sampler.id;
   // 采样器身份 = id(槽位号)。page_id/offset 对所有采样器都相同,所以设备帧提交
   // 需要它来做精确反查;记在 i 里(命令流格式不变,只是复用了未使用的字段)。
-  cmd.i = static_cast<std::int32_t>(sampler.id & 0x7FFFFFFF);
+  cmd.i = static_cast<std::int32_t>(sampler.id & 0x7FFFFFFFu);
   append(cmd);
   return Status::Ok_();
+}
+
+Status VulkanCommandList::bind_sampled_cube(const ResourceId& cube, const ResourceId& sampler,
+                                            u32 binding) {
+  return record_sampled_binding(CommandOp::BindSampledCube, "bind_sampled_cube", cube,
+                                "cube", sampler, binding, BindSide::Cube);
+}
+
+Status VulkanCommandList::bind_sampled_texture_at(const ResourceId& texture,
+                                                  const ResourceId& sampler, u32 binding) {
+  return record_sampled_binding(CommandOp::BindSampledTexture, "bind_sampled_texture_at",
+                                texture, "texture", sampler, binding, BindSide::Texture);
+}
+
+bool VulkanCommandList::descriptor_slot_kind(u32 binding, DescriptorKind* kind_out) {
+  if (kind_out != nullptr) *kind_out = DescriptorKind::Texture2D;
+  if (bound_.pipeline == nullptr) return false;
+  // 命名槽位表是判定的唯一真相:旧模型合成的槽位表全是 Texture2D,也走这里
+  // (desc().descriptorSlots 为空时,按 binding < declared 合成同样的结论)。
+  if (bound_.pipeline->desc().descriptorSlots.empty()) {
+    if (binding >= bound_.pipeline->declared_texture_slots()) return false;
+    if (kind_out != nullptr) *kind_out = DescriptorKind::Texture2D;
+    return true;
+  }
+  // TODO(set1): 此调用点需按 (set,binding) 二元组重审（现在全表只有 set0）。
+  const DescriptorSlot* slot = resources::find_descriptor_slot_in_set(
+      bound_.pipeline->desc().descriptorSlots, /*set=*/0, binding);
+  if (slot == nullptr) return false;
+  if (kind_out != nullptr) *kind_out = slot->kind;
+  return true;
 }
 
 // ---------------------------------------------------------------- 状态 / 复位

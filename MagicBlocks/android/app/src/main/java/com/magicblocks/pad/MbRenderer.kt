@@ -7,6 +7,35 @@ import java.io.File
 import java.io.IOException
 
 /**
+ * 材质参数编号 —— 必须与 C++ 侧 `primitives::MaterialParamId` **逐个对齐**。
+ *
+ * 为什么用常量而不是让 UI 直接写字段名：JNI 边界上只能传整数，
+ * 两边共用一份编号表才不会出现"UI 改了 A、引擎改的是 B"。
+ */
+object MaterialParam {
+    const val BASE_COLOR_R = 0
+    const val BASE_COLOR_G = 1
+    const val BASE_COLOR_B = 2
+    const val BASE_COLOR_A = 3
+    const val ROUGHNESS = 4
+    const val METALLIC = 5
+    const val EMISSIVE = 6
+    const val COUNT = 7
+}
+
+/** 一个内置材质预设（[MbRenderer.nativeListMaterialPresets] 的一行）。 */
+data class MaterialPresetInfo(
+    val id: Int,
+    val nameZh: String,
+    val nameEn: String,
+    val roughness: Float,
+    val metallic: Float,
+    val transparent: Boolean,
+    /** 着色器配方名（面板副标题用，说明"这个材质走哪条渲染路径"）。 */
+    val recipe: String,
+)
+
+/**
  * 引擎侧的 JNI 绑定。
  *
  * 这里**只**做转发：不碰 Vulkan、不看像素、不做任何回读。
@@ -48,6 +77,11 @@ object MbRenderer {
     /** 实际生效的采样数（设备不支持时会低于请求值）。 */
     external fun nativeMsaaSamples(handle: Long): Int
 
+    external fun nativeSetRenderScale(handle: Long, s: Float)
+    external fun nativeRenderScale(handle: Long): Float
+    external fun nativeRenderWidth(handle: Long): Int
+    external fun nativeRenderHeight(handle: Long): Int
+
     /** 设备支持的采样数，逗号分隔（如 "1,4,8"）。 */
     external fun nativeSupportedMsaa(handle: Long): String
 
@@ -66,8 +100,113 @@ object MbRenderer {
     /** 切回内置立方体。 */
     external fun nativeClearModel(handle: Long)
 
+    /**
+     * 切换玩法模式。
+     *
+     * [mode] 是**模式 id**（"none" / "sketch"），不是玩法中文名 ——
+     * 中文名只存在于 `src/features/`，UI 层用 id 传值。
+     *
+     * 返回 false 表示这个 id 还没接（或引擎拒绝），原因已打进 logcat。
+     * 调用方必须据此回滚按钮状态，**不要**假定切换成功。
+     */
+    external fun nativeSetPlayMode(handle: Long, mode: String): Boolean
+
+    /** 当前玩法模式 id（默认 "none"）。 */
+    external fun nativePlayMode(handle: Long): String
+
+    /**
+     * 送一个笔事件。kind：0=Begin 1=Move 2=End 3=Cancel。
+     *
+     * px/py 是**相对 Surface 的屏幕像素**（左上原点），换算由 C++ 侧做。
+     * 返回 true = 这一笔已提交（画布上多了一笔）。
+     */
+    external fun nativeSketchInput(handle: Long, px: Float, py: Float, kind: Int): Boolean
+
+    external fun nativeSketchUndo(handle: Long): Boolean
+    external fun nativeSketchClear(handle: Long): Boolean
+    external fun nativeSketchStrokeCount(handle: Long): Int
+
+    /**
+     * 整批折线提交：2D 画布画完之后，一次把所有笔迹交给引擎做 3D 挤出。
+     *
+     * [flat] 布局：`[strokeCount, pointCount, x,y,..., widthRatio, ...]`。
+     * 点数与笔数占的是 **float 槽位**（取值时强转 int），这样只需要一个数组参数。
+     *
+     * 返回 true = 整批都进了文档；false = **整批作废**（不会留下半份）。
+     */
+    external fun nativeSketchPushStrokes(handle: Long, flat: FloatArray): Boolean
+
+    /**
+     * 进出 3D 检视态。
+     *
+     * 进 3D 后 2D 画布会被隐藏，但 SurfaceView 仍在底下收触摸 —— 引擎侧要
+     * 因此让画笔失效（见 SceneRenderer::set_sketch_inspect），否则在 3D 里
+     * 拖一下转视角就会顺手多画出一笔。
+     */
+    external fun nativeSketchSetInspect(handle: Long, on: Boolean): Boolean
+
     /** Surface -> ANativeWindow*。这个指针由引擎持有，不需要也不允许 Kotlin 释放。 */
     external fun nativeWindowFromSurface(surface: Surface): Long
+
+    // ---------------------------------------------------------------- 材质面板
+
+    /**
+     * 内置材质预设表。
+     *
+     * 返回格式（与 [nativeListModels] 同一套）：
+     *   首行 "ok"
+     *   每行：id \\t 中文名 \\t 英文名 \\t 粗糙度 \\t 金属度 \\t 透明(0/1) \\t 着色器配方
+     *
+     * id 的**顺序就是面板从上到下的顺序**，UI 不要重排。
+     */
+    external fun nativeListMaterialPresets(): String
+
+    /** 切材质预设。[presetId] 越界 → false，当前材质**保持不变**。 */
+    external fun nativeSetMaterialPreset(handle: Long, presetId: Int): Boolean
+
+    /**
+     * 改当前材质的一个参数。
+     *
+     * [param] 见 MaterialParamId：0=R 1=G 2=B 3=A 4=粗糙度 5=金属度 6=自发光。
+     * 值越界 → false 且**不钳制**（滑条要把错误显示出来，而不是静默截断）。
+     */
+    external fun nativeSetMaterialParam(handle: Long, param: Int, value: Float): Boolean
+
+    /** 当前材质的 7 个参数，顺序与 MaterialParamId 一致。handle 无效 → null。 */
+    external fun nativeMaterialParams(handle: Long): FloatArray?
+
+    /** 当前预设 id；-1 表示当前是自定义材质（没有对应预设）。 */
+    external fun nativeMaterialPresetId(handle: Long): Int
+
+    /** 当前材质是否透明（决定"不透明度"滑条是否可用）。 */
+    external fun nativeMaterialTransparent(handle: Long): Boolean
+
+    /** 环境亮度（IBL 总开关，0..4）。超出自动钳制。 */
+    external fun nativeSetEnvIntensity(handle: Long, v: Float)
+    external fun nativeEnvIntensity(handle: Long): Float
+
+    /** 曝光（0.1..8），编码前线性乘在最终颜色上。超出自动钳制。 */
+    external fun nativeSetExposure(handle: Long, v: Float)
+    external fun nativeExposure(handle: Long): Float
+
+    // ---------------------------------------------------------------- 天空盒
+
+    /**
+     * 扫描 cubeMap 目录下的候选天空盒（纯文件名，不读像素）。
+     *
+     * 返回格式：首行 "ok" 或 "err\\t<原因>"，之后每行一个候选名。
+     * 目录不存在返回 "ok" + 空列表（"还没放资源"是合法状态）。
+     */
+    external fun nativeListSkyBoxes(directory: String): String
+
+    /** 设天空盒。失败 → false 且**保留原天空盒**（不会变成"没天空"）。 */
+    external fun nativeSetSkyBox(handle: Long, directory: String, baseName: String): Boolean
+
+    /** 关掉天空盒：回到纯色背景 + 无环境光照的渲染。 */
+    external fun nativeClearSkyBox(handle: Long)
+
+    /** 当前天空盒名（空字符串 = 没有）。 */
+    external fun nativeSkyBoxName(handle: Long): String
 }
 
 /**
@@ -150,6 +289,56 @@ class EngineSession {
 
     fun msaaSamples(): Int = if (handle == 0L) 1 else MbRenderer.nativeMsaaSamples(handle)
 
+    // ---- 上屏分辨率缩放 ----
+
+    /**
+     * 设定上屏分辨率缩放比（0.25~1.0）。交换链按这个比例建图，合成器放大铺满。
+     *
+     * 与 MSAA 同理：尺寸是交换链的属性，必须先 detachSurface() 再设置。
+     * 由 [EngineSurfaceView.applyRenderScale] 负责 detach → set → attach 的时序。
+     */
+    fun setRenderScale(scale: Float) {
+        if (handle == 0L) return
+        MbRenderer.nativeSetRenderScale(handle, scale)
+    }
+
+    fun renderScale(): Float = if (handle == 0L) 1f else MbRenderer.nativeRenderScale(handle)
+
+    /** 当前交换链的像素宽度（已按缩放比取整）。未 attach 时为 0。 */
+    fun renderWidth(): Int = if (handle == 0L) 0 else MbRenderer.nativeRenderWidth(handle)
+
+    fun renderHeight(): Int = if (handle == 0L) 0 else MbRenderer.nativeRenderHeight(handle)
+
+    // ---- 玩法 ----
+
+    /**
+     * 切玩法。返回 false 表示没切成功（id 未接 / 引擎拒绝），调用方需回滚 UI。
+     *
+     * 切换是**同步**的：返回 true 时引擎内部状态已经变了，下一次 render() 就是新玩法。
+     */
+    fun setPlayMode(mode: String): Boolean =
+        handle != 0L && MbRenderer.nativeSetPlayMode(handle, mode)
+
+    fun playMode(): String = if (handle == 0L) "none" else MbRenderer.nativePlayMode(handle)
+
+    /** 送一个笔事件（屏幕像素）。true = 这一笔已落地。 */
+    fun sketchInput(px: Float, py: Float, kind: Int): Boolean =
+        handle != 0L && MbRenderer.nativeSketchInput(handle, px, py, kind)
+
+    fun sketchUndo(): Boolean = handle != 0L && MbRenderer.nativeSketchUndo(handle)
+
+    fun sketchClear(): Boolean = handle != 0L && MbRenderer.nativeSketchClear(handle)
+
+    fun sketchStrokeCount(): Int = if (handle == 0L) 0 else MbRenderer.nativeSketchStrokeCount(handle)
+
+    /** 整批折线提交（2D 画布 → 3D 挤出）。布局见 [MbRenderer.nativeSketchPushStrokes]。 */
+    fun sketchPushStrokes(flat: FloatArray): Boolean =
+        handle != 0L && MbRenderer.nativeSketchPushStrokes(handle, flat)
+
+    /** true = 已进入 3D 检视态（此时画笔失效，触摸只用于转视角）。 */
+    fun sketchSetInspect(on: Boolean): Boolean =
+        handle != 0L && MbRenderer.nativeSketchSetInspect(handle, on)
+
     /** 设备支持的采样数档位（升序，至少含 1）。 */
     fun supportedMsaa(): List<Int> =
         if (handle == 0L) listOf(1)
@@ -158,6 +347,86 @@ class EngineSession {
             .mapNotNull { it.trim().toIntOrNull() }
             .sorted()
             .ifEmpty { listOf(1) }
+
+    // ---- 材质面板 ----
+
+    /**
+     * 内置材质预设表（解析好的）。
+     *
+     * 纯静态数据，不需要 handle —— 首屏还没 attach surface 时就能拿去填下拉框。
+     * 失败（理论上不会）返回空表，面板会显示"无预设"而不是崩。
+     */
+    fun materialPresets(): List<MaterialPresetInfo> =
+        MbRenderer.nativeListMaterialPresets()
+            .lineSequence()
+            .dropWhile { it.startsWith("ok") || it.startsWith("err") }
+            .mapNotNull { line ->
+                val f = line.split('\t')
+                if (f.size < 7) return@mapNotNull null
+                val id = f[0].trim().toIntOrNull() ?: return@mapNotNull null
+                MaterialPresetInfo(
+                    id = id,
+                    nameZh = f[1],
+                    nameEn = f[2],
+                    roughness = f[3].trim().toFloatOrNull() ?: 0f,
+                    metallic = f[4].trim().toFloatOrNull() ?: 0f,
+                    transparent = f[5].trim() == "1",
+                    recipe = f[6],
+                )
+            }
+            .toList()
+
+    /** 切预设。false = 被引擎拒绝（越界），调用方要把选中态回滚。 */
+    fun setMaterialPreset(presetId: Int): Boolean =
+        handle != 0L && MbRenderer.nativeSetMaterialPreset(handle, presetId)
+
+    /** 改一个参数。false = 值非法，**引擎侧没有写入**。 */
+    fun setMaterialParam(param: Int, value: Float): Boolean =
+        handle != 0L && MbRenderer.nativeSetMaterialParam(handle, param, value)
+
+    /** 当前材质参数（7 个，顺序同 MaterialParamId）。未就绪返回全 0。 */
+    fun materialParams(): FloatArray =
+        if (handle == 0L) FloatArray(MaterialParam.COUNT)
+        else MbRenderer.nativeMaterialParams(handle) ?: FloatArray(MaterialParam.COUNT)
+
+    /** 当前预设 id；-1 = 自定义。 */
+    fun materialPresetId(): Int = if (handle == 0L) -1 else MbRenderer.nativeMaterialPresetId(handle)
+
+    fun materialTransparent(): Boolean =
+        handle != 0L && MbRenderer.nativeMaterialTransparent(handle)
+
+    fun setEnvIntensity(v: Float) {
+        if (handle != 0L) MbRenderer.nativeSetEnvIntensity(handle, v)
+    }
+
+    fun envIntensity(): Float = if (handle == 0L) 1f else MbRenderer.nativeEnvIntensity(handle)
+
+    fun setExposure(v: Float) {
+        if (handle != 0L) MbRenderer.nativeSetExposure(handle, v)
+    }
+
+    fun exposure(): Float = if (handle == 0L) 1f else MbRenderer.nativeExposure(handle)
+
+    // ---- 天空盒 ----
+
+    /** 候选天空盒名列表。目录不存在 → 空表（不是错误）。 */
+    fun skyBoxes(cubeMapDir: String): List<String> =
+        MbRenderer.nativeListSkyBoxes(cubeMapDir)
+            .lineSequence()
+            .dropWhile { it.startsWith("ok") || it.startsWith("err") }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+
+    /** 设天空盒。false = 失败且**原天空盒保持不变**。 */
+    fun setSkyBox(cubeMapDir: String, baseName: String): Boolean =
+        handle != 0L && MbRenderer.nativeSetSkyBox(handle, cubeMapDir, baseName)
+
+    fun clearSkyBox() {
+        if (handle != 0L) MbRenderer.nativeClearSkyBox(handle)
+    }
+
+    fun skyBoxName(): String = if (handle == 0L) "" else MbRenderer.nativeSkyBoxName(handle)
 
     fun destroy() {
         if (handle == 0L) return
@@ -281,3 +550,69 @@ object ModelCatalog {
 
     private const val STAMP_FILE = ".stamp"
 }
+
+/**
+ * 天空盒资源：把 `assets/res/cubeMap/` 解到缓存目录，再让引擎扫描。
+ *
+ * 为什么天空盒必须解到文件系统：引擎的 `SceneRenderer::set_sky_box` 要
+ * 读六张 PNG 做 IBL 积分（它是 `std::filesystem` + PNG 解码路径），
+ * APK 里的 assets 不在文件系统上，只能先落地。
+ *
+ * 目录结构是**平铺**的：cubeMap 下直接放
+ * `<base>_right/_left/_top/_bottom/_front/_back.png`。
+ * 引擎的 `list_sky_boxes` 也正是扫"平铺文件 + 按后缀反推 base"，
+ * 所以这里必须保持同样的布局 —— 解成子目录会让引擎一个都认不出来。
+ */
+object SkyBoxCatalog {
+
+    const val ASSET_DIR = "res/cubeMap"
+
+    /** 六张面的后缀 —— 必须与引擎 `sky.h` 的 `cube_face_suffix()` 一致。 */
+    private val FACE_SUFFIXES = listOf("right", "left", "top", "bottom", "front", "back")
+
+    /**
+     * 解包并返回 cubeMap 根目录。失败抛 [IOException]（调用方决定怎么报）。
+     *
+     * 缓存策略与 [ModelCatalog] 一致：App 更新（lastUpdateTime 变）就整目录重解，
+     * 否则只补缺失的文件 —— 天空盒一张图 1~4MB，每次启动全解会拖慢首屏。
+     */
+    fun materialize(context: Context): File {
+        val outDir = File(context.cacheDir, "cubeMap")
+        if (!outDir.exists() && !outDir.mkdirs()) {
+            throw IOException("无法创建目录 $outDir")
+        }
+
+        val cacheStamp = File(outDir, STAMP_FILE)
+        val currentStamp = context.packageManager
+            .getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
+        val stampFresh = cacheStamp.isFile && cacheStamp.readText() == currentStamp
+        if (!stampFresh) {
+            outDir.listFiles()?.forEach { it.deleteRecursively() }
+            outDir.mkdirs()
+            Log.i(MbRenderer.TAG, "天空盒缓存失效（App 更新），重新解包")
+        }
+
+        val assets = context.assets
+        val files = assets.list(ASSET_DIR) ?: emptyArray()
+        for (name in files) {
+            if (!name.endsWith(".png", ignoreCase = true)) continue
+            val dst = File(outDir, name)
+            // 长度非 0 即认为已解好：PNG 不可能空，而全量哈希校正每启动一次要读几十 MB。
+            if (stampFresh && dst.isFile && dst.length() > 0L) continue
+            assets.open("$ASSET_DIR/$name").use { input ->
+                dst.outputStream().use { output -> input.copyTo(output) }
+            }
+            Log.i(MbRenderer.TAG, "解包天空盒 $name（${dst.length()} 字节）")
+        }
+        cacheStamp.writeText(currentStamp)
+        return outDir
+    }
+
+    /** 校验某个场景是否六面齐全（缺面在引擎侧会明确报错，这里先筛掉）。 */
+    fun isComplete(cubeMapDir: File, scene: String): Boolean = FACE_SUFFIXES.all { s ->
+        File(cubeMapDir, "${scene}_$s.png").isFile
+    }
+
+    private const val STAMP_FILE = ".stamp"
+}
+

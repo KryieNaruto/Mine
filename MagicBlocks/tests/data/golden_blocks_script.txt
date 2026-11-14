@@ -1,0 +1,71 @@
+# MagicBlocks F-BL（魔法积木）blocks-sim 黄金脚本
+#
+# 这份脚本是「用户操作」的文本表示：从空文档开始，按 Q-BL-10 / Q-BL-4 的语义
+# 点几下、叠一块、换外形、换颜色、点空地落块、删除、撤销重做。
+# 同一份脚本无论跑多少次，都必须得到相同的 doc_hash 与逐字节相同的 PNG
+# （design §9.2「复现」判据）。
+#
+# 坐标都是 640x400 视口下的屏幕像素。相机在 cmd_blocks_sim 里固定为
+# position=(4.2, 5.6, 6.4) → target=(0, 0.5, 0)，所以像素与世界格一一对应。
+
+# ---- 1) 空文档 ----
+expect blocks 0
+expect selected 0
+expect state idle
+
+# ---- 2) 点空地 → 落第一块（BL-1，Idle + 空地）----
+tap 320 300
+expect blocks 1
+expect selected 0
+expect state idle
+
+# ---- 3) 点刚落的这块 → 选中，不叠（Q-BL-10：Idle + 命中块 = 选中）----
+tap 320 300
+expect blocks 1
+expect selected 1
+expect state selected
+
+# ---- 4) 再点同一块 → 在它上面叠一块（BL-2，Q-BL-10：选中 + 同一块 = 叠放）----
+tap 320 300
+expect blocks 2
+expect selected 1
+expect state selected
+
+# ---- 5) 换外形 + 换颜色，然后点空地落块（Q-BL-4：先落块再清选中）----
+set-shape cylinder
+set-color 0.30 0.75 0.95
+tap 250 260
+expect blocks 3
+expect selected 0
+expect state idle
+
+# ---- 6) 再落一块球 ----
+set-shape sphere
+set-color 0.95 0.60 0.25
+tap 400 265
+expect blocks 4
+expect selected 0
+expect state idle
+
+# ---- 7) 撤销一步（球消失）----
+undo
+expect blocks 3
+
+# ---- 8) 重做回来（id 换新，但块数回到 4）----
+redo
+expect blocks 4
+
+# ---- 9) 选中一块并删除 ----
+# 注意 id 不是 1：前面落了 4 块（id 1..4），球是第 4 块。
+# id 单调递增且永不复用（I2），所以这里写死 4 是**有意义的断言**：
+# 如果有人把 id 分配改成"按格重排"或"复用",这一行会立刻红。
+tap 400 265
+expect selected 4
+delete
+expect blocks 3
+expect state idle
+expect selected 0
+
+# ---- 10) 最终指纹（golden 的核心断言）----
+# 由首次运行产出后写死；任何交互语义的变化都会让它变红。
+expect doc_hash 9621c335ac42d5b4

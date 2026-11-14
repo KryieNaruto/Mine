@@ -30,9 +30,10 @@ class SwapchainImageView final : public IRenderTarget, public IFrameTargetImage 
  public:
   // msaa = 交换链图中的那张"GPU 侧 resolve 目标"；samples>1 时
   // frame_color_image() 改报独立的多采样图，由 render pass 在末尾 resolve 回 msaa。
+  // depth = 本图专用的深度图（set_requested_depth(true) 时才有）。
   SwapchainImageView(Extent2D e, VkImage image, Format fmt, VkImage msaa = VK_NULL_HANDLE,
-                     u32 samples = 1)
-      : extent_(e), image_(image), format_(fmt), msaa_(msaa), samples_(samples) {}
+                     u32 samples = 1, VkImage depth = VK_NULL_HANDLE)
+      : extent_(e), image_(image), format_(fmt), msaa_(msaa), samples_(samples), depth_(depth) {}
   TargetDesc::Kind kind() const override { return TargetDesc::Kind::Window; }
   Extent2D extent() const override { return extent_; }
   // 必须报**真实**格式：管线创建时用这个格式建 render pass，
@@ -43,7 +44,16 @@ class SwapchainImageView final : public IRenderTarget, public IFrameTargetImage 
   AttachmentView color_attachment() const override {
     return AttachmentView{extent_, format_, true};
   }
-  AttachmentView depth_attachment() const override { return AttachmentView{}; }
+  // 深度附件。交换链图自己不可能有深度（见 set_requested_depth 的说明），
+  // 有就报"本图专用的那张深度图"，没有就报无效 —— submit_device_frame 只按
+  // depth_attachment().valid 决定挂不挂深度附件，两边口径必须一致。
+  AttachmentView depth_attachment() const override {
+    AttachmentView v{};
+    v.extent = extent_;
+    v.format = Format::D16_UNORM;
+    v.valid = depth_ != VK_NULL_HANDLE;
+    return v;
+  }
   Status readback_rgba8(std::uint8_t*, std::size_t) const override {
     return Status::Unsupported("swapchain 图像不支持 CPU 读回;离屏渲染请用 create_offscreen_target");
   }
@@ -58,7 +68,9 @@ class SwapchainImageView final : public IRenderTarget, public IFrameTargetImage 
     return samples_ > 1 && msaa_ != VK_NULL_HANDLE ? msaa_ : image_;
   }
   VkImage frame_resolve_image() const override { return image_; }
-  VkImage frame_depth_image() const override { return VK_NULL_HANDLE; }  // 交换链无深度
+  // 交换链图自身无深度；有的话指的是 set_requested_depth(true) 时另建的那张
+  // 本图专用深度图（每张图一份，与 MS 图同规矩）。
+  VkImage frame_depth_image() const override { return depth_; }
   bool frame_from_swapchain() const override { return true; }
 
  private:
@@ -67,6 +79,7 @@ class SwapchainImageView final : public IRenderTarget, public IFrameTargetImage 
   Format format_ = Format::RGBA8_UNORM;
   VkImage msaa_ = VK_NULL_HANDLE;
   u32 samples_ = 1;
+  VkImage depth_ = VK_NULL_HANDLE;
 };
 
 }  // namespace
@@ -94,7 +107,8 @@ VulkanSwapchain::~VulkanSwapchain() {
     vkDeviceWaitIdle(ctx_.device);
   }
   views_.clear();
-  destroy_msaa_images();  // 必须先于 swapchain_ 销毁：MS 图是独立图像
+  destroy_depth_images();  // 深度图也是独立图像，必须先于 swapchain_ 销毁
+  destroy_msaa_images();   // 必须先于 swapchain_ 销毁：MS 图是独立图像
   if (acquire_fence_ != VK_NULL_HANDLE) {
     vkDestroyFence(ctx_.device, acquire_fence_, nullptr);
     acquire_fence_ = VK_NULL_HANDLE;
@@ -187,12 +201,23 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
   // 默认 MAILBOX，不可用时回退 FIFO。见上面关于"MAILBOX 也不撕裂"的说明。
   present_mode_ = has_mailbox ? PresentMode::Mailbox : PresentMode::Fifo;
 
-  // extent:FIFO 下若 caps 给出确切值则以它为准
-  if (caps.currentExtent.width != UINT32_MAX) {
-    extent_ = {caps.currentExtent.width, caps.currentExtent.height};
-  } else {
-    extent_.width = std::clamp(extent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
-    extent_.height = std::clamp(extent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+  // extent：**永远是调用方给的那个**（先夹到 surface 支持的范围里）。
+  //
+  // 这里刻意**不用** caps.currentExtent。规范对它的定义是"surface 当前像素尺寸"，
+  // 直接采纳它等于"上屏分辨率只能是 100%" —— 我们要按比例降分辨率（换取带宽），
+  // 而 VkSwapchainCreateInfoKHR::imageExtent 允许取 minImageExtent..maxImageExtent
+  // 之间的任意值，与此不等时由显示端把这张图**拉伸铺满** surface。
+  // 之前采纳 currentExtent 的后果：交换链仍是 2160x1440，而 viewport 用的是
+  // 缩放后的 648x432，画面只画在左上角一小块、其余是清屏色。
+  //
+  // 夹取是必须的：超出 maxImageExtent 会创建失败，小于 minImageExtent 同样。
+  extent_.width = std::clamp(extent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+  extent_.height = std::clamp(extent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+  if (extent_.width == 0 || extent_.height == 0) {
+    // 调用方给了 0：退回 surface 的当前尺寸（唯一安全的兜底）。
+    if (caps.currentExtent.width != UINT32_MAX) {
+      extent_ = {caps.currentExtent.width, caps.currentExtent.height};
+    }
   }
 
   // format
@@ -343,14 +368,61 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
     }
   }
 
+  // ---- 深度：每张交换链图配一张自己的深度图 ----
+  //
+  // 与 MS 图完全同一条理由（见上面那段注释）：in-flight 帧之间必须各有各的
+  // 深度附件，否则下一帧 pass 的 clear 会抹掉上一帧还在飞的深度。
+  //
+  // 采样数必须与颜色附件一致（render pass 要求所有附件采样数相同）；
+  // 格式固定 D16_UNORM —— 与 resources::AttachmentShape 的默认 depth_format、
+  // vulkan_device_frame.cpp 的 PassShape::depth_format 是同一个值，
+  // 三处只要有一处不同，pass 与管线就不兼容，vkCmdDraw 被静默丢弃。
+  (void)destroy_depth_images();
+  if (requested_depth_ && ic > 0) {
+    const VkSampleCountFlagBits dbits = (msaa_samples_ > 1)
+                                            ? static_cast<VkSampleCountFlagBits>(msaa_samples_)
+                                            : VK_SAMPLE_COUNT_1_BIT;
+    depth_images_.assign(ic, VK_NULL_HANDLE);
+    depth_pages_.assign(ic, 0xFFFFFFFFu);
+    Status d_status = Status::Ok_();
+    for (std::uint32_t i = 0; i < ic; ++i) {
+      d_status = create_image(ctx_, VK_FORMAT_D16_UNORM,
+                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                              VK_IMAGE_LAYOUT_UNDEFINED, extent_.width, extent_.height,
+                              &depth_images_[i], &depth_pages_[i], dbits);
+      if (!d_status.ok()) break;
+    }
+    if (!d_status.ok()) {
+      // 深度建不出来**不**挡住上屏：退回"无深度"，但留下原因。
+      // 调用方（Android 场景渲染器）用 has_depth() 问，据此决定管线深度开关。
+      destroy_depth_images();
+      const char* why = d_status.message.empty() ? "未知原因" : d_status.message.c_str();
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_WARN, "MagicBlocks", "[swapchain] 深度图建不出来: %s", why);
+#else
+      std::fprintf(stderr, "[swapchain] 深度图建不出来: %s\n", why);
+#endif
+    } else {
+      // 成功也留一条：'depth=off' 是个只在 HUD 上一闪而过的字，
+      // 而"到底为什么关掉了"往往要跨两次 attach 才能看出（首次 attach 成功、
+      // 随后的 surfaceChanged 重建失败之类）。一条 INFO 就能省掉一轮盲猜。
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                          "[swapchain] 深度图 %u 张 @%ux%u samples=%u", ic, extent_.width,
+                          extent_.height, static_cast<unsigned>(dbits));
+#endif
+    }
+  }
+
   views_.clear();
   for (std::uint32_t i = 0; i < ic; ++i) {
     // 每张交换链图像对应一个视图，且必须带上自己的 VkImage ——
     // submit_device_frame 就是靠它把 render pass 建在这张图上。
     // MS 图也按 i 取，不能所有 view 共用 msaa_images_[0]。
     const VkImage msaa_for_i = (i < msaa_images_.size()) ? msaa_images_[i] : VK_NULL_HANDLE;
-    views_.push_back(
-        std::make_unique<SwapchainImageView>(extent_, images_[i], format_, msaa_for_i, msaa_samples_));
+    const VkImage depth_for_i = (i < depth_images_.size()) ? depth_images_[i] : VK_NULL_HANDLE;
+    views_.push_back(std::make_unique<SwapchainImageView>(extent_, images_[i], format_, msaa_for_i,
+                                                          msaa_samples_, depth_for_i));
   }
   return Status::Ok_();
 }
@@ -371,6 +443,7 @@ Status VulkanSwapchain::destroy_swapchain() {
   Status idle = wait_device_frames_idle(ctx_);
   frame_acquired_ = false;
   views_.clear();
+  destroy_depth_images();
   destroy_msaa_images();
   images_.clear();
   if (swapchain_) {
@@ -399,6 +472,23 @@ void VulkanSwapchain::destroy_msaa_images() {
   msaa_images_.clear();
   msaa_pages_.clear();
   msaa_samples_ = 1;
+}
+
+// 销毁所有深度图并把分页分配器的页全部还回去（与 destroy_msaa_images 同一条规矩：
+// 销毁与 release 必须成对出现在同一个循环里，少一处就是永久漏页）。
+void VulkanSwapchain::destroy_depth_images() {
+  for (std::size_t i = 0; i < depth_images_.size(); ++i) {
+    if (depth_images_[i] != VK_NULL_HANDLE) {
+      vkDestroyImage(ctx_.device, depth_images_[i], nullptr);
+    }
+  }
+  for (std::size_t i = 0; i < depth_pages_.size(); ++i) {
+    if (depth_pages_[i] != 0xFFFFFFFFu && ctx_.allocator != nullptr) {
+      (void)ctx_.allocator->release_image_page(depth_pages_[i]);
+    }
+  }
+  depth_images_.clear();
+  depth_pages_.clear();
 }
 
 Status VulkanSwapchain::rebuild(Extent2D new_extent) {
@@ -543,6 +633,38 @@ ISwapchain::ImageResult VulkanSwapchain::acquire_next_image() {
 device::ISwapchain::ImageStatus VulkanSwapchain::present_current() {
   if (swapchain_ == VK_NULL_HANDLE || !surface_) return ImageStatus::SurfaceLost;
 
+  // ---- 失败即报错：present 的**前提条件**不满足时先在本函数里挡住 ----
+  //
+  // 【2026-11-13 真机首帧 SIGSEGV 的防线】
+  //   现场：signal 11 (SEGV_MAPERR) fault addr 0xc，栈是
+  //     libui.so   android::Fence::waitForever
+  //     libgui.so  BufferQueueProducer::queueBuffer
+  //     libvulkan.so QueuePresentKHR
+  //     ← VulkanSwapchain::present_current
+  //   也就是说崩溃发生在**驱动/系统侧**：present 时拿到的同步对象是坏的。
+  //   能在这里被我们提前发现并拒绝的情形：本帧根本没 acquire 过图
+  //   （frame_acquired_ 为假）—— 此时 current_index_ 是**上一帧**的残留值，
+  //   present 交出去的是别人的图。这条已经显式判掉并留下日志，
+  //   而不是把坏状态交给驱动去崩。
+  //
+  //   ⚠️ 另一条已知的坏状态（**本轮不具备检测条件**）：对一颗从未被
+  //      vkQueueSubmit signal 过的 render_finished 调用 present，会让驱动
+  //      等一颗永远不会来的信号量。FrameSlot 目前**没有**"本槽位已提交过"
+  //      的标记（`struct FrameSlot` 只有 image_available / render_finished /
+  //      in_flight / cmd / retire），所以这里无法判断，只能按"已提交"处理。
+  //      不给 FrameSlot 加字段是刻意的：它是多会话共享的同步核心，改字段
+  //      等于改 ABI，必须由属主会话统一改并全量重建，不能在一处偷偷加。
+  if (!frame_acquired_) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, "MagicBlocks",
+                        "[swapchain] present_current: 本帧没 acquire 过图（index=%u），拒绝 present",
+                        current_index_);
+#else
+    std::fprintf(stderr, "[swapchain] present_current: 本帧没 acquire 过图，拒绝 present\n");
+#endif
+    return ImageStatus::Failed;
+  }
+
   VkPresentInfoKHR pi{};
   pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
   pi.swapchainCount = 1;
@@ -552,7 +674,7 @@ device::ISwapchain::ImageStatus VulkanSwapchain::present_current() {
   // 那句话在改造前勉强成立,只因为 submit_device_frame() **同步**等到 GPU 跑完才返回。
   // 现在提交是异步的,若不设 pWaitSemaphores,展示端会在 GPU 还没画完时就拿走这张图。
   // 正确做法是等本帧槽位的 render_finished(由 vkQueueSubmit 的 signal 段产生)。
-  if (frame_sync_ != nullptr && frame_acquired_) {
+  if (frame_sync_ != nullptr) {
     FrameSlot& s = frame_sync_->slot(frame_slot_);
     if (s.render_finished != VK_NULL_HANDLE) {
       pi.waitSemaphoreCount = 1;
@@ -588,6 +710,56 @@ device::ISwapchain::ImageStatus VulkanSwapchain::present_current() {
   if (r != VK_SUCCESS) {
 #if defined(__ANDROID__)
     __android_log_print(ANDROID_LOG_WARN, "MagicBlocks", "[swapchain] present VkResult=%d", (int)r);
+#endif
+    return ImageStatus::Failed;
+  }
+  return ImageStatus::Ok;
+}
+
+// 本帧 acquire 过、但录制失败没提交任何命令 → 把这张图还给显示端。
+//
+// ⚠️ 这里**不能**走 present_current：它会 pWaitSemaphores = 本槽位的
+//    render_finished，而那颗信号量是由 vkQueueSubmit 的 signal 段产生的。
+//    本帧没有 submit，它永远是 unsignaled —— present 会永久卡在驱动里，
+//    比"吞掉一张图"更糟（直接死锁渲染线程）。
+//
+// 也不用 fence 等：图像内容未定义无所谓，它马上就要被下一帧覆盖；
+// 我们要的只是"把这张 presentable image 交回去"。
+ISwapchain::ImageStatus VulkanSwapchain::present_without_submit() {
+  if (swapchain_ == VK_NULL_HANDLE || !surface_) {
+    frame_acquired_ = false;
+    return ImageStatus::SurfaceLost;
+  }
+  if (!frame_acquired_) {
+    // 没 acquire 过就没有图可还。当作成功，避免调用方为此再报一个错。
+    return ImageStatus::Ok;
+  }
+
+  VkPresentInfoKHR pi{};
+  pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+  pi.swapchainCount = 1;
+  pi.pSwapchains = &swapchain_;
+  pi.pImageIndices = &current_index_;
+  // waitSemaphoreCount = 0：本帧没提交，没有信号量可以等。
+
+  const VkResult r = vkQueuePresentKHR(ctx_.queue, &pi);
+  frame_acquired_ = false;
+  // 帧槽位也要推进，否则下一次 acquire 会拿到同一个槽位、等同一颗永不 signal 的
+  // render_finished。end_frame 带空信号量 = 只推进轮转，不等待任何 GPU 工作。
+  if (frame_sync_ != nullptr) {
+    (void)frame_sync_->end_frame(VK_NULL_HANDLE);
+  }
+
+  if (r == VK_ERROR_OUT_OF_DATE_KHR) return ImageStatus::OutOfDate;
+  if (r == VK_ERROR_SURFACE_LOST_KHR) {
+    surface_lost_ = true;
+    return ImageStatus::SurfaceLost;
+  }
+  if (r == VK_SUBOPTIMAL_KHR) return ImageStatus::Ok;  // 同上：已经交回去了
+  if (r != VK_SUCCESS) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_WARN, "MagicBlocks",
+                        "[swapchain] present_without_submit VkResult=%d", (int)r);
 #endif
     return ImageStatus::Failed;
   }

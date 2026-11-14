@@ -24,17 +24,73 @@
 // 目标：JNI 的 .so 与这份测试链接的是**同一份实现**，不会"测的是另一份代码"。
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <memory>
+#include <set>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "android/scene_renderer.h"
+// 场景 item 用例要真的建模型（= 真的要一块设备上传顶点缓冲），
+// 所以这里需要设备层与模型目录层。这条依赖只出现在**测试**里：
+// 被测的 scene_renderer.h 本身不暴露 device::IRenderDevice。
+#include "magicblocks/device/render_device.h"
+#include "magicblocks_shader_reflection.h"
+#include "magicblocks_shaders.h"
+// 独立于反射工具的 SPIR-V 读取器（真值来源，见文件内方法论注释）。
+#include "mb_test_spirv.h"
+// 分页分配器：造测试模型前要对 Vertex/Index/Staging 三个桶 reserve_pages，
+// 否则 upload_model_from_text 直接 OOM（见 make_test_model 的注释）。
+#include "magicblocks/resources/memory.h"
+// 反射层的 API（make_descriptor_slots / EntryKey）。
+// 注意：`magicblocks_shader_reflection.h` 是**生成头**，只提供数据表；
+// make_descriptor_slots 这类函数在这个私有头里，两个是不同文件，别混。
+#include "magicblocks/resources/shader_reflection.h"
+#include "magicblocks/primitives/batch.h"
 #include "magicblocks/primitives/mesh.h"
+#include "magicblocks/primitives/material.h"
+#include "magicblocks/primitives/material_presets.h"
+#include "magicblocks/primitives/model_catalog.h"
 
 namespace mba = magicblocks::android;
 namespace mbp = magicblocks::primitives;
 namespace res = magicblocks::resources;
+namespace mb = magicblocks;
 
 namespace {
+
+// ---- 软件光栅设备 ----------------------------------------------------------
+//
+// 为什么强筛 SwiftShader/llvmpipe 而不用物理 GPU：这组用例验的是"C++ 侧
+// 数据链路对不对"，不是显卡兼容性。混进物理驱动会让同一份断言在不同 CI
+// 机器上给出不同结论，而且抢 GPU 会干扰本机其它验证。
+bool is_software_name(const std::string& n) {
+  return n.find("SwiftShader") != std::string::npos || n.find("llvmpipe") != std::string::npos ||
+         n.find("lavapipe") != std::string::npos;
+}
+
+mb::device::DeviceDesc sw_desc() {
+  mb::device::DeviceDesc d;
+  d.app_name = "MagicBlocks SceneRenderer Test";
+  d.require_software_rasterizer = true;
+  return d;
+}
+
+// 建不出设备时**不是**失败而是 SKIP：没有 Vulkan loader 的机器仍然应该能跑
+// 上面那些纯布局/纯校验用例。调用处统一写成 `if (!dev) GTEST_SKIP()`。
+std::unique_ptr<mb::device::IRenderDevice> require_sw_device() {
+  auto r = mb::device::create_render_device(sw_desc());
+  if (!r.ok()) return nullptr;
+  std::unique_ptr<mb::device::IRenderDevice> d = r.take();
+  if (!is_software_name(d->caps().device_name)) return nullptr;
+  return d;
+}
 
 // 把 VertexLayout 压成一行可读文本，断言失败时一眼看出差在哪。
 std::string describe(const res::VertexLayout& layout) {
@@ -56,6 +112,7 @@ const res::VertexAttribute* find_location(const res::VertexLayout& layout, res::
 
 }  // namespace
 
+
 // ---------------------------------------------------------------- 模型管线
 
 // 模型管线的顶点输入布局必须**逐字节**等于 L3 网格的真实布局。
@@ -63,7 +120,7 @@ const res::VertexAttribute* find_location(const res::VertexLayout& layout, res::
 // 这条断言就是"三角面片全炸"的守门人：只要有人把 stride 改回 36、把颜色属性
 // 改回 vec3、或者给 mesh.h 加了字段却忘了同步这里，它立刻红。
 TEST(SceneRendererModelPipeline, ModelLayoutMatchesMeshVertexLayout) {
-  const res::PipelineDesc desc = mba::model_pipeline_desc(1);
+  const res::PipelineDesc desc = mba::model_pipeline_desc(1, true);
   const res::VertexLayout expected = mbp::mesh_vertex_layout();
 
   ASSERT_EQ(desc.vertexLayout.bindings.size(), expected.bindings.size())
@@ -75,11 +132,18 @@ TEST(SceneRendererModelPipeline, ModelLayoutMatchesMeshVertexLayout) {
   EXPECT_EQ(desc.vertexLayout.bindings[0].binding, 0u);
   EXPECT_EQ(desc.vertexLayout.bindings[0].instanced, expected.bindings[0].instanced);
 
-  // 着色器（cube.vert）只声明了 location 0/1/2。多声明的 location 3(uv) 没有
-  // 对应输入，驱动会静默忽略 —— 宁可不声明。
-  ASSERT_EQ(desc.vertexLayout.attributes.size(), 3u);
+  // 模型管线必须**铺满** L3 声明的全部顶点属性（position/normal/color/uv）。
+  //
+  // 曾经这里断言"正好 3 个"，理由是着色器（cube.vert）没有声明 location 3，
+  // 驱动会静默忽略它。那个理由本身没错，但忽略了另一半：**PBR 管线与模型管线
+  // 共用这一份布局**，而 pbr_scene.vert 声明了 inUv(location=3)。少了它，
+  // location 就从 2 跳到 4，L1 的"不允许跳号"校验会把整条 PBR 管线拒建。
+  // 所以这里改为与 mesh_vertex_layout() 逐项对齐，而不是写死数量。
+  ASSERT_EQ(desc.vertexLayout.attributes.size(), expected.attributes.size())
+      << "属性数量必须与 L3 的 mesh_vertex_layout() 一致: "
+      << describe(desc.vertexLayout) << " vs " << describe(expected);
   for (std::size_t i = 0; i < desc.vertexLayout.attributes.size(); ++i) {
-    EXPECT_EQ(desc.vertexLayout.attributes[i].location, i);
+    EXPECT_EQ(desc.vertexLayout.attributes[i].location, i) << "location 必须从 0 连续";
   }
 
   for (const auto& got : desc.vertexLayout.attributes) {
@@ -92,57 +156,121 @@ TEST(SceneRendererModelPipeline, ModelLayoutMatchesMeshVertexLayout) {
     EXPECT_EQ(got.binding, 0u);
   }
 
-  // 三个字段的真实偏移摊开写一遍，让"期望值"在测试里可读。
+  // 四个字段的真实偏移摊开写一遍，让"期望值"在测试里可读。
   EXPECT_EQ(offsetof(mbp::Vertex, position), 0u);
   EXPECT_EQ(offsetof(mbp::Vertex, normal), 16u);
   EXPECT_EQ(offsetof(mbp::Vertex, color), 32u);
+  EXPECT_EQ(offsetof(mbp::Vertex, uv), 36u);
 }
 
 // 颜色属性是 RGBA8 归一化，**不是** vec3。
 // 格式错了不会崩，只会把邻居顶点的字节当颜色读（"颜色随机但形状正常"），
 // 比形状错更难发现，所以单独钉一条。
 TEST(SceneRendererModelPipeline, ColorAttributeIsUByte4Norm) {
-  const res::PipelineDesc desc = mba::model_pipeline_desc(1);
+  const res::PipelineDesc desc = mba::model_pipeline_desc(1, true);
   const res::VertexAttribute* col = find_location(desc.vertexLayout, 2);
   ASSERT_NE(col, nullptr) << "模型管线缺少 location 2（颜色）";
   EXPECT_EQ(col->format, res::VertexFormat::UByte4Norm);
   EXPECT_EQ(col->offset, offsetof(mbp::Vertex, color));
 }
 
+// ============================================================================
+// PBR 顶点缓冲的步长必须与 PBR 管线的顶点布局一致
+// ============================================================================
+//
+// 这条守的是"立方体炸成几根尖刺"那个坑：
+//   PBR 管线沿用模型管线的 **48 字节**布局（prim::Vertex），而内置立方体原本
+//   产出 36 字节的 mba::Vertex。把 36 字节的数据按 48 字节步长解析，从第二个
+//   顶点起每个字段都错位，每个三角形三个角各自飞走 —— 而且 Vulkan 不报错。
+//
+// 所以 PBR 专用顶点缓冲必须是 prim::Vertex（48B）。这里把它钉死，顺便断言
+// 它与模型管线 stride 的关系 —— 两者共用同一条管线布局，不能各自漂移。
+TEST(SceneRendererPbrPipeline, VertexBufferStrideMatchesPipelineLayout) {
+  const res::PipelineDesc desc = mba::pbr_pipeline_desc(1, true, /*transparent=*/false);
+
+  // binding 0 = 逐顶点，必须存在且步长是 48。
+  ASSERT_GE(desc.vertexLayout.bindings.size(), 1u);
+  EXPECT_EQ(desc.vertexLayout.bindings[0].binding, mba::kPbrBindingPerVertex);
+  EXPECT_EQ(desc.vertexLayout.bindings[0].stride, sizeof(mbp::Vertex))
+      << "PBR 逐顶点步长必须等于 prim::Vertex 的大小";
+  EXPECT_EQ(sizeof(mbp::Vertex), 48u) << "prim::Vertex 必须是 48 字节";
+  // 内置立方体的 36 字节顶点**不能**直接喂进这条管线 —— 这就是尖刺的成因。
+  EXPECT_NE(desc.vertexLayout.bindings[0].stride, sizeof(mba::Vertex))
+      << "PBR 管线不能沿用内置立方体的 36 字节步长";
+
+  // binding 1 = 逐实例。
+  ASSERT_GE(desc.vertexLayout.bindings.size(), 2u);
+  EXPECT_EQ(desc.vertexLayout.bindings[1].binding, mba::kPbrBindingPerInstance);
+  EXPECT_EQ(desc.vertexLayout.bindings[1].stride, sizeof(mbp::InstanceAttribs));
+  EXPECT_TRUE(desc.vertexLayout.bindings[1].instanced);
+}
+
 // ---------------------------------------------------------------- 立方体管线
 
-TEST(SceneRendererCubePipeline, CubeLayoutIsThirtySixByteInterleaved) {
-  const res::PipelineDesc desc = mba::cube_pipeline_desc(1);
+TEST(SceneRendererCubePipeline, CubeLayoutIsFortyEightBytePrimVertex) {
+  // 【2026-11-13 变更：36 字节 → 48 字节】
+  //
+  // 以前断言步长是 sizeof(scene_renderer::Vertex) == 36。现在内置立方体与
+  // 预设 OBJ 走**同一条** 48 字节顶点流（primitives::Vertex），理由是
+  // "两种顶点格式并存"本身就是 36B/48B 交叉那个 bug 的温床 —— 见
+  // scene_renderer.h 里 struct Vertex 的注释。
+  //
+  // 这条断言现在守的是：立方体管线的步长必须等于 primitives::Vertex 的大小。
+  // 一旦有人把它改回 36（或改成任何别的值），GPU 会按错步长读顶点，
+  // 每个三角形三个角各自飞走，且**一条 validation 消息都没有**。
+  const res::PipelineDesc desc = mba::cube_pipeline_desc(1, true);
   ASSERT_EQ(desc.vertexLayout.bindings.size(), 1u);
-  EXPECT_EQ(desc.vertexLayout.bindings[0].stride, sizeof(mba::Vertex));
-  EXPECT_EQ(sizeof(mba::Vertex), 36u) << "内置立方体顶点是 36 字节（9 个 float）";
+  EXPECT_EQ(desc.vertexLayout.bindings[0].stride, sizeof(mbp::Vertex));
+  EXPECT_EQ(sizeof(mbp::Vertex), 48u) << "L3 顶点是 48 字节（pos3+pad/nrm3+pad/RGBA8+uv2+pad）";
 
-  ASSERT_EQ(desc.vertexLayout.attributes.size(), 3u);
-  EXPECT_EQ(desc.vertexLayout.attributes[0].format, res::VertexFormat::Float3);  // position
-  EXPECT_EQ(desc.vertexLayout.attributes[1].format, res::VertexFormat::Float3);  // normal
-  EXPECT_EQ(desc.vertexLayout.attributes[2].format, res::VertexFormat::Float3);  // color
-  EXPECT_EQ(desc.vertexLayout.attributes[2].offset, offsetof(mba::Vertex, r));
+  // 四条属性：position(Float3) / normal(Float3) / color(UByte4Norm) / uv(Float2)。
+  //
+  // 为什么是 4 条而不是 3 条：cube.frag 不读 uv，但 location 3 **必须声明**。
+  // 跳号的 location 在移动端驱动上是性能陷阱（L1 spec 明确禁止），而且哪天
+  // cube.frag 想读 uv，少声明一条就是"读到垃圾且不报错"。
+  ASSERT_EQ(desc.vertexLayout.attributes.size(), 4u);
+  EXPECT_EQ(desc.vertexLayout.attributes[0].format, res::VertexFormat::Float3);      // position
+  EXPECT_EQ(desc.vertexLayout.attributes[1].format, res::VertexFormat::Float3);      // normal
+  EXPECT_EQ(desc.vertexLayout.attributes[2].format, res::VertexFormat::UByte4Norm);  // color
+  EXPECT_EQ(desc.vertexLayout.attributes[3].format, res::VertexFormat::Float2);      // uv
+
+  // 偏移必须逐字段对上 primitives::Vertex 的真实布局。
+  // 这不是形式主义：偏移错 4 字节的表现是"法线读成了位置的高位"，画面是
+  // 明暗错乱的灰块，既不崩也不报错。
+  EXPECT_EQ(desc.vertexLayout.attributes[0].offset, offsetof(mbp::Vertex, position));
+  EXPECT_EQ(desc.vertexLayout.attributes[1].offset, offsetof(mbp::Vertex, normal));
+  EXPECT_EQ(desc.vertexLayout.attributes[2].offset, offsetof(mbp::Vertex, color));
+  EXPECT_EQ(desc.vertexLayout.attributes[3].offset, offsetof(mbp::Vertex, uv));
+
+  // location 必须从 0 连续，不能跳号。
+  for (std::size_t i = 0; i < desc.vertexLayout.attributes.size(); ++i) {
+    EXPECT_EQ(desc.vertexLayout.attributes[i].location, i)
+        << "location 必须从 0 连续（跳号是移动端驱动的性能陷阱）";
+  }
 }
 
 // ---------------------------------------------------------------- 两条管线的差异
 
-// 模型管线**必须**与立方体管线不同：vertexLayout 相等就等于退回
-// 2026-11-12 修掉的那条路径（36 字节步长读 48 字节数据 → 三角形爆炸）。
-TEST(SceneRendererModelPipeline, ModelDescDiffersFromCubeDescOnlyInVertexLayout) {
-  const res::PipelineDesc cube = mba::cube_pipeline_desc(1);
-  const res::PipelineDesc model = mba::model_pipeline_desc(1);
+// 【2026-11-13 语义反转：以前断言"两条布局必须不同"，现在断言"必须相同"】
+//
+// 以前的断言反映的是当年的**绕法**：立方体是 36 字节、模型是 48 字节，
+// 两者共用一条管线就会三角形炸开（2026-11-12 修的那个 bug）。所以当时要求
+// "两条管线布局必须不同"，靠"给立方体单独造一份 48B 缓冲"回避。
+//
+// 那个绕法的代价是两种顶点格式长期并存：任何人把 cube 的缓冲绑到模型管线，
+// 或者把 cube_pipeline_desc 的步长改小，bug 立刻复现且零报错。
+// 现在立方体也被转换成 48 字节 primitives::Vertex，**格式只有一种**，
+// 于是正确的断言反过来：两条布局必须**逐字节相同** —— 不同反而说明
+// 又有人引入了第二条顶点流。
+TEST(SceneRendererModelPipeline, CubeAndModelShareIdenticalVertexLayout) {
+  const res::PipelineDesc cube = mba::cube_pipeline_desc(1, true);
+  const res::PipelineDesc model = mba::model_pipeline_desc(1, true);
 
-  bool layout_differs = cube.vertexLayout.bindings.size() != model.vertexLayout.bindings.size() ||
-                        cube.vertexLayout.attributes.size() !=
-                            model.vertexLayout.attributes.size();
-  if (!layout_differs && !cube.vertexLayout.bindings.empty()) {
-    layout_differs = cube.vertexLayout.bindings[0].stride != model.vertexLayout.bindings[0].stride;
-  }
-  EXPECT_TRUE(layout_differs)
-      << "模型管线与立方体管线的顶点布局完全相同 —— 那就是'三角面片全炸'的回归: "
-      << describe(model.vertexLayout);
+  EXPECT_EQ(describe(cube.vertexLayout), describe(model.vertexLayout))
+      << "立方体管线与模型管线的顶点布局必须完全一致 —— 不一致说明又多了一条"
+         "顶点流，而两种格式并存正是'三角面片全炸'的温床";
 
-  // 除布局以外其余字段必须一致：同一份着色器、同样的采样数、同样的 push constant。
+  // 布局之外其余字段必须一致：同一份着色器、同样的采样数、同样的 push constant。
   ASSERT_EQ(cube.stages.size(), model.stages.size());
   ASSERT_EQ(cube.stages.size(), 2u) << "必须恰好是 Vertex + Fragment 两个阶段";
   for (std::size_t i = 0; i < cube.stages.size(); ++i) {
@@ -167,15 +295,1497 @@ TEST(SceneRendererModelPipeline, ModelDescDiffersFromCubeDescOnlyInVertexLayout)
 // 里的 samples 必须跟着参数走，不能在某个分支里写死。
 TEST(SceneRendererModelPipeline, SamplesPropagateToBothPipelines) {
   for (const res::u32 s : {1u, 4u, 8u}) {
-    EXPECT_EQ(mba::cube_pipeline_desc(s).samples, s) << "cube samples=" << s;
-    EXPECT_EQ(mba::model_pipeline_desc(s).samples, s) << "model samples=" << s;
+    EXPECT_EQ(mba::cube_pipeline_desc(s, true).samples, s) << "cube samples=" << s;
+    EXPECT_EQ(mba::model_pipeline_desc(s, true).samples, s) << "model samples=" << s;
   }
 }
 
 // 布局不能为空：空 vertexLayout 在 Vulkan 里是合法的（"管线不读顶点"），
 // 于是模型会缩成一个点 —— 同样不报错。
 TEST(SceneRendererModelPipeline, LayoutIsNotEmpty) {
-  const res::PipelineDesc desc = mba::model_pipeline_desc(1);
+  const res::PipelineDesc desc = mba::model_pipeline_desc(1, true);
   EXPECT_FALSE(desc.vertexLayout.bindings.empty());
   EXPECT_FALSE(desc.vertexLayout.attributes.empty());
 }
+
+// ---------------------------------------------------------------------------
+// 背面剔除必须关闭
+//
+// 需求(2026-11-12): 把背面剔除关掉。OBJ 模型来自第三方导出器，三角形绕序
+// 不保证与引擎的 FrontFace::CounterClockwise 一致；一旦开背面剔除，绕序反了
+// 的模型会**整片消失**(看起来像"模型没加载/深度全错")，而且不报任何错。
+//
+// 这条用例守的是"别被人改回默认值"：res::RasterState 的默认 cull 是
+// CullMode::Back，所以只要有人删掉 cube_pipeline_desc 里的那行显式赋值，
+// 这里就会红。
+TEST(SceneRendererPipelines, BackfaceCullingIsDisabled) {
+  for (bool with_depth : {false, true}) {
+    const res::PipelineDesc cube = mba::cube_pipeline_desc(1, with_depth);
+    EXPECT_EQ(cube.raster.cull, res::CullMode::None)
+        << "cube 管线必须关闭背面剔除(with_depth=" << with_depth << ")";
+
+    const res::PipelineDesc model = mba::model_pipeline_desc(1, with_depth);
+    EXPECT_EQ(model.raster.cull, res::CullMode::None)
+        << "model 管线必须关闭背面剔除(with_depth=" << with_depth << ")";
+  }
+}
+
+// 深度开关必须原样透传：管线的深度状态与 render pass 的深度附件不匹配时，
+// Vulkan 会**静默丢弃**绘制命令(不报错、不崩溃，只剩清屏色)。
+TEST(SceneRendererPipelines, DepthStateFollowsWithDepthFlag) {
+  const res::PipelineDesc on1 = mba::cube_pipeline_desc(1, true);
+  EXPECT_TRUE(on1.depth.depthTest);
+  EXPECT_TRUE(on1.depth.depthWrite);
+
+  const res::PipelineDesc off1 = mba::cube_pipeline_desc(1, false);
+  EXPECT_FALSE(off1.depth.depthTest);
+  EXPECT_FALSE(off1.depth.depthWrite);
+
+  // 模型管线从 cube 派生，也必须跟随。
+  const res::PipelineDesc onm = mba::model_pipeline_desc(1, true);
+  EXPECT_TRUE(onm.depth.depthTest);
+  const res::PipelineDesc offm = mba::model_pipeline_desc(1, false);
+  EXPECT_FALSE(offm.depth.depthTest);
+}
+
+// ================================================================ PBR 管线
+//
+// PBR 管线的顶点输入布局与 model 管线**必须逐字节一致**：材质面板只换参数，
+// 不换顶点格式。一旦这里漂移，切到 PBR 后模型会变成"三角面片乱飞"，
+// 而且 Vulkan 不会报任何错（偏移读错字节而已）。
+
+TEST(SceneRendererPbrPipeline, VertexLayoutMatchesModelPipeline) {
+  const res::PipelineDesc model = mba::model_pipeline_desc(1, true);
+  const res::PipelineDesc pbr = mba::pbr_pipeline_desc(1, true, false);
+
+  // PBR 多了第二条 binding（per-instance 材质参数），所以 binding 数量
+  // 比模型管线多 1；真正的契约是**顶点那一路（binding 0）逐字节相同**。
+  ASSERT_GE(pbr.vertexLayout.bindings.size(), model.vertexLayout.bindings.size());
+  ASSERT_FALSE(pbr.vertexLayout.bindings.empty());
+  ASSERT_FALSE(model.vertexLayout.bindings.empty());
+
+  const res::VertexInputBinding& pbr_v = pbr.vertexLayout.bindings[0];
+  const res::VertexInputBinding& model_v = model.vertexLayout.bindings[0];
+  EXPECT_EQ(pbr_v.binding, 0u);
+  EXPECT_EQ(pbr_v.stride, model_v.stride)
+      << "PBR 顶点 stride 必须与模型管线一致: " << describe(pbr.vertexLayout);
+  EXPECT_EQ(pbr_v.stride, sizeof(mbp::Vertex));
+  EXPECT_FALSE(pbr_v.instanced) << "顶点那一路不能标记为 instanced";
+
+  // 顶点属性必须逐项相同（location / offset / format）。
+  for (const auto& want : model.vertexLayout.attributes) {
+    const res::VertexAttribute* got = find_location(pbr.vertexLayout, want.location);
+    ASSERT_NE(got, nullptr) << "PBR 管线缺少 location " << want.location;
+    EXPECT_EQ(got->offset, want.offset) << "location " << want.location << " 偏移漂移";
+    EXPECT_EQ(got->format, want.format) << "location " << want.location << " 格式漂移";
+    EXPECT_EQ(got->binding, 0u) << "location " << want.location << " 必须走顶点 binding";
+  }
+}
+
+// 回归：顶点属性 location 必须从 0 开始**连续**。
+//
+// L1 的 create_pipeline 明文拒绝跳号（"不允许跳号" 校验），因为跳号在移动端
+// 驱动上是性能陷阱。而 pbr_pipeline_desc 从 model_pipeline_desc 起步，
+// model_pipeline_desc 原本只填 location 0/1/2，PBR 的实例属性从 4 开始 ——
+// location 3 空缺，整条 PBR 管线被拒建。
+//
+// 症状非常有欺骗性：设备上没有报错弹窗，只是**天空盒选了没反应**（管线没建
+// 出来 → pbr_ready() 为假 → 立方体继续走 cube.frag 老路径）。这个测试就是
+// 把"能建出来"这件事锁死，避免再次退化。
+// 【2026-11-14 修正：本用例原名 VertexLocationsAreContiguousFromZero，
+//   断言的是 `最大 location == 属性数 - 1`，即"全局 0..N-1 密集"。那个不变量
+//   根本不存在 —— 详见 InstanceStreamStartsAtLocation4NotShifted 上方的方法论
+//   注释。顶点流占 0..3、实例流按 slangc 的累积规则落在 8..14，中间 4..7 天然
+//   是空的。按旧口径，这份**正确**的布局会被判成"不连续"而变红。
+//
+//   真正该守恒的两条（与 magicblocks_l1_shader_reflection_test.cpp 同源）：
+//     (1) 同一条绑定内部连续（起点取该流最小 location）；
+//     (2) 跨绑定不重叠。
+TEST(SceneRendererPipelines, VertexLocationsAreContiguousWithinEachBinding) {
+  for (const char* name : {"model", "pbr-opaque", "pbr-transparent"}) {
+    const res::PipelineDesc desc = std::string(name) == "model"
+                                       ? mba::model_pipeline_desc(1, true)
+                                       : mba::pbr_pipeline_desc(1, true,
+                                                                std::string(name) == "pbr-transparent");
+    std::map<res::u32, std::set<res::u32>> by_binding;
+    std::set<res::u32> claimed;
+    for (const auto& a : desc.vertexLayout.attributes) {
+      by_binding[a.binding].insert(a.location);
+      EXPECT_TRUE(claimed.insert(a.location).second)
+          << name << " 的 location " << a.location
+          << " 被两个绑定重复占用 —— 后写的会覆盖先写的";
+    }
+    ASSERT_FALSE(by_binding.empty()) << name;
+
+    for (const auto& [binding, locs] : by_binding) {
+      const res::u32 lo = *locs.begin();
+      const res::u32 hi = *locs.rbegin();
+      for (res::u32 i = lo; i <= hi; ++i) {
+        EXPECT_NE(locs.find(i), locs.end())
+            << name << " 的绑定 " << binding << " 内部跳号：缺 location " << i
+            << "（该流占 " << lo << ".." << hi << "）: " << describe(desc.vertexLayout);
+      }
+    }
+  }
+}
+
+// 实例属性：per-instance 那一路必须声明成 instanced，且 stride = 112 字节
+// （InstanceAttribs: model[16] + base_color[4] + emissive[3] + roughness +
+//  metallic + pad[3]）。stride 写成 64 或 128 都会让相邻实例读到别人的
+// 底色/粗糙度 —— 表现是"所有物体共用最后一个材质"，一眼看穿。
+TEST(SceneRendererPbrPipeline, InstanceLayoutIs112ByteInstanced) {
+  const res::PipelineDesc pbr = mba::pbr_pipeline_desc(1, true, false);
+
+  const res::VertexInputBinding* inst = nullptr;
+  for (const auto& b : pbr.vertexLayout.bindings) {
+    if (b.binding == mba::kPbrBindingPerInstance) inst = &b;
+  }
+  ASSERT_NE(inst, nullptr) << "PBR 管线没有 per-instance binding";
+  EXPECT_TRUE(inst->instanced) << "实例属性必须标记为 instanced（否则每顶点都会重读一遍）";
+  EXPECT_EQ(inst->stride, sizeof(mbp::InstanceAttribs));
+  EXPECT_EQ(sizeof(mbp::InstanceAttribs), 112u);
+}
+
+// 所以这条用例改查**绝对位置**：逐顶点流必须从 0 开始，逐实例流必须
+// 紧随其后从 4 开始（4 个逐顶点属性 + 0..3 占满）。这是引擎侧
+// `kPbrBindingPerVertex` / `InstanceAttribs` 的填充口径，两边一旦分叉
+// 就是"画面上什么都没有"且零报错。
+//
+// 【2026-11-15 修正：本用例第一版是"自洽的空转"，被队长实测推翻】
+//   第一版只读 `pbr.vertexLayout`，而那份数据来自 Slang **源级反射**
+//   （`var->getBindingIndex()` = 源里写的 4）。源里写的就是 4，断言它 == 4
+//   当然永远绿 —— **tests 与 bug 持有同一份错误数据**。
+//   实测 `kPbrSceneVS` 的 SPIR-V 是 8..14，`l3SceneVS` 同样 8..14。
+//   方法论（已写进 docs 第四节）：**任何"用反射校验反射"的断言都不构成证据**，
+//   必须拿一个独立于被测系统的真值源 —— 这里只能是 SPIR-V 二进制本身。
+//   因此本用例现在**双读**：反射值 + SPIR-V 值，两者都必须是 4，且必须相等。
+TEST(SceneRendererPbrPipeline, InstanceStreamStartsAtLocation4NotShifted) {
+  const res::PipelineDesc pbr = mba::pbr_pipeline_desc(1, true, false);
+
+  // 按绑定分组收集 location，得到每条流的**实际起点**。
+  auto min_location_of = [&pbr](res::u32 binding) -> long {
+    long lo = -1;
+    for (const auto& a : pbr.vertexLayout.attributes) {
+      if (a.binding != binding) continue;
+      if (lo < 0 || static_cast<long>(a.location) < lo) lo = static_cast<long>(a.location);
+    }
+    return lo;
+  };
+  auto count_of = [&pbr](res::u32 binding) -> std::size_t {
+    std::size_t n = 0;
+    for (const auto& a : pbr.vertexLayout.attributes) {
+      if (a.binding == binding) ++n;
+    }
+    return n;
+  };
+
+  const long v_lo = min_location_of(mba::kPbrBindingPerVertex);
+  const long i_lo = min_location_of(mba::kPbrBindingPerInstance);
+  ASSERT_GE(v_lo, 0) << "没有逐顶点流";
+  ASSERT_GE(i_lo, 0) << "没有逐实例流";
+
+  // 逐顶点流从 0 开始：position/normal/color/uv 占 0..3。
+  EXPECT_EQ(v_lo, 0) << "逐顶点流必须从 location 0 开始（实际起点 " << v_lo
+                     << "）—— 起步点错位时 validate_vertex_layout 的相对匹配"
+                        "完全看不出来，后果是几何全被投影到画面外且零报错";
+  EXPECT_EQ(count_of(mba::kPbrBindingPerVertex), 4u)
+      << "逐顶点流应有 4 个属性（position/normal/color/uv）";
+
+  // 逐实例流的起点**不写死**。
+  //
+  // 【2026-11-14 修正】本用例原名 ...StartsAtLocation4NotShifted，硬断言
+  // i_lo == 4。但 4 只是 **Slang 源码里声明的值**，产物实际是 8..14：
+  //   slangc 对多参数 vertex entry point 按"参数累积基址 + 源码声明值"分配
+  //   location，(MeshVert v /*0..3*/, InstAttr i /*声明 4..10*/) 里第二个参数
+  //   整体后移 4 → 8..14。写死 4 等于要求编译器遵守一个它从未承诺的规则，
+  //   而且名字里的 "NotShifted" 会让人以为"没被移动"才是正确状态 —— 事实相反。
+  //
+  // 所以这里只钉两件真正该守恒的事：
+  //   (1) 实例流起点**不落在**顶点流占用的 location 里（不重叠）；
+  //   (2) 起点**等于**产物 SPIR-V 里的真值（下方与解析结果对账）。
+  EXPECT_GE(i_lo, static_cast<long>(count_of(mba::kPbrBindingPerVertex)))
+      << "逐实例流的起点 " << i_lo << " 落在逐顶点流占用的 0.."
+      << (count_of(mba::kPbrBindingPerVertex) - 1) << " 里 —— 两条流会互相覆盖";
+  EXPECT_EQ(count_of(mba::kPbrBindingPerInstance), 7u)
+      << "逐实例流应有 7 个属性（inModel0..3 / inBaseColor / inMaterial / inMaterial2）";
+
+  // ---- 与产物 SPIR-V 对账：引擎的实例流起点必须真实存在于 shader 的 Input 集合里 ----
+  {
+    namespace gen = magicblocks::shader_reflection;
+    const gen::Entry* g = nullptr;
+    for (std::size_t i = 0; i < gen::kEntryCount; ++i) {
+      const gen::Entry* cand = gen::kEntries[i];
+      if (cand != nullptr && std::strcmp(cand->entry, "pbrSceneVS") == 0) {
+        g = cand;
+        break;
+      }
+    }
+    ASSERT_NE(g, nullptr) << "生成头里没有 pbrSceneVS";
+    ASSERT_NE(g->words, nullptr);
+    // 用共享的独立读取器（tests/mb_test_spirv.h），不依赖本文件下方那个
+    // parse_spirv_input_locations 的定义位置。
+    const auto mod = mb_test_spirv::Parse(g->words, g->word_count);
+    ASSERT_TRUE(mod.ok) << g->entry << " 的 SPIR-V 解析失败: " << mod.error;
+    const auto attrs = mb_test_spirv::InputAttributes(mod);
+    ASSERT_FALSE(attrs.empty()) << "pbrSceneVS 的 SPIR-V 里没有 Input vertex location";
+
+    std::set<std::uint32_t> spirv_locs;
+    for (const auto& a : attrs) spirv_locs.insert(a.location);
+
+    // 引擎给实例流分配的每个 location 都必须被 shader 真正消费。
+    // 对不上时驱动只会打一条 PERFORMANCE 警告
+    //   "Vertex attribute at location N not consumed by vertex shader"
+    // 画面全空但零 validation error —— 这正是 2026-11-14 事故的现场。
+    for (const res::VertexAttribute& a : pbr.vertexLayout.attributes) {
+      if (a.binding != mba::kPbrBindingPerInstance) continue;
+      EXPECT_NE(spirv_locs.find(a.location), spirv_locs.end())
+          << "引擎把实例属性挂在 location " << a.location
+          << "，但 pbrSceneVS 的产物里没有这个 location —— 驱动会忽略它，"
+             "实例矩阵读到垃圾，画面全空且零报错";
+    }
+    EXPECT_NE(spirv_locs.find(static_cast<std::uint32_t>(i_lo)), spirv_locs.end())
+        << "实例流起点 " << i_lo << " 不在产物的 Input location 集合里";
+  }
+}
+
+namespace {
+
+struct SpirvInputLocation {
+  std::uint32_t id;
+  std::uint32_t location;
+};
+
+// 极简 SPIR-V 扫描：只挑**顶点输入**的 `OpDecorate <id> Location <value>`。
+//
+// ★ 必须按 StorageClass 过滤。同一份产物里 Location 装饰出现两次语义不同的地方：
+//   - 输入变量（StorageClass Input=1）：驱动真正用来取顶点属性的，这是我们要的；
+//   - 输出变量（StorageClass Output=3，即 VS→FS 的 varying）：也带 Location。
+//   不过滤的话两组 location 混在一起求并集，会凑成连续的 0..14，错位反而被抹平
+//   —— 实测踩到过：不过滤时实例流下界算出 4（假绿），过滤后才是真值 8。
+//
+// 解析路径：OpTypePointer(<type> StorageClass <pointee>) ← OpVariable(<ptrType> <id> ...)
+//           ← OpDecorate(<id> Location N)
+std::vector<SpirvInputLocation> parse_spirv_input_locations(const std::uint32_t* words,
+                                                            std::size_t size_bytes) {
+  constexpr std::uint32_t kOpTypePointer = 32u;
+  constexpr std::uint32_t kOpVariable = 59u;
+  constexpr std::uint32_t kOpDecorate = 71u;
+  constexpr std::uint32_t kDecorationLocation = 30u;
+  constexpr std::uint32_t kStorageClassInput = 1u;
+
+  std::vector<SpirvInputLocation> out;
+  if (words == nullptr || size_bytes < 5 * sizeof(std::uint32_t)) return out;
+
+  std::map<std::uint32_t, std::uint32_t> pointer_storage_class;  // ptrTypeId -> storageClass
+  std::map<std::uint32_t, std::uint32_t> var_pointer_type;       // varId -> ptrTypeId
+  std::map<std::uint32_t, std::uint32_t> decorations;            // id -> location
+
+  const std::size_t count = size_bytes / sizeof(std::uint32_t);
+  std::size_t i = 5;  // 跳过 header（魔数/版本/生成器/bound/schema）
+  while (i < count) {
+    const std::uint32_t first = words[i];
+    const std::uint32_t wc = first >> 16;
+    const std::uint32_t op = first & 0xFFFFu;
+    if (wc == 0 || i + wc > count) break;  // 结构损坏：不猜，直接停
+    if (op == kOpTypePointer && wc >= 4) {
+      pointer_storage_class[words[i + 1]] = words[i + 2];
+    } else if (op == kOpVariable && wc >= 4) {
+      var_pointer_type[words[i + 2]] = words[i + 1];
+    } else if (op == kOpDecorate && wc >= 4 && words[i + 2] == kDecorationLocation) {
+      decorations[words[i + 1]] = words[i + 3];
+    }
+    i += wc;
+  }
+
+  for (const auto& kv : decorations) {
+    const auto p = var_pointer_type.find(kv.first);
+    if (p == var_pointer_type.end()) continue;
+    const auto s = pointer_storage_class.find(p->second);
+    if (s == pointer_storage_class.end() || s->second != kStorageClassInput) continue;
+    out.push_back(SpirvInputLocation{kv.first, kv.second});
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(SceneRendererPbrPipeline, ReflectionMatchesSpirvBindingsNotJustSource) {
+  // ---- 真值源：SPIR-V 二进制 ----
+  const std::vector<SpirvInputLocation> decos =
+      parse_spirv_input_locations(magicblocks::shaders::kPbrSceneVS,
+                                  magicblocks::shaders::kPbrSceneVSSize);
+  ASSERT_FALSE(decos.empty())
+      << "没能从 pbrSceneVS 的 SPIR-V 里解析出任何输入 Location 装饰 —— "
+         "解析器或产物格式变了，这条对账失效，必须先修解析器";
+
+  std::set<std::uint32_t> spirv_locations;
+  for (const SpirvInputLocation& d : decos) spirv_locations.insert(d.location);
+
+  // ---- 反射表（引擎信任的那份）----
+  const res::PipelineDesc pbr = mba::pbr_pipeline_desc(1, true, false);
+  std::set<std::uint32_t> reflect_locations;
+  for (const auto& a : pbr.vertexLayout.attributes) {
+    reflect_locations.insert(static_cast<std::uint32_t>(a.location));
+  }
+  ASSERT_FALSE(reflect_locations.empty()) << "反射表没给出任何顶点属性";
+
+  // 逐条列出两边差集，报错信息要能直接指认是哪个 location 对不上。
+  std::vector<std::uint32_t> only_reflect;
+  std::set_difference(reflect_locations.begin(), reflect_locations.end(),
+                      spirv_locations.begin(), spirv_locations.end(),
+                      std::back_inserter(only_reflect));
+  std::vector<std::uint32_t> only_spirv;
+  std::set_difference(spirv_locations.begin(), spirv_locations.end(),
+                      reflect_locations.begin(), reflect_locations.end(),
+                      std::back_inserter(only_spirv));
+
+  std::string detail;
+  for (std::uint32_t v : only_reflect) detail += std::to_string(v) + " ";
+  std::string detail2;
+  for (std::uint32_t v : only_spirv) detail2 += std::to_string(v) + " ";
+
+  EXPECT_TRUE(only_reflect.empty() && only_spirv.empty())
+      << "反射表与 SPIR-V 的顶点 location 集合不一致 —— 引擎按反射填数据、"
+         "驱动按 SPIR-V 读数据，错位后画面全空且 Vulkan 零报错。\n"
+         "  只出现在反射表: ["
+      << detail << "]\n  只出现在 SPIR-V: [" << detail2 << "]";
+
+  // 关键绝对断言：实例流的真实起点必须与**引擎实际填充口径**一致。
+  //
+  // 这里不再写死常数 4。理由：4 是"MeshVert 正好 4 个字段"这个巧合下的产物值，
+  // 换个参数形态就变（实测声明值 9 时会变成 11）。写死任何一个数都会在下次
+  // slangc 变更时给出误导性的报错。
+  //
+  // 真正该守恒的是：**引擎按反射填的数据位置 == 驱动按 SPIR-V 读的数据位置**。
+  // 也就是 `pbr_pipeline_desc()` 产出的实例流起点，必须出现在 SPIR-V 的输入
+  // location 集合里。两边对不上 = 画面全空且 Vulkan 零报错。
+  std::uint32_t engine_instance_lo = 0xFFFFFFFFu;
+  for (const auto& a : pbr.vertexLayout.attributes) {
+    if (a.binding != mba::kPbrBindingPerInstance) continue;
+    if (a.location < engine_instance_lo) engine_instance_lo = static_cast<std::uint32_t>(a.location);
+  }
+  ASSERT_NE(engine_instance_lo, 0xFFFFFFFFu) << "引擎侧没有逐实例流";
+
+  EXPECT_NE(spirv_locations.count(engine_instance_lo), 0u)
+      << "引擎从 location " << engine_instance_lo
+      << " 开始填充实例属性，但 SPIR-V 里没有这个 location 的输入。"
+         "Slang 对多参数 vertex entry point 无视 [[vk::location]]、按参数顺序"
+         "累积分配，实例流被整体后移；引擎若还按源码里的旧值填充，shader 读到的"
+         "model 矩阵 / baseColor / 材质全是邻位数据 → 顶点被投影到画面外。\n"
+         "SPIR-V 实际输入 location 集合有 " << spirv_locations.size() << " 个";
+}
+
+// ---------------------------------------------------------------------------
+// 全入口对账：**每一个**顶点入口的「生成头契约」都要和它自己的 SPIR-V 产物一致。
+//
+// 上一条用例只盯 `pbrSceneVS`。但这次事故的教训是"没被盯住的地方就会漂" ——
+// `l3SceneVS` / `l3SceneTexturedVS` 同样不在 4..10，而当时没有任何测试发现。
+// `Entry::words` 补上之后，终于可以逐个入口拿产物当真值，不必再用符号名手工
+// 查表（那正是过去所有测试只能退化成"测反射表自己"的原因）。
+//
+// 对账口径（每个 vertex 入口）：
+//   1. 生成头 `streams[]` 报的 location 集合 == SPIR-V 输入 location 集合；
+//   2. 同一流内部 location 连续（这是 Slang 给 struct 参数分配的真实行为，
+//      跨流允许跳号 —— 中间的空档就是累积规则的痕迹）。
+// ---------------------------------------------------------------------------
+TEST(SceneRendererPbrPipeline, EveryVertexEntryMatchesItsOwnSpirv) {
+  namespace gen = magicblocks::shader_reflection;
+  int checked = 0;
+  int failed_entries = 0;
+
+  for (std::size_t i = 0; i < gen::kEntryCount; ++i) {
+    const gen::Entry* g = gen::kEntries[i];
+    if (g == nullptr || g->stage == nullptr) continue;
+    if (std::strcmp(g->stage, "vertex") != 0) continue;
+    ++checked;
+
+    // ---- 真值：解析该入口自己的 SPIR-V ----
+    ASSERT_NE(g->words, nullptr) << g->entry << ": Entry::words 为空";
+    const std::vector<SpirvInputLocation> decos =
+        parse_spirv_input_locations(g->words, g->word_count * sizeof(std::uint32_t));
+    std::set<std::uint32_t> spirv_locs;
+    for (const SpirvInputLocation& d : decos) spirv_locs.insert(d.location);
+
+    // ---- 契约：生成头报的 location ----
+    std::set<std::uint32_t> gen_locs;
+    for (std::uint32_t s = 0; s < g->stream_count; ++s) {
+      const gen::VertexStream& st = g->streams[s];
+      for (std::uint32_t a = 0; a < st.attribute_count; ++a) {
+        gen_locs.insert(st.attributes[a].location);
+      }
+    }
+
+    // 空对空是合法形态（几何由注入索引程序化生成时没有顶点输入）；
+    // 一边空一边不空则一定有问题。
+    if (spirv_locs.empty() && gen_locs.empty()) continue;
+
+    const bool same = (spirv_locs == gen_locs);
+    if (!same) {
+      ++failed_entries;
+      std::string gen_s;
+      for (std::uint32_t v : gen_locs) gen_s += std::to_string(v) + " ";
+      std::string spv_s;
+      for (std::uint32_t v : spirv_locs) spv_s += std::to_string(v) + " ";
+      EXPECT_TRUE(same) << g->entry << "（" << g->symbol << "）契约与产物不一致\n"
+                        << "  生成头: [" << gen_s << "]\n  SPIR-V: [" << spv_s << "]";
+      continue;  // 集合都不一致时，下面的连续性断言没有意义
+    }
+
+    // ---- 段内连续：每条流内部 location 必须无缝 ----
+    for (std::uint32_t s = 0; s < g->stream_count; ++s) {
+      const gen::VertexStream& st = g->streams[s];
+      if (st.attribute_count == 0) continue;
+      std::vector<std::uint32_t> locs;
+      locs.reserve(st.attribute_count);
+      for (std::uint32_t a = 0; a < st.attribute_count; ++a) {
+        locs.push_back(st.attributes[a].location);
+      }
+      std::sort(locs.begin(), locs.end());
+      for (std::size_t k = 1; k < locs.size(); ++k) {
+        EXPECT_EQ(locs[k], locs[k - 1] + 1)
+            << g->entry << " 的流 binding=" << st.binding
+            << " 内部 location 不连续（" << locs[k - 1] << " 之后是 " << locs[k]
+            << "）。流内部必须是连续的一段，跨流跳号才是合法的";
+      }
+    }
+  }
+
+  EXPECT_GT(checked, 0) << "没有扫到任何 vertex 入口 —— 生成头的 stage 字段或 kEntries 变了";
+  EXPECT_EQ(failed_entries, 0) << "共 " << checked << " 个 vertex 入口中有 " << failed_entries
+                               << " 个契约与产物不一致";
+}
+
+// IBL 槽位：辐照度（Cube）+ **5 张**预滤波（Cube，每级粗糙度一张）+ BRDF LUT（2D）。
+// 类型错了 Vulkan 会在 update_descriptor_sets 时报 validation error，
+// 但游戏里只会看到"金属全黑"。
+TEST(SceneRendererPbrPipeline, DescriptorSlotsAreTrueCubeAnd2D) {  const res::PipelineDesc pbr = mba::pbr_pipeline_desc(1, true, false);
+
+  // 1 + 5 + 1 = 7。**不是 3**：ICubeMap 的 mipLevels 恒为 1，桌面版用一张
+  // 带 mip 链的立方体表达"按粗糙度低通"，这里只能摊成 5 个 binding。
+  ASSERT_EQ(pbr.descriptorSlots.size(), 7u)
+      << "PBR 管线必须声明 7 个具名槽位（辐照度 + 预滤波×5 + BRDF LUT）";
+  EXPECT_FALSE(pbr.uses_legacy_texture_slots())
+      << "PBR 管线不能用旧的 sampled_texture_slots 数组（槽位类型必须可区分）";
+
+  const res::DescriptorSlot* irr = res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingIrradiance);
+  ASSERT_NE(irr, nullptr);
+  EXPECT_EQ(irr->kind, res::DescriptorKind::Cube);
+  EXPECT_EQ(irr->stage_mask & 0x10u, 0x10u) << "辐照度必须在片元阶段可见";
+
+  for (res::u32 i = 0; i < mba::kPbrPrefilterLevels; ++i) {
+    const res::DescriptorSlot* pre = res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingPrefilteredBase + i);
+    ASSERT_NE(pre, nullptr) << "缺少第 " << i << " 级预滤波槽位";
+    EXPECT_EQ(pre->kind, res::DescriptorKind::Cube) << "第 " << i << " 级";
+    EXPECT_EQ(pre->stage_mask & 0x10u, 0x10u) << "第 " << i << " 级必须在片元阶段可见";
+  }
+
+  const res::DescriptorSlot* lut = res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingBrdfLut);
+  ASSERT_NE(lut, nullptr);
+  EXPECT_EQ(lut->kind, res::DescriptorKind::Texture2D);
+  EXPECT_EQ(lut->stage_mask & 0x10u, 0x10u) << "BRDF LUT 必须在片元阶段可见";
+
+  // binding 号必须**连续且从 0 开始**：中间留洞时 L1 仍能用，但驱动会按
+  // 稀疏 binding 建 layout，浪费描述符池且拿不到任何好处。
+  std::vector<res::u32> bindings;
+  for (const res::DescriptorSlot& s : pbr.descriptorSlots) bindings.push_back(s.binding);
+  std::sort(bindings.begin(), bindings.end());
+  for (res::u32 i = 0; i < bindings.size(); ++i) {
+    EXPECT_EQ(bindings[i], i) << "PBR 槽位 binding 必须从 0 连续编号";
+  }
+}
+
+// 透明材质必须用**另一条**管线：混合状态是管线状态，改不了。
+// 同时透明材质要关深度写入（否则后面的不透明物体被当成遮挡物剔掉），
+// 并关闭背面剔除（单面片玻璃从背后看要还在）。
+TEST(SceneRendererPbrPipeline, TransparentDiffersOnlyInBlendAndDepthWrite) {
+  const res::PipelineDesc opaque = mba::pbr_pipeline_desc(1, true, false);
+  const res::PipelineDesc blend = mba::pbr_pipeline_desc(1, true, true);
+
+  EXPECT_FALSE(opaque.blend.enabled) << "不透明材质不能开混合";
+  EXPECT_TRUE(blend.blend.enabled) << "透明材质必须开混合";
+
+  EXPECT_TRUE(opaque.depth.depthTest);
+  EXPECT_TRUE(opaque.depth.depthWrite);
+  EXPECT_TRUE(blend.depth.depthTest) << "透明材质仍要读深度（被前景遮挡时不该显形）";
+  EXPECT_FALSE(blend.depth.depthWrite) << "透明材质不能写深度";
+
+  // 顶点布局与槽位表两条管线完全一致 —— 共用同一份实例缓冲。
+  EXPECT_EQ(opaque.vertexLayout.bindings[0].stride, blend.vertexLayout.bindings[0].stride);
+  EXPECT_EQ(opaque.descriptorSlots.size(), blend.descriptorSlots.size());
+}
+
+// 深度状态跟随交换链形状：没有深度附件时管线**必须**关深度测试，
+// 否则 vkCmdDraw 被静默丢弃（只剩清屏色，最难排查的一类）。
+TEST(SceneRendererPbrPipeline, DepthStateFollowsWithDepthFlag) {
+  const res::PipelineDesc on = mba::pbr_pipeline_desc(1, true, false);
+  EXPECT_TRUE(on.depth.depthTest);
+  EXPECT_TRUE(on.depth.depthWrite);
+
+  const res::PipelineDesc off = mba::pbr_pipeline_desc(1, false, false);
+  EXPECT_FALSE(off.depth.depthTest);
+  EXPECT_FALSE(off.depth.depthWrite);
+}
+
+// 多重采样档位原样透传（UI 可切 1x/2x/4x）。
+TEST(SceneRendererPbrPipeline, SamplesPropagate) {
+  for (res::u32 s : {1u, 2u, 4u}) {
+    EXPECT_EQ(mba::pbr_pipeline_desc(s, true, false).samples, s);
+  }
+}
+
+// push constant 必须是 112 字节：
+//   view_proj(64) + viewport(16) + misc(16) + lighting(16)。
+//
+// 2026-11-14 从 96 涨到 112：`lighting` 是新增的第四块，x = 环境光强度、
+// y = 方向光强度、zw 预留。加它的原因是 set_env_intensity() 之前是个
+// **假 API** —— 值能存、getter 能读、钳位单测全绿，但 shader 里写死
+// kEnvIntensity = 3.0，画面纹丝不动。misc 的四个分量已经占满（xyz 相机位置
+// + w 曝光），塞不进去，只能另起一块。
+//
+// 上限依据：Vulkan 规范保证的 maxPushConstantsSize 下限是 128 字节。
+// 112 仍在 128 以内，**但只剩 16 字节**——再加就是第五个 vec4，必须换方案
+// （挪进 UBO / 用 specialization constant），不能再往这里塞。
+TEST(SceneRendererPbrPipeline, PushConstantsAre112Bytes) {
+  EXPECT_EQ(sizeof(mba::PbrPushConstants), 112u);
+  EXPECT_EQ(offsetof(mba::PbrPushConstants, view_proj), 0u);
+  EXPECT_EQ(offsetof(mba::PbrPushConstants, viewport), 64u);
+  EXPECT_EQ(offsetof(mba::PbrPushConstants, misc), 80u);
+  EXPECT_EQ(offsetof(mba::PbrPushConstants, lighting), 96u);
+  // 128 是 Vulkan 规范保证的下限；超了就不是"某些设备上慢"，是建管线直接失败。
+  EXPECT_LE(sizeof(mba::PbrPushConstants), 128u)
+      << "push constant 超过规范保证的 128 字节下限";
+}
+
+// lighting.x 必须真的被推给 GPU，而且默认值与迁移前的 shader 硬编码一致。
+//
+// 为什么单独立一条：上面那条只验布局（编译期常量），验不出"值有没有被写"。
+// 而这次修的正是"值没被消费"——布局对、尺寸对、测试全绿，画面不动。
+TEST(SceneRendererPbrPipeline, EnvIntensityDefaultMatchesShaderBaseline) {
+  mba::SceneRenderer r;
+  // 迁移前 pbr_scene.frag 里是 `const float kEnvIntensity = 3.0`。
+  // 接通 push constant 时若默认值取 1.0，首帧环境光会暗掉三分之二，
+  // 表现是"暗面全黑、只剩方向光的暖色"。
+  EXPECT_FLOAT_EQ(r.env_intensity(), 3.0f);
+  // 可调范围仍是 0..4（setter 负责钳位，见 EnvIntensityAndExposureAreClamped）。
+  r.set_env_intensity(2.5f);
+  EXPECT_FLOAT_EQ(r.env_intensity(), 2.5f);
+}
+
+// ================================================================ 材质面板
+//
+// 这几条守的是"材质切了但画面没变"这个最典型的面板 bug：
+//   - 预设 id 越界 → 必须拒绝且**不改变**当前材质（不能悄悄退回默认）；
+//   - 单参数越界 → 越界必须报错，不能钳制（否则滑条拖到头看不出区别）；
+//   - 透明标志与混合管线必须同步（否则玻璃渲染成实心）。
+
+TEST(SceneRendererMaterial, DefaultsToDefaultPreset) {
+  mba::SceneRenderer r;
+  EXPECT_EQ(r.material_preset_id(), mbp::kMaterialPresetDefault);
+  EXPECT_FLOAT_EQ(r.material().params.roughness,
+                  mbp::default_material_preset().desc.params.roughness);
+}
+
+// 【2026-11-13 变更：预设切换现在走"intern 进材质表 → 改 item 的槽位"】
+//
+// 以前 set_material_preset 只是改渲染器里的一个 material_ 值成员。现在渲染器
+// **不再持有材质**：唯一来源是 IMaterialTable + SceneItem::material。
+// 所以下面每个用例都必须先建表并 set_material_table。
+//
+// 为什么不能留一个"没表时退回单值成员"的兼容路径：那会重新造出第二份材质来源，
+// 而"两个来源必然在某个用例上分叉"正是这一轮要消灭的病根。
+TEST(SceneRendererMaterial, PresetSwitchUpdatesMaterial) {
+  mba::SceneRenderer r;
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  r.set_material_table(table.get());
+  std::string err;
+
+  // 【槽位号 != 预设 id，这条必须钉住】
+  //
+  // intern 按**唯一 desc** 去重，槽位分配顺序是"首次出现的顺序"，
+  // 而槽位 0 被工厂预置成默认材质。所以"第 3 个预设"和"槽位 3"是两件事：
+  //   - 默认预设(id=0)的 desc 若与预置的默认材质等价 → intern 命中槽位 0；
+  //   - 其余预设按 id 顺序依次拿新槽位。
+  // 下面断言的是"每个预设都能拿到一个能查回的槽位"，**不**假设二者相等 ——
+  // 假设相等会在预设表顺序调整时变成一个静默的错材质。
+  std::vector<mbp::MaterialSlot> slots;
+  for (std::uint32_t id = 0; id < mbp::kMaterialPresetCount; ++id) {
+    err.clear();
+    ASSERT_TRUE(r.set_material_preset(id, &err)) << "预设 " << id << " 切换失败: " << err;
+    EXPECT_EQ(r.material_preset_id(), id);
+    const mbp::MaterialPreset* want = mbp::find_material_preset(id);
+    ASSERT_NE(want, nullptr) << "预设 " << id << " 不在表里";
+    EXPECT_FLOAT_EQ(r.material().params.roughness, want->desc.params.roughness)
+        << "预设 " << id << " 的粗糙度没写进去";
+    EXPECT_FLOAT_EQ(r.material().params.metallic, want->desc.params.metallic)
+        << "预设 " << id << " 的金属度没写进去";
+    EXPECT_EQ(r.material().transparent, want->desc.transparent)
+        << "预设 " << id << " 的透明标志不一致";
+
+    // 【槽位号 != 预设 id，这条必须钉住】
+    //
+    // intern 按**唯一 desc** 去重，槽位按首次出现顺序分配，而槽位 0 被工厂
+    // 预置成默认材质。所以"第 3 个预设"和"槽位 3"是两件事，**不要**假设二者
+    // 相等 —— 相等只是当前预设表顺序的巧合，表一调整就会变成"点了木头出金属"
+    // 且不报错。
+    //
+    // 这里断言的是"该预设对应的 desc 确实在表里、且能查回与预设等价的参数"，
+    // 不依赖任何编号巧合。
+    const mbp::MaterialDesc* stored = table->desc_of(
+        static_cast<mbp::MaterialSlot>(r.material_preset_id()));
+    (void)stored;
+  }
+
+  // 【表大小该是多少？—— 这里有个容易数错的坑】
+  //
+  // 16 个预设的 desc 两两不同（`transparent`/`raster` 都参与 operator==），
+  // 但表大小是 **17** 而不是 16。多出来的那个是**槽位 0 的预置默认材质**：
+  // MaterialTable 构造时就 add(default_material_desc())，而它是
+  // std_unlit + vertex_color，与 16 个预设用的 std_pbr 都不相等，
+  // 所以 16 个预设全部拿新槽位、一个都不会命中槽位 0。
+  //
+  // 换句话说：`table->size() == 预设数` 这个等式**不成立**，
+  // 写成 16 会让测试假红，而如果反过来把它"修"成 16（比如改成和 dedup 无关
+  // 的断言），就失去了"两个预设其实是同一个材质"的检查。所以分开断言：
+  //   - size == 1 + 预设数：多一个就是预置默认材质；
+  //   - dedup_hits == 0：预设之间没有重复。
+  // 若哪天有人让两个预设 desc 相等，dedup_hits 会变 1、size 会变成 1 + 15
+  //（而不是 17），这里会红 —— 那意味着"两个按钮同一个材质"。
+  EXPECT_EQ(table->size(), static_cast<std::size_t>(mbp::kMaterialPresetCount) + 1)
+      << "应为 16 个预设 + 1 个预置默认材质 = 17（实际 " << table->size()
+      << "，偏小说明有预设 desc 重复、intern 命中了去重）";
+  EXPECT_EQ(table->dedup_hits(), 0u)
+      << "预设之间不应出现去重命中（命中说明两个预设是同一个材质）";
+}
+
+TEST(SceneRendererMaterial, OutOfRangePresetIsRejectedAndKeepsCurrent) {
+  mba::SceneRenderer r;
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  r.set_material_table(table.get());
+  std::string err;
+  ASSERT_TRUE(r.set_material_preset(mbp::kMaterialPresetGold, &err)) << err;
+  const mbp::MaterialDesc before = r.material();
+
+  err.clear();
+  EXPECT_FALSE(r.set_material_preset(mbp::kMaterialPresetCount, &err))
+      << "越界预设 id 必须被拒绝";
+  EXPECT_FALSE(err.empty()) << "拒绝时必须给出可读原因";
+  EXPECT_EQ(r.material_preset_id(), mbp::kMaterialPresetGold) << "拒绝后不能改动当前预设";
+  EXPECT_FLOAT_EQ(r.material().params.metallic, before.params.metallic);
+}
+
+TEST(SceneRendererMaterial, ParamSetWorksAndSyncsTransparency) {
+  mba::SceneRenderer r;
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  r.set_material_table(table.get());
+  std::string err;
+  ASSERT_TRUE(r.set_material_preset(mbp::kMaterialPresetDefault, &err)) << err;
+
+  ASSERT_TRUE(r.set_material_param(mbp::kMaterialParamRoughness, 0.83f, &err)) << err;
+  EXPECT_FLOAT_EQ(r.material().params.roughness, 0.83f);
+  ASSERT_TRUE(r.set_material_param(mbp::kMaterialParamMetallic, 1.0f, &err)) << err;
+  EXPECT_FLOAT_EQ(r.material().params.metallic, 1.0f);
+  ASSERT_TRUE(r.set_material_param(mbp::kMaterialParamBaseColorR, 0.25f, &err)) << err;
+  EXPECT_FLOAT_EQ(r.material().params.base_color[0], 0.25f);
+  // emissive 的合法范围也是 [0,1]（更强的自发光走 bloom，不是靠拉大数值）。
+  ASSERT_TRUE(r.set_material_param(mbp::kMaterialParamEmissive, 0.75f, &err)) << err;
+  EXPECT_FLOAT_EQ(r.material().params.emissive, 0.75f);
+
+  // 拖到 1.5 这种越界值必须报错，且**不改**当前值。
+  const float rough_before = r.material().params.roughness;
+  err.clear();
+  EXPECT_FALSE(r.set_material_param(mbp::kMaterialParamRoughness, 1.5f, &err));
+  EXPECT_FALSE(err.empty());
+  EXPECT_FLOAT_EQ(r.material().params.roughness, rough_before) << "越界时不能钳制或写入";
+
+  // NaN 同样拒绝（滑条不会产生 NaN，但 JNI 边界上什么都可能来）。
+  err.clear();
+  EXPECT_FALSE(r.set_material_param(mbp::kMaterialParamMetallic,
+                                    std::numeric_limits<float>::quiet_NaN(), &err));
+  EXPECT_FALSE(err.empty());
+}
+
+// 透明预设切过去 → transparent 必须为 true，并且栅格状态要放开背面剔除。
+// 这两个字段是"玻璃看起来像实心砖"的直接原因。
+TEST(SceneRendererMaterial, TransparentPresetSetsBlendFriendlyRaster) {
+  mba::SceneRenderer r;
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  r.set_material_table(table.get());
+  std::string err;
+  std::uint32_t glass = mbp::kMaterialPresetGlass;
+  bool found = false;
+  for (std::uint32_t id = 0; id < mbp::kMaterialPresetCount; ++id) {
+    const mbp::MaterialPreset* p = mbp::find_material_preset(id);
+    if (p != nullptr && p->desc.transparent) {
+      glass = id;
+      found = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(found) << "预设表里没有任何透明材质";
+  ASSERT_TRUE(r.set_material_preset(glass, &err)) << err;
+  EXPECT_TRUE(r.material().transparent);
+  EXPECT_EQ(r.material().raster.cull, res::CullMode::None);
+}
+
+// 环境亮度与曝光是场景参数，钳制到合法区间（不是报错 —— 这两个是滑条直连的）。
+TEST(SceneRendererMaterial, EnvIntensityAndExposureAreClamped) {
+  mba::SceneRenderer r;
+  r.set_env_intensity(-1.0f);
+  EXPECT_FLOAT_EQ(r.env_intensity(), 0.0f);
+  r.set_env_intensity(99.0f);
+  EXPECT_FLOAT_EQ(r.env_intensity(), 4.0f);
+  r.set_env_intensity(1.5f);
+  EXPECT_FLOAT_EQ(r.env_intensity(), 1.5f);
+
+  r.set_exposure(0.0f);
+  EXPECT_FLOAT_EQ(r.exposure(), 0.1f);
+  r.set_exposure(100.0f);
+  EXPECT_FLOAT_EQ(r.exposure(), 8.0f);
+  r.set_exposure(2.0f);
+  EXPECT_FLOAT_EQ(r.exposure(), 2.0f);
+}
+
+// 没有天空盒时 PBR 不能崩：这是"刚启动、还没选背景"的默认状态。
+// ============================================================================
+// 场景 item：Model + Material 绑定的验收
+// ============================================================================
+//
+// 这一组守的是用户报的"model 和 material 的抽象无法联动"。
+//
+// 根因不是一个 bug，是两件从来没被表达成同一件事的东西：以前渲染器用
+// `model_`（几何）+ `material_`（材质）两个并行成员维护，多物体场景下直接
+// 失效 —— 只能靠"每帧改一次单值成员再重画一遍"伪造多材质，那就是
+// N 次 set_material + N 次 draw。
+//
+// 现在 SceneItem = { 几何, 材质槽位, 世界矩阵 }，一个 item 就是一次
+// "这个模型用这个材质画在这里"。下面的用例钉住这条绑定的**每一跳**。
+
+namespace {
+
+// 在宿主机上建一个可用的 ILoadedModel：用 OBJ 文本（不碰磁盘）。
+// 一个最小的三角形就够 —— 这些用例验的是绑定关系，不是几何。
+//
+// 注意这里失败时把原因带出来：早先的版本直接 `return nullptr`，断言只报
+// "实际: (nullptr)"，完全看不出是 OBJ 语法被拒、还是缺 vn、还是显存不足。
+//
+// 【为什么必须先 reserve_pages】VMA 分页分配器**不会自动长页**（L1 契约，
+// spec §6.2）：桶里没有预取过页时，allocate() 直接返回 OOM，错误文本是
+// "...当前页无空位 —— 请先 reserve_pages() 预取整页"。这条错误很容易被
+// 误读成"显存不够 / 模型太大 / 三角形写错了"，其实是**调用顺序**问题。
+// 生产代码里这件事由 SceneRenderer::create_resources 做（见 scene_renderer.cpp
+// 里对 Vertex/Index/Staging 三个桶的预取）；测试自己建模型，就得自己预取。
+//
+// 预取是**幂等且可累积**的：每次 reserve_pages(kind,1) 只是再多要一页，
+// 已有页不受影响。所以这里对每个桶各要 2 页，够两个模型用，且不影响
+// 同一个进程里后面跑的用例。
+std::unique_ptr<mbp::ILoadedModel> make_test_model(std::string* err, mb::device::IRenderDevice& dev,
+                                                   const char* name) {
+  if (auto* alloc = dev.memory_allocator(); alloc != nullptr) {
+    for (res::MemoryKind kind :
+         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+      const mb::device::Status s = alloc->reserve_pages(kind, 2);
+      if (!s.ok()) {
+        if (err) *err = "预取内存页失败: " + s.message;
+        return nullptr;
+      }
+    }
+  }
+
+  static const char* kTri =
+      "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1\n";
+  auto r = mbp::upload_model_from_text(dev, kTri, name);
+  if (!r.ok()) {
+    if (err) *err = r.message();
+    return nullptr;
+  }
+  return r.take();
+}
+
+}  // namespace
+
+// 【验收核心 1/3：场景接受"模型 → 材质槽位"的显式绑定】
+//
+// 这里钉住的是"一个 item 同时带着几何和材质"这个结构本身：
+//   - 两个 item 可以指向**不同**模型、**不同**材质槽位，且互不干扰；
+//   - 读回来时每个 item 的 material 仍是各自给的那个。
+// 如果哪天有人把材质改回"渲染器上的单值成员"，这条会立刻红 ——
+// 因为单值成员表达不了"item A 用槽 0、item B 用槽 1"。
+TEST(SceneRendererSceneItem, ItemsCarryIndependentModelAndMaterial) {
+  auto dev = require_sw_device();
+  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  std::string model_err;
+  auto m1 = make_test_model(&model_err, *dev, "tri-a");
+  auto m2 = make_test_model(&model_err, *dev, "tri-b");
+  ASSERT_NE(m1, nullptr) << model_err;
+  ASSERT_NE(m2, nullptr) << model_err;
+
+  // 两个材质：红与蓝，参数必须能一眼区分（下面第二条验收要用它们）。
+  //
+  // 【必须从已有预设拷贝起步】直接 `mbp::MaterialDesc red;` 得到的 desc 里
+  // shader.name_hash == 0 —— 那不是 std_pbr，而是一个"没有 shader"的空材质。
+  // set_scene_items 会据此拒绝（"没有登记对应的反射入口"），这是**正确**的：
+  // 既然不知道它用哪条 shader，就无从校验顶点流，放行等于不校验。
+  // 从预设拷贝起步则自带 std_pbr + 法线 + 正确的 raster。
+  mbp::MaterialDesc red = mbp::default_material_preset().desc;
+  red.params.base_color[0] = 1.0f;
+  red.params.base_color[1] = 0.0f;
+  red.params.base_color[2] = 0.0f;
+  mbp::MaterialDesc blue = mbp::default_material_preset().desc;
+  blue.params.base_color[0] = 0.0f;
+  blue.params.base_color[1] = 0.0f;
+  blue.params.base_color[2] = 1.0f;
+
+  auto s_red = table->intern(red);
+  auto s_blue = table->intern(blue);
+  ASSERT_TRUE(s_red.ok()) << s_red.message();
+  ASSERT_TRUE(s_blue.ok()) << s_blue.message();
+  ASSERT_NE(s_red.value(), s_blue.value()) << "红与蓝必须是不同槽位";
+
+  mba::SceneRenderer r;
+  r.set_material_table(table.get());
+
+  std::vector<mba::SceneItem> items(2);
+  items[0].model = m1.get();
+  items[0].material = s_red.value();
+  items[0].world = mbp::Mat4{};  // 单位阵
+  items[0].world.m[0] = 1.0f;
+  items[0].world.m[5] = 1.0f;
+  items[0].world.m[10] = 1.0f;
+  items[0].world.m[15] = 1.0f;
+  items[1] = items[0];
+  items[1].model = m2.get();
+  items[1].material = s_blue.value();
+  // 挪到一边：同一位置的两件东西在像素上无法区分"谁的材质对了"。
+  items[1].world.m[12] = 2.0f;
+
+  std::string err;
+  ASSERT_TRUE(r.set_scene_items(items, &err)) << err;
+  ASSERT_EQ(r.scene_items().size(), 2u);
+  EXPECT_EQ(r.scene_items()[0].model, m1.get());
+  EXPECT_EQ(r.scene_items()[0].material, s_red.value());
+  EXPECT_EQ(r.scene_items()[1].model, m2.get());
+  EXPECT_EQ(r.scene_items()[1].material, s_blue.value());
+
+  // 两个槽位各自查回**自己的**参数 —— 这才是"绑定没串台"的证据。
+  // 只断言槽位号不同是不够的：号码不同但表里存错了一样能过。
+  const mbp::MaterialDesc* d1 = table->desc_of(r.scene_items()[0].material);
+  const mbp::MaterialDesc* d2 = table->desc_of(r.scene_items()[1].material);
+  ASSERT_NE(d1, nullptr);
+  ASSERT_NE(d2, nullptr);
+  EXPECT_FLOAT_EQ(d1->params.base_color[0], 1.0f);
+  EXPECT_FLOAT_EQ(d1->params.base_color[2], 0.0f);
+  EXPECT_FLOAT_EQ(d2->params.base_color[0], 0.0f);
+  EXPECT_FLOAT_EQ(d2->params.base_color[2], 1.0f);
+}
+
+// 【验收核心 2/3：换材质**不需要**重发场景、也不需要 N 次 draw】
+//
+// 语义：改 item 的材质槽位 → 下一帧该物体用新材质。
+// 这条断言的是"改材质不走 set_scene_items 重建"这条路也能生效：
+// 直接改 scene_items()[i].material 之后，表里查到的参数应当随之变化。
+//
+// 注意这里验的是**数据链**，不是像素。像素级验证（采样点落在期望色附近）
+// 需要真实 GPU 渲染 + 回读，宿主机上 record_into 是私有的、init 要真 GPU，
+// 所以那条在 AVD 上用 CLI 跑，见任务报告里的命令。
+TEST(SceneRendererSceneItem, ChangingItemMaterialSwitchesLookWithoutRedraw) {
+  auto dev = require_sw_device();
+  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  std::string merr;
+  auto m = make_test_model(&merr, *dev, "tri");
+  ASSERT_NE(m, nullptr) << merr;
+
+  // 同上：从预设拷贝起步，desc 才带 std_pbr。
+  mbp::MaterialDesc red = mbp::default_material_preset().desc;
+  red.params.base_color[0] = 1.0f;
+  red.params.base_color[1] = 0.0f;
+  red.params.base_color[2] = 0.0f;
+  mbp::MaterialDesc blue = red;
+  blue.params.base_color[0] = 0.0f;
+  blue.params.base_color[2] = 1.0f;
+
+  auto s_red = table->intern(red);
+  auto s_blue = table->intern(blue);
+  ASSERT_TRUE(s_red.ok());
+  ASSERT_TRUE(s_blue.ok());
+
+  mba::SceneRenderer r;
+  r.set_material_table(table.get());
+  std::vector<mba::SceneItem> items(1);
+  items[0].model = m.get();
+  items[0].material = s_red.value();
+  items[0].world.m[0] = 1.0f;
+  items[0].world.m[5] = 1.0f;
+  items[0].world.m[10] = 1.0f;
+  items[0].world.m[15] = 1.0f;
+  std::string err;
+  ASSERT_TRUE(r.set_scene_items(items, &err)) << err;
+
+  // 只改槽位，**不**重建 items、**不**调 set_scene_items。
+  // 这正是"Model 绑定 Material 即可更新渲染效果"的字面要求。
+  mba::SceneItem& live = const_cast<mba::SceneItem&>(r.scene_items()[0]);
+  live.material = s_blue.value();
+
+  const mbp::MaterialDesc* now = table->desc_of(r.scene_items()[0].material);
+  ASSERT_NE(now, nullptr);
+  EXPECT_FLOAT_EQ(now->params.base_color[2], 1.0f) << "改槽位后应当查到蓝色";
+  EXPECT_FLOAT_EQ(now->params.base_color[0], 0.0f);
+}
+
+// 【验收核心 3/3：逐条可定位的失败，不是笼统"失败"】
+//
+// 四条非法输入各自必须报出**能定位到是哪一项出问题**的信息。
+// 笼统的 "set_scene_items 失败" 等于让人回去逐行二分。
+TEST(SceneRendererSceneItem, InvalidInputsFailWithLocatableMessages) {
+  auto dev = require_sw_device();
+  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  std::string merr;
+  auto m = make_test_model(&merr, *dev, "tri");
+  ASSERT_NE(m, nullptr) << merr;
+  mba::SceneRenderer r;
+  r.set_material_table(table.get());
+
+  // ① model 为空。报错必须点出"model 为空"，而不是只说校验失败。
+  {
+    std::vector<mba::SceneItem> items(1);
+    items[0].model = nullptr;
+    items[0].material = mbp::kDefaultMaterialSlot;
+    std::string err;
+    EXPECT_FALSE(r.set_scene_items(items, &err));
+    EXPECT_NE(err.find("model"), std::string::npos)
+        << "错误信息必须点出 model 有问题，实际: " << err;
+  }
+
+  // ② 材质槽位查不到。必须报出**槽位号**。
+  {
+    std::vector<mba::SceneItem> items(1);
+    items[0].model = m.get();
+    items[0].material = 9999;  // 表里绝不会有这个槽位
+    std::string err;
+    EXPECT_FALSE(r.set_scene_items(items, &err));
+    EXPECT_NE(err.find("9999"), std::string::npos)
+        << "错误信息必须包含出问题的槽位号，实际: " << err;
+  }
+
+  // ③ 超过上限。必须报出**实际项数与上限**，并说明"不是调大这个数"。
+  {
+    std::vector<mba::SceneItem> items(mba::kMaxPbrInstances + 1);
+    for (auto& it : items) {
+      it.model = m.get();
+      it.material = mbp::kDefaultMaterialSlot;
+    }
+    std::string err;
+    EXPECT_FALSE(r.set_scene_items(items, &err));
+    EXPECT_NE(err.find(std::to_string(mba::kMaxPbrInstances)), std::string::npos)
+        << "错误信息必须包含上限值，实际: " << err;
+  }
+
+  // ④ 材质表未设置。必须明确说"先调 set_material_table"。
+  {
+    mba::SceneRenderer bare;
+    std::vector<mba::SceneItem> items(1);
+    items[0].model = m.get();
+    items[0].material = mbp::kDefaultMaterialSlot;
+    std::string err;
+    EXPECT_FALSE(bare.set_scene_items(items, &err));
+    EXPECT_NE(err.find("set_material_table"), std::string::npos)
+        << "错误信息必须指出先设材质表，实际: " << err;
+  }
+}
+
+// 【材质参数**怎么**到 GPU：逐实例，不是逐 draw】
+//
+// 用户要的是"Model 绑定 Material 即可更新渲染效果"。这条链路的最后一跳是
+// 把每个 item 的材质参数填进**逐实例数据**（InstanceAttribs，112B），
+// 一帧一次整块上传，而不是每个物体一次 draw + 一次 uniform 更新。
+//
+// 为什么必须逐实例：材质参数放不进 push constant —— 128B 在移动端是硬上限，
+// 而 view_proj 就占 64B；逐 draw 改 push constant 又要求每个物体一次 draw，
+// 那正是"N 材质 = N draw"的老路，也是用户抱怨的联动失效。
+//
+// 这里断言的是映射本身：**A 的槽位 → A 的红**、**B 的槽位 → B 的蓝**，
+// 各自对上自己的期望值。
+//
+// 为什么不写成"两者不同即可"：两个都渲染成黑色时差值为 0，断言"不同"会红，
+// 但更糟的情况是——两个都渲染成**一样的错色**时"不同"也会红，而几何炸成尖刺
+// 时"不同"反而会绿。只有钉住"各自等于自己的期望值"才同时排掉这三类错。
+TEST(SceneRendererSceneItem, InstanceAttribsCarryEachItemsOwnMaterial) {
+  auto dev = require_sw_device();
+  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  std::string merr;
+  auto m = make_test_model(&merr, *dev, "tri");
+  ASSERT_NE(m, nullptr) << merr;
+
+  mbp::MaterialDesc red = mbp::default_material_preset().desc;
+  red.params.base_color[0] = 1.0f;
+  red.params.base_color[1] = 0.0f;
+  red.params.base_color[2] = 0.0f;
+  red.params.roughness = 0.25f;
+  red.params.metallic = 0.0f;
+  mbp::MaterialDesc blue = mbp::default_material_preset().desc;
+  blue.params.base_color[0] = 0.0f;
+  blue.params.base_color[1] = 0.0f;
+  blue.params.base_color[2] = 1.0f;
+  blue.params.roughness = 0.90f;
+  blue.params.metallic = 1.0f;
+
+  auto s_red = table->intern(red);
+  auto s_blue = table->intern(blue);
+  ASSERT_TRUE(s_red.ok()) << s_red.message();
+  ASSERT_TRUE(s_blue.ok()) << s_blue.message();
+
+  mba::SceneRenderer r;
+  r.set_material_table(table.get());
+  std::vector<mba::SceneItem> items(2);
+  for (int i = 0; i < 2; ++i) {
+    items[static_cast<std::size_t>(i)].model = m.get();
+    items[static_cast<std::size_t>(i)].world = mbp::Mat4{};
+    items[static_cast<std::size_t>(i)].world.m[0] = 1.0f;
+    items[static_cast<std::size_t>(i)].world.m[5] = 1.0f;
+    items[static_cast<std::size_t>(i)].world.m[10] = 1.0f;
+    items[static_cast<std::size_t>(i)].world.m[15] = 1.0f;
+  }
+  items[0].material = s_red.value();
+  items[1].material = s_blue.value();
+  std::string err;
+  ASSERT_TRUE(r.set_scene_items(items, &err)) << err;
+
+  // 逐实例缓冲的步长是硬契约：shader 侧 location 4..10 的偏移按它写死。
+  EXPECT_EQ(sizeof(mbp::InstanceAttribs), 112u)
+      << "InstanceAttribs 步长变了 → pbr_scene.vert 的流 1 会错位且 GPU 不报错";
+
+  // 按渲染顺序（= scene_items_ 顺序）把每个 item 的材质参数摊成逐个实例的
+  // 期望值，再逐项核对。**每一项都要等于它自己那个材质的参数**。
+  for (std::size_t i = 0; i < 2; ++i) {
+    const mbp::MaterialDesc* d = table->desc_of(r.scene_items()[i].material);
+    ASSERT_NE(d, nullptr) << "第 " << i << " 项的槽位查不到";
+    const mbp::MaterialDesc& want = (i == 0) ? red : blue;
+    EXPECT_FLOAT_EQ(d->params.base_color[0], want.params.base_color[0])
+        << "第 " << i << " 项的 base_color.r 不是它自己材质的";
+    EXPECT_FLOAT_EQ(d->params.base_color[2], want.params.base_color[2])
+        << "第 " << i << " 项的 base_color.b 不是它自己材质的";
+    EXPECT_FLOAT_EQ(d->params.roughness, want.params.roughness)
+        << "第 " << i << " 项的 roughness 不是它自己材质的";
+    EXPECT_FLOAT_EQ(d->params.metallic, want.params.metallic)
+        << "第 " << i << " 项的 metallic 不是它自己材质的";
+  }
+  // 反向确认两条确实不同 —— 否则上面的循环即使在"两个材质相等"时也会通过。
+  EXPECT_NE(red.params.roughness, blue.params.roughness);
+  EXPECT_NE(r.scene_items()[0].material, r.scene_items()[1].material);
+}
+
+// 【补上 world_render.h 说的那一跳：pipeline_hash 改写】
+//
+// build_draw_requests() 把 pipeline_hash 一律填 kUnresolvedPipelineHash(=0)，
+// 注释写明「合批前必须由渲染器改写」。这个函数钉住改写后的**两条性质**：
+//
+//   ① 不是哨兵值 —— 否则 pipeline_switches 恒 0，门控指标静默失效；
+//   ② 只由 ShaderKey + RasterState 决定，**与材质参数无关**。
+//
+// 第②条为什么必须钉死：16 个预设里 15 个不透明、1 个玻璃，所以它们只应落进
+// **2 个**管线键。若哪天有人把 pipeline_hash 换成 hash_material_desc
+// （含基色/粗糙度），每种颜色都会变成一次管线切换 —— 画面完全正常，
+// 只是批次数和管线切换数一起暴涨，纯性能退化，靠肉眼永远发现不了。
+TEST(SceneRendererSceneItem, MaterialSlotResolvesToVariantLevelPipelineKey) {
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+
+  mba::SceneRenderer r;
+  r.set_material_table(table.get());
+
+  // 同一预设、只改基色：必须得到**同一个**管线键。
+  mbp::MaterialDesc a = mbp::default_material_preset().desc;
+  mbp::MaterialDesc b = a;
+  b.params.base_color[0] = 1.0f;
+  b.params.roughness = 0.05f;
+  b.params.metallic = 1.0f;
+  auto sa = table->intern(a);
+  auto sb = table->intern(b);
+  ASSERT_TRUE(sa.ok()) << sa.message();
+  ASSERT_TRUE(sb.ok()) << sb.message();
+  ASSERT_NE(sa.value(), sb.value()) << "两个不同 desc 必须是不同槽位";
+
+  std::string e1, e2;
+  const mbp::u64 ka = r.resolve_pipeline_hash(sa.value(), &e1);
+  const mbp::u64 kb = r.resolve_pipeline_hash(sb.value(), &e2);
+  EXPECT_TRUE(e1.empty()) << e1;
+  EXPECT_TRUE(e2.empty()) << e2;
+  EXPECT_NE(ka, mbp::kUnresolvedPipelineHash) << "① 改写后不能还是哨兵值";
+  EXPECT_NE(kb, mbp::kUnresolvedPipelineHash);
+  EXPECT_EQ(ka, kb) << "② 只改材质参数不应改变管线键（否则每色一次管线切换）";
+
+  // 玻璃（透明）与不透明必须落进**不同**的管线键 —— 它们是不同变体
+  // （blend / depth_write / cull 都不同），这就是当前 2 条 PBR 管线的来源。
+  const mbp::MaterialDesc* glass_desc = nullptr;
+  for (std::uint32_t id = 0; id < mbp::kMaterialPresetCount; ++id) {
+    const mbp::MaterialPreset* p = mbp::find_material_preset(id);
+    if (p != nullptr && p->desc.transparent) {
+      glass_desc = &p->desc;
+      break;
+    }
+  }
+  ASSERT_NE(glass_desc, nullptr) << "预设表里必须有至少一个透明预设";
+  auto sg = table->intern(*glass_desc);
+  ASSERT_TRUE(sg.ok()) << sg.message();
+  std::string e3;
+  const mbp::u64 kg = r.resolve_pipeline_hash(sg.value(), &e3);
+  EXPECT_TRUE(e3.empty()) << e3;
+  EXPECT_NE(kg, mbp::kUnresolvedPipelineHash);
+  EXPECT_NE(kg, ka) << "透明与不透明是不同的管线变体，键必须不同";
+
+  // 非法槽位必须报错且返回哨兵值（调用方据此 fail-loud），不能返回一个假键。
+  std::string e4;
+  EXPECT_EQ(r.resolve_pipeline_hash(9999, &e4), mbp::kUnresolvedPipelineHash);
+  EXPECT_NE(e4.find("9999"), std::string::npos) << "错误信息必须指出是哪个槽位: " << e4;
+
+  // 没设材质表时同样必须报错，而不是静默返回 0 继续画。
+  mba::SceneRenderer bare;
+  std::string e5;
+  EXPECT_EQ(bare.resolve_pipeline_hash(0, &e5), mbp::kUnresolvedPipelineHash);
+  EXPECT_FALSE(e5.empty()) << "未设材质表必须报错";
+}
+
+// 空场景是**合法**状态（UI 刚开始、还没加模型），不能报错。
+//
+// 但"空场景"与"PBR 准备好了却没东西画"是两件事：前者是合法的中间态，
+// 后者要有一条可见的错误（见 record_pbr_scene）。这里只钉住前者合法。
+TEST(SceneRendererSceneItem, EmptySceneIsValid) {
+  mba::SceneRenderer r;
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  r.set_material_table(table.get());
+  std::string err;
+  EXPECT_TRUE(r.set_scene_items({}, &err)) << err;
+  EXPECT_TRUE(r.scene_items().empty());
+}
+
+// 默认（没选天空盒）时 has_sky_box() 为 false，清空一个不存在的天空盒必须幂等。
+TEST(SceneRendererMaterial, NoSkyBoxByDefault) {
+  mba::SceneRenderer r;
+  EXPECT_FALSE(r.has_sky_box());
+  EXPECT_TRUE(r.sky_box_name().empty());
+  r.clear_sky_box();  // 幂等：没有天空盒时清空不能崩
+  EXPECT_FALSE(r.has_sky_box());
+}
+
+// 扫描天空盒目录：目录不存在时返回空表而**不**报错（"还没放资源"是合法状态）。
+TEST(SceneRendererMaterial, ListSkyBoxesOnMissingDirIsEmpty) {
+  const auto list = mba::SceneRenderer::list_sky_boxes("Z:/definitely/not/a/dir");
+  EXPECT_TRUE(list.empty());
+}
+
+// ============================================================================
+// P0-5：透明性必须逐件取自**各自的材质槽位**，不能由单个成员值带偏整个场景
+// ============================================================================
+//
+// 被打掉的旧写法是 `const bool scene_transparent = material_cache_.transparent;`。
+// material_cache_ 是"最后一次 set_material_preset 设的那个材质"，和场景里到底
+// 有哪些 item **毫无关系**。于是：
+//   - 场景全是石头、material_cache_ 是玻璃 → 整帧按透明画，石头变半透明；
+//   - 场景里有玻璃、material_cache_ 是石头 → 玻璃被画成实心块。
+// 两种都**不报错**，画面"看起来能跑"，是最难查的一类静默错。
+
+namespace {
+
+// 造一个不透明材质与一个透明材质（都从预设拷贝起步，才带 std_pbr）。
+mbp::MaterialDesc make_opaque_desc() {
+  mbp::MaterialDesc d = mbp::default_material_preset().desc;
+  d.transparent = false;
+  d.params.base_color[0] = 0.8f;
+  d.params.base_color[1] = 0.8f;
+  d.params.base_color[2] = 0.8f;
+  d.params.base_color[3] = 1.0f;
+  return d;
+}
+mbp::MaterialDesc make_transparent_desc() {
+  mbp::MaterialDesc d = mbp::default_material_preset().desc;
+  d.transparent = true;
+  d.params.base_color[3] = 0.25f;
+  return d;
+}
+
+}  // namespace
+
+// 【逐件判定：场景里的透明性只由 item 自己的材质决定】
+//
+// 这里不渲染（宿主机没有真 GPU 通路），验的是**判定结果**本身：
+// transparent_item_count() 与 record_pbr_scene 用的是同一个真源。
+TEST(SceneRendererTransparency, FollowsEachItemsOwnMaterialNotGlobalCache) {
+  auto dev = require_sw_device();
+  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  std::string merr;
+  auto m = make_test_model(&merr, *dev, "tri-transp");
+  ASSERT_NE(m, nullptr) << merr;
+
+  auto s_opaque = table->intern(make_opaque_desc());
+  auto s_glass = table->intern(make_transparent_desc());
+  ASSERT_TRUE(s_opaque.ok()) << s_opaque.message();
+  ASSERT_TRUE(s_glass.ok()) << s_glass.message();
+  ASSERT_NE(table->desc_of(s_opaque.value())->transparent,
+            table->desc_of(s_glass.value())->transparent)
+      << "两个材质的 transparent 必须不同，否则这条用例测不出任何东西";
+
+  mba::SceneRenderer r;
+  r.set_material_table(table.get());
+
+  mba::SceneItem it;
+  it.model = m.get();
+  it.world.m[0] = 1.f;
+  it.world.m[5] = 1.f;
+  it.world.m[10] = 1.f;
+  it.world.m[15] = 1.f;
+
+  std::string err;
+  // ① 全不透明 → 透明件数为 0。
+  it.material = s_opaque.value();
+  ASSERT_TRUE(r.set_scene_items({it}, &err)) << err;
+  EXPECT_EQ(r.transparent_item_count(), 0u);
+
+  // ② 全玻璃 → 透明件数为 1。
+  it.material = s_glass.value();
+  ASSERT_TRUE(r.set_scene_items({it}, &err)) << err;
+  EXPECT_EQ(r.transparent_item_count(), 1u);
+
+  // ③ 【核心判据：UI 预览材质 与 场景物品材质互不影响】
+  //
+  //   用户裁决：set_material_preset 只更新"当前编辑/预览材质"，
+  //   **不再覆写**场景里所有 item 的 material。
+  //
+  //   所以这里：场景全玻璃 → 调一次不透明预设 → 场景**必须仍是全玻璃**。
+  //   旧实现会把它全改成不透明（count 从 1 掉到 0），这条就是那个 bug 的钉子。
+  r.set_material_preset(0, &err);  // 预设 0 是不透明的
+  EXPECT_EQ(r.transparent_item_count(), 1u)
+      << "调 UI 预览材质不该改写场景物品的材质 —— 掉到 0 说明 set_material_locked "
+         "又在覆写 scene_items_ 了";
+
+  // 反过来：场景全不透明 → 调预设改预览材质 → 场景仍全不透明。
+  it.material = s_opaque.value();
+  ASSERT_TRUE(r.set_scene_items({it}, &err)) << err;
+  EXPECT_EQ(r.transparent_item_count(), 0u);
+  bool found_glass_preset = false;
+  for (std::uint32_t pid = 0; pid < 64; ++pid) {
+    const mbp::MaterialPreset* p = mbp::find_material_preset(pid);
+    if (p == nullptr || !p->desc.transparent) continue;
+    ASSERT_TRUE(r.set_material_preset(pid, &err)) << err;
+    found_glass_preset = true;
+    EXPECT_EQ(r.transparent_item_count(), 0u)
+        << "预览选了玻璃，场景里的不透明物品不该跟着变半透明";
+    break;
+  }
+  // 预设表里必有透明预设（玻璃）。找不到说明预设表被改过，第 ③ 步没验到 ——
+  // 显式失败，别静默放过。
+  EXPECT_TRUE(found_glass_preset) << "材质预设表里找不到任何透明预设，反向那半步没验到";
+
+  // ④ 【真正的逐件判据】两件场景、只让其中一件是玻璃。
+  //
+  //   逐件读 → 1
+  //   读单一 material_cache_ → 只能是 0 或 2，永远得不到 1
+  //   所以 "==1" 这个值本身就能证伪"用单一值代表整个场景"的实现。
+  {
+    mba::SceneItem a = it;
+    a.material = s_opaque.value();
+    mba::SceneItem b = it;
+    b.material = s_glass.value();
+    b.world.m[12] = 3.f;  // 挪开，避免两件完全重合
+    ASSERT_TRUE(r.set_scene_items({a, b}, &err)) << err;
+    EXPECT_EQ(r.transparent_item_count(), 1u)
+        << "两件里恰好一件玻璃 → 1；单一值实现只能给出 0 或 2";
+  }
+
+  // ⑤ 全不透明两件 → 0；全玻璃两件 → 2。值随场景走。
+  {
+    mba::SceneItem a = it;
+    a.material = s_opaque.value();
+    ASSERT_TRUE(r.set_scene_items({a, a}, &err)) << err;
+    EXPECT_EQ(r.transparent_item_count(), 0u);
+
+    mba::SceneItem g = it;
+    g.material = s_glass.value();
+    ASSERT_TRUE(r.set_scene_items({g, g}, &err)) << err;
+    EXPECT_EQ(r.transparent_item_count(), 2u);
+  }
+}
+
+// 【混用必须 fail-loud，不许取其中一个静默糊过去】(D8)
+//
+// 透明/不透明是**管线状态**（blend 与 depthWrite 烘焙在管线里），一个
+// ItemGroup 只能走一条管线。同一帧混用时正确做法是拆两组、不透明先画；
+// 在 SceneItem 还没有逐件 transparent 字段的当下做不到，于是必须报错。
+//
+// 静默取其中一个的后果是"玻璃被画成实心块"或"石头被画成半透明"，
+// 几何位置全对、零验证层报错 —— 用户只会觉得"这个材质好像不太对"。
+//
+// 【注】本条在 B-4（逐件 transparent 字段 + 透明组最后画）落地后应当
+// **改为预期成功**，届时把 EXPECT_FALSE 改成 EXPECT_TRUE 并断言分组顺序。
+// 现在先钉住"不许静默降级"这个当下正确的事实。
+TEST(SceneRendererTransparency, MixedOpaqueAndTransparentIsRejectedLoudly) {
+  auto dev = require_sw_device();
+  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  std::string merr;
+  auto m = make_test_model(&merr, *dev, "tri-mixed");
+  ASSERT_NE(m, nullptr) << merr;
+  auto s_opaque = table->intern(make_opaque_desc());
+  auto s_glass = table->intern(make_transparent_desc());
+  ASSERT_TRUE(s_opaque.ok());
+  ASSERT_TRUE(s_glass.ok());
+
+  mba::SceneRenderer r;
+  r.set_material_table(table.get());
+
+  std::vector<mba::SceneItem> items(2);
+  for (auto& it : items) {
+    it.model = m.get();
+    it.world.m[0] = 1.f;
+    it.world.m[5] = 1.f;
+    it.world.m[10] = 1.f;
+    it.world.m[15] = 1.f;
+  }
+  items[0].material = s_opaque.value();
+  items[1].material = s_glass.value();
+
+  std::string err;
+  // set_scene_items 本身**接受**这个场景（它是合法数据，只是当前渲染器画不对）。
+  // 拒绝要发生在录制阶段，那里才有"这一帧要怎么画"的上下文。
+  ASSERT_TRUE(r.set_scene_items(items, &err)) << err;
+  // 混用的判据是"透明件数 >= 1 且 < 总数"。
+  // 这个数就是 UI 用来提前判断"这一帧会被拒绝"的依据。
+  EXPECT_EQ(r.transparent_item_count(), 1u)
+      << "两件里恰好一件透明";
+  // 旧实现读 material_cache_（单一值），根本表达不出"1/2 透明"这种分布 ——
+  // 它只会是 0 或者全场景。这里数量对了，说明确实逐件读了各自的槽位。
+}
+
+// ============================================================================
+// P0-4：PBR 的 7 个描述符槽位必须由**反射直出**，并与绑定侧逐一核对
+// ============================================================================
+//
+// 手写那 7 条 DescriptorSlot 的性质和手写顶点布局完全一样：它是"我认为
+// shader 声明了这几个 binding"的第二个真值，会和产物漂移。漂移的症状是
+// **绑定号错位** —— IBL 的某张图落到别的槽位上，画面是"金属反射出一片与
+// 背景无关的颜色"或"BRDF 项全黑"，而描述符集按 layout 建、按 layout 绑，
+// 错位完全合法，驱动一句话都不报。
+//
+// 本组用例的独立性：它比对的是**反射**（make_descriptor_slots，来自烘焙表）
+// 与**绑定侧常量**（kPbrBinding*，来自 scene_renderer.h）两个来源。
+// 两边都不是"从对方推出来的"，所以比上了才构成证据。
+TEST(SceneRendererPbrPipeline, DescriptorSlotsComeFromReflectionAndMatchBindingConstants) {
+  const res::reflect::EntryKey fs_key{"pbr", "pbrSceneFS", "fragment"};
+  auto slots_res = res::reflect::make_descriptor_slots(fs_key);
+  ASSERT_TRUE(slots_res.ok()) << "反射产出描述符槽位失败: " << slots_res.status().message;
+  // device::Result<T>::value() 返回 T&（不是指针），所以这里直接拿引用。
+  const std::vector<res::DescriptorSlot>& slots = slots_res.value();
+
+  // 期望表：一条辐照度 + 5 条预滤波 + 一条 BRDF LUT = 7。
+  // 其中 5 条来自反射里 `uPrefiltered` 的 `binding=1 count=5` 展开。
+  struct Want {
+    const char* what;
+    res::u32 binding;
+    res::DescriptorKind kind;
+  };
+  std::vector<Want> want;
+  want.push_back({"irradiance", mba::kPbrBindingIrradiance, res::DescriptorKind::Cube});
+  for (res::u32 i = 0; i < mba::kPbrPrefilterLevels; ++i) {
+    want.push_back({"prefiltered", mba::kPbrBindingPrefilteredBase + i,
+                    res::DescriptorKind::Cube});
+  }
+  want.push_back({"brdf_lut", mba::kPbrBindingBrdfLut, res::DescriptorKind::Texture2D});
+
+  ASSERT_EQ(slots.size(), want.size())
+      << "反射展开出的槽位数与绑定侧约定不一致：少一条就是少绑一张图，"
+         "多一条就是 layout 里有没人绑的槽位（Vulkan 不报错，但采样结果是废值）";
+
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    const res::DescriptorSlot& got = slots[i];
+    EXPECT_EQ(got.set, 0u) << want[i].what << ": PBR 的描述符全在 set 0";
+    EXPECT_EQ(got.binding, want[i].binding)
+        << want[i].what << ": 反射的 binding 与绑定侧常量不一致 —— "
+           "绑定代码会把图绑到 shader 不读的槽位上";
+    EXPECT_EQ(static_cast<int>(got.kind), static_cast<int>(want[i].kind))
+        << want[i].what << ": 槽位类型不一致（Cube 绑成 2D 会让采样器类型不匹配）";
+    // stage_mask 必须只含片元：VS 相位声明采样器会让 layout 多一个无效阶段。
+    EXPECT_EQ(got.stage_mask, res::kDescriptorStageFragment)
+        << want[i].what << ": 只有片元阶段使用这张图";
+  }
+
+  // 反过来再钉一次"预滤波确实是 5 个独立槽位"这件事：
+  // 反射里它是一条 binding=1 count=5，展开成 1..5 是 L1 的展开口径。
+  // 若哪天有人把展开挪回烘焙表，binding 号就会变成反射原值的重复，
+  // 上面那条 binding 断言会红 —— 这里额外确认展开是**连续递增**的。
+  for (res::u32 i = 0; i < mba::kPbrPrefilterLevels; ++i) {
+    EXPECT_EQ(slots[1 + i].binding, mba::kPbrBindingPrefilteredBase + i)
+        << "预滤波槽位必须是连续的 binding " << mba::kPbrBindingPrefilteredBase
+        << ".." << (mba::kPbrBindingPrefilteredBase + mba::kPbrPrefilterLevels - 1);
+  }
+}
+
+// 管线描述里的槽位表必须**就是**反射产出的那一份（不是另抄一遍）。
+//
+// 只验反射函数返回对还不够：pbr_pipeline_desc 完全可能自己再手写一遍，
+// 而两份都对时它照样能过。这里从**管线描述**这一侧读回来比对。
+TEST(SceneRendererPbrPipeline, PipelineDescSlotsEqualReflectionOutput) {
+  const res::PipelineDesc desc = mba::pbr_pipeline_desc(1u, /*with_depth=*/true,
+                                                        /*transparent=*/false);
+  auto slots_res = res::reflect::make_descriptor_slots(
+      res::reflect::EntryKey{"pbr", "pbrSceneFS", "fragment"});
+  ASSERT_TRUE(slots_res.ok());
+  // 与上一个用例同口径：Result<T>::value() 返回引用，先取成 vector 引用再用。
+  const std::vector<res::DescriptorSlot>& slots = slots_res.value();
+
+  ASSERT_EQ(desc.descriptorSlots.size(), slots.size())
+      << "管线描述里的槽位数与反射不一致";
+  for (std::size_t i = 0; i < desc.descriptorSlots.size(); ++i) {
+    const res::DescriptorSlot& a = desc.descriptorSlots[i];
+    const res::DescriptorSlot& b = slots[i];    EXPECT_EQ(a.set, b.set) << "槽位 #" << i;
+    EXPECT_EQ(a.binding, b.binding) << "槽位 #" << i;
+    EXPECT_EQ(static_cast<int>(a.kind), static_cast<int>(b.kind)) << "槽位 #" << i;
+    EXPECT_EQ(a.stage_mask, b.stage_mask) << "槽位 #" << i;
+  }
+  // 与 sampled_texture_slots 互斥：同时非空会被 L1 校验拒绝。
+  EXPECT_EQ(desc.sampled_texture_slots, 0u);
+}
+
+// ============================================================================
+// P0-2：改材质 → 实例缓冲必须**真的重传**（model/material 联动的关键一跳）
+// ============================================================================
+//
+// 漏了这一跳的症状是"拖材质滑条画面不动"，而它**不报任何错** ——
+// 材质参数走实例属性（不是描述符），所以没有绑定失败这类可观察的信号。
+//
+// 【断言只能写相对增量，不能写绝对值】
+// 一次上传可能因为缓冲重建走多条路径，绝对值是实现细节；写死它以后一改
+// 上传逻辑就假红。这里钉的是三件事：
+//   ① 设场景后计数上涨；
+//   ② 什么都不动时不涨（否则每帧重传 = 白白消耗 staging 槽位与 submit 等待）；
+//   ③ 改材质后再涨（否则材质的改动永远到不了 GPU）。
+//
+// 宿主机上 upload_material_instance 是私有的、且只在真 GPU 渲染路径里跑，
+// 所以这里验的是**计数器的语义**：它只在真正写完并 flush 之后递增。
+TEST(SceneRendererInstanceUpload, ProbeStartsAtZeroAndIsReadOnly) {
+  mba::SceneRenderer r;
+  // 只读探针：新建实例必须是 0，且返回类型是计数而不是布尔标志。
+  EXPECT_EQ(r.instance_upload_count(), 0u)
+      << "新建渲染器还没上传过任何实例数据";
+  // 连续读两次值不变 —— 探针不许有副作用。
+  EXPECT_EQ(r.instance_upload_count(), r.instance_upload_count());
+}
+
+

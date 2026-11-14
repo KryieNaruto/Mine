@@ -31,6 +31,7 @@
 #include "magicblocks/resources/buffer.h"
 #include "magicblocks/resources/command.h"
 #include "magicblocks/resources/pipeline.h"
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
 
 namespace dev = magicblocks::device;
@@ -217,7 +218,8 @@ res::PipelineDesc cube_pipeline_desc() {
   pos.format = res::VertexFormat::Float3;
   pos.offset = offsetof(Vertex, px);
 
-  // location 1:法线。L1 校验要求 location 连续,不能跳号。
+  // location 1:法线。0..2 是 cubeVS 顶点流的反射产物（L1 只要求 location
+  // 不重复，不要求连续）。
   res::VertexAttribute nrm{};
   nrm.location = 1;
   nrm.binding = 0;
@@ -237,13 +239,15 @@ res::PipelineDesc cube_pipeline_desc() {
 
   res::ShaderModule vs;
   vs.stage = res::ShaderStage::Vertex;
-  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeVert);
-  vs.size_bytes = magicblocks::shaders::kCubeVertSize;
+  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeVS);
+  vs.size_bytes = magicblocks::shaders::kCubeVSSize;
+  vs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kCubeVS");
 
   res::ShaderModule fs;
   fs.stage = res::ShaderStage::Fragment;
-  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeFrag);
-  fs.size_bytes = magicblocks::shaders::kCubeFragSize;
+  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeFS);
+  fs.size_bytes = magicblocks::shaders::kCubeFSSize;
+  fs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kCubeFS");
 
   desc.stages.push_back(vs);
   desc.stages.push_back(fs);
@@ -438,7 +442,7 @@ class CubeRenderer {
     // stage_mask 的位与 VkShaderStageFlagBits 对齐:Vertex=0x1,Fragment=0x10。
     constexpr dev::u32 kStageVertex = 0x1u;
     constexpr dev::u32 kStageFragment = 0x10u;
-    if (auto s = cmd->push_constants(kStageVertex | kStageFragment, 0, sizeof(pc), &pc); !s.ok()) {
+    if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
       *err = "push_constants 失败: " + s.message;
       return false;
     }

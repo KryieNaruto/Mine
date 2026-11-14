@@ -37,6 +37,7 @@
 #include "magicblocks/primitives/mesh.h"
 #include "magicblocks/primitives/painter.h"
 #include "magicblocks/resources/pipeline.h"
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 
 namespace mbp = magicblocks::primitives;
 namespace mbres = ::magicblocks::resources;
@@ -145,59 +146,74 @@ inline mbp::InstanceAttribs flat_cube_instance() {
 // 与 src/l3_cli/main.cpp 的 scene_pipeline_desc() 逐字段一致（布局、光照、混合、深度）。
 // 复制而来而不是复用：l3_cli 是**可执行程序**的内部函数，测试不能反依赖它。
 // 两处一旦分叉，表现是"测试绿了、CLI 出图不对"，所以下面每个偏移都按 batch.h 写死。
+// 取一条管线里各阶段 push 块尺寸的最大者。
+//
+// 为什么要"最大者"：Vulkan 的 push constant range 是**按管线**声明的，
+// 一个 offset 区间同时作用于它覆盖的所有阶段；而反射给出的 push 契约是**按入口**
+// 的（l3SceneVS=128 / l3SceneFS=0 这种合法）。取最大值是这个模型下唯一正确的选择。
+// 具体实现复用产品侧同一份 reflect::max_push_constant_bytes —— 测试自己再写一遍
+// 就等于造第二个真值，而"两个真值漂移"正是这次事故的病根。
+inline u32 max_push_constant_bytes(const mbres::PipelineDesc& d) {
+  auto push = mbres::reflect::max_push_constant_bytes(d.stages.data(),
+                                                      static_cast<u32>(d.stages.size()));
+  if (!push.ok()) {
+    std::fprintf(stderr, "[msaa] 反射算不出 push constant 尺寸: %s\n",
+                 push.status().message.c_str());
+    std::abort();
+  }
+  return push.value();
+}
+
+
 inline mbres::PipelineDesc l3_scene_pipeline_desc(u32 samples, const unsigned char* vs,
                                                       std::size_t vs_size,
                                                       const unsigned char* fs,
                                                       std::size_t fs_size,
                                                       bool cull_back = true) {
   namespace res = ::magicblocks::resources;
+  // 入口名从反射表按 symbol 反查（symbol 同时决定了字节码与入口名，天然同源）。
+  // 传裸指针+大小的 helper 拿不到 symbol，只能在**本文件内**按已知的 shader 认定：
+  // 这个 helper 只服务 l3_scene 那一对，写死 symbol 是安全的；换成别的 shader
+  // 必须同时改这里，而改名会立刻在反射表里查不到 → 建管线 fail-loud。
+  const char* vs_symbol = "kL3SceneVS";
+  const char* fs_symbol = "kL3SceneFS";
   mbres::PipelineDesc d;
-  {
-    mbres::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::Vertex);
-    vb.instanced = false;
-    d.vertexLayout.bindings.push_back(vb);
+  // 顶点布局必须由**反射**给出，不能手写 location / offset。
+  //
+  // 事故记录：这里曾经手写 attr(0..3) + attr(4..10)，把逐实例流的起点写死在
+  // location 4。Slang 的多参数顶点入口会按「累计基准 + 声明值」重排 location，
+  // l3SceneVS 实际落在 0..3 与 8..14（中间 4..7 是重排留下的空档），于是
+  // 手写的 4..10 让驱动把 inBaseColor 塞进 inModel0 的位置，模型矩阵读到颜色，
+  // 顶点全部投影到屏幕外 —— 而 Vulkan 校验层一声不响，只在 vkCreateGraphicsPipelines
+  // 上打了 16 条 "not consumed by vertex shader"。现在按入口三元组取契约，
+  // location / offset / format / stride 全部来自工具反射的 SPIR-V。
+  //
+  // 注意三元组的 entry 要的是 OpEntryPoint 名（"l3SceneVS"），不是 C++ 数组名
+  // （"kL3SceneVS"）；两者靠 entry_point_name_for_symbol 转换，别手搓去掉 k。
+  const char* vs_entry = mbres::reflect::entry_point_name_for_symbol(vs_symbol);
+  if (vs_entry == nullptr) {
+    std::fprintf(stderr, "[msaa] 反射表里查不到 symbol %s 的入口名\n", vs_symbol);
+    std::abort();
   }
-  {
-    mbres::VertexInputBinding vb;
-    vb.binding = 1;
-    vb.stride = sizeof(mbp::InstanceAttribs);
-    vb.instanced = true;
-    d.vertexLayout.bindings.push_back(vb);
+  auto lo = mbres::reflect::make_vertex_layout(
+      mbres::reflect::EntryKey{"scene", vs_entry, "vertex"});
+  if (!lo.ok()) {
+    std::fprintf(stderr, "[msaa] make_vertex_layout 失败: %s\n", lo.message().c_str());
+    std::abort();
   }
-  auto attr = [&d](u32 loc, u32 b, mbres::VertexFormat f, u32 off) {
-    mbres::VertexAttribute a;
-    a.location = loc;
-    a.binding = b;
-    a.format = f;
-    a.offset = off;
-    d.vertexLayout.attributes.push_back(a);
-  };
-  attr(0, 0, mbres::VertexFormat::Float3, 0);
-  attr(1, 0, mbres::VertexFormat::Float3, 16);
-  attr(2, 0, mbres::VertexFormat::UByte4Norm, 32);
-  attr(3, 0, mbres::VertexFormat::Float2, 36);
-  constexpr u32 kOffModel = 0;
-  constexpr u32 kOffBaseColor = 64;
-  constexpr u32 kOffEmissive = 80;
-  attr(4, 1, mbres::VertexFormat::Float4, kOffModel + 0);
-  attr(5, 1, mbres::VertexFormat::Float4, kOffModel + 16);
-  attr(6, 1, mbres::VertexFormat::Float4, kOffModel + 32);
-  attr(7, 1, mbres::VertexFormat::Float4, kOffModel + 48);
-  attr(8, 1, mbres::VertexFormat::Float4, kOffBaseColor);
-  attr(9, 1, mbres::VertexFormat::Float4, kOffEmissive);
-  attr(10, 1, mbres::VertexFormat::Float4, 96);
+  d.vertexLayout = lo.value();
 
   mbres::ShaderModule v;
   v.stage = mbres::ShaderStage::Vertex;
   v.spirv = vs;
   v.size_bytes = vs_size;
+  v.entry_point = mbres::reflect::entry_point_name_for_symbol(vs_symbol);
   d.stages.push_back(v);
   mbres::ShaderModule f;
   f.stage = mbres::ShaderStage::Fragment;
   f.spirv = fs;
   f.size_bytes = fs_size;
+  f.entry_point = mbres::reflect::entry_point_name_for_symbol(fs_symbol);
   d.stages.push_back(f);
 
   d.blend.enabled = true;
@@ -211,7 +227,13 @@ inline mbres::PipelineDesc l3_scene_pipeline_desc(u32 samples, const unsigned ch
   d.raster.cull = cull_back ? mbres::CullMode::Back : mbres::CullMode::None;
   d.samples = samples > 1 ? samples : 1u;
   d.primitive = mbres::PrimitiveType::TriangleList;
-  d.push_constant_bytes = 128;  // view_proj(64) + normal_matrix(64)
+  // push 尺寸必须来自反射，不能手写：管线布局只允许**一份** push range，它要同时
+  // 覆盖该管线所有阶段的 push 块，而各入口声明的块大小可以不同（见 CONVENTIONS
+  // 第四节：入口级契约）。所以取各阶段反射尺寸的**最大者**，与 l3_cli /
+  // block_render / stack_render 里的 scene_pipeline_desc 保持同一口径。
+  // 规则 I 落地后 l3SceneFS 的 push 块归零（原先是顶点索引增量），
+  // 取最大值会自动跟着变，不会像写死 128 那样静默错值。
+  d.push_constant_bytes = max_push_constant_bytes(d);
   return d;
 }
 
@@ -250,11 +272,15 @@ inline mbres::PipelineDesc stroke_ribbon_pipeline_desc(u32 samples, const unsign
   v.stage = mbres::ShaderStage::Vertex;
   v.spirv = vs;
   v.size_bytes = vs_size;
+  // 本 helper 只服务 stroke_ribbon 那一对 shader，symbol 写死是安全的；
+  // 换 shader 忘改会在反射表里查不到 → build_graphics fail-loud。
+  v.entry_point = mbres::reflect::entry_point_name_for_symbol("kStrokeRibbonVS");
   d.stages.push_back(v);
   mbres::ShaderModule f;
   f.stage = mbres::ShaderStage::Fragment;
   f.spirv = fs;
   f.size_bytes = fs_size;
+  f.entry_point = mbres::reflect::entry_point_name_for_symbol("kStrokeRibbonFS");
   d.stages.push_back(f);
 
   d.blend.enabled = true;
@@ -267,7 +293,7 @@ inline mbres::PipelineDesc stroke_ribbon_pipeline_desc(u32 samples, const unsign
   d.raster.cull = mbres::CullMode::None;
   d.samples = samples > 1 ? samples : 1u;
   d.primitive = mbres::PrimitiveType::TriangleList;
-  d.push_constant_bytes = 16;  // viewport_size(8) + pad(8)
+  d.push_constant_bytes = max_push_constant_bytes(d);  // strokeRibbon: 16B = viewport_size(8) + pad(8)
   return d;
 }
 
@@ -276,7 +302,9 @@ inline mbres::PipelineDesc stroke_ribbon_pipeline_desc(u32 samples, const unsign
 inline mbres::PipelineDesc solid_ndc_pipeline_desc(u32 samples, const unsigned char* vs,
                                                        std::size_t vs_size,
                                                        const unsigned char* fs,
-                                                       std::size_t fs_size) {
+                                                       std::size_t fs_size,
+                                                       mbres::Format color_format =
+                                                           mbres::Format::RGBA8_UNORM) {
   namespace res = ::magicblocks::resources;
   mbres::PipelineDesc d;
   {
@@ -298,11 +326,14 @@ inline mbres::PipelineDesc solid_ndc_pipeline_desc(u32 samples, const unsigned c
   v.stage = mbres::ShaderStage::Vertex;
   v.spirv = vs;
   v.size_bytes = vs_size;
+  // 本 helper 只服务 pixel_regression 那一对 shader（几何按顶点属性现算的全屏图元）。
+  v.entry_point = mbres::reflect::entry_point_name_for_symbol("kPixelRegressionVS");
   d.stages.push_back(v);
   mbres::ShaderModule f;
   f.stage = mbres::ShaderStage::Fragment;
   f.spirv = fs;
   f.size_bytes = fs_size;
+  f.entry_point = mbres::reflect::entry_point_name_for_symbol("kPixelRegressionFS");
   d.stages.push_back(f);
   d.blend.enabled = false;
   d.depth.depthTest = false;
@@ -310,7 +341,19 @@ inline mbres::PipelineDesc solid_ndc_pipeline_desc(u32 samples, const unsigned c
   d.raster.cull = mbres::CullMode::None;
   d.samples = samples > 1 ? samples : 1u;
   d.primitive = mbres::PrimitiveType::TriangleList;
-  d.push_constant_bytes = 0;
+  // pixel_regression 这一对入口没有 push 块（顶点的 NDC 全部来自顶点属性），
+  // 但仍然按反射取值而不是写死 0：口径一致，且哪天块变了会自己跟上。
+  d.push_constant_bytes = max_push_constant_bytes(d);
+  // 颜色附件格式必须与**实际要画进去的那张图**逐位一致。
+  //
+  // 漏掉这一项时 d.attachment.color_format 停在默认的 RGBA8_UNORM，而交换链
+  // 在多数 Windows 驱动上给的是 BGRA8_UNORM，于是验证层每次 vkCmdDraw 都报：
+  //   "pColorAttachments[0].format (VK_FORMAT_B8G8R8A8_UNORM) !=
+  //    pAttachments[0].format (VK_FORMAT_R8G8B8A8_UNORM)"
+  //   VUID-vkCmdDraw-renderPass-02684
+  // 这类错误**不产生断言失败**（图仍然画得出来，只是通道顺序反了），所以
+  // 用例会 PASSED 却每帧带 ERROR —— 必须由 vk-ERROR == 0 的门控兜住。
+  d.attachment.color_format = color_format;
   return d;
 }
 

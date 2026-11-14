@@ -78,6 +78,31 @@ class ISwapchain {
 
   // 把当前 image 呈现到显示端。
   virtual ImageStatus present_current() = 0;
+
+  // 把"已 acquire 但**没有提交任何命令**"的当前 image 还给显示端。
+  //
+  // 为什么需要这个:acquire 拿到的 presentable image 只有 present 过才会回到
+  // BufferQueue。如果调用方在 acquire 之后因为录制失败直接返回,这张图就被永久
+  // 吞掉;攒够 N 张(N = swapchain image 数)之后 acquire 永远超时,画面冻死,
+  // 而且唯一可见的错误变成了"acquire 超时"——真正的原因被它盖住。
+  //
+  // 与 present_current 的区别:**不等 render_finished 信号量**。那条路径的前提是
+  // "本帧 submit 过、信号量会被 signal";没 submit 时去等它就是永久阻塞。
+  //
+  // 默认实现返回 Unsupported(不是所有实现都需要它):调用方据此知道
+  // "这个后端没有归还能力",不要把它当成功。
+  virtual ImageStatus present_without_submit() { return ImageStatus::Unsupported; }
+
+  // 本帧 acquire 到的是**第几张**图(0..image_count)。
+  //
+  // 存在的唯一理由:判断"屏幕上的内容还是不是我上次画的那份"。交换链有 N 张图,
+  // 跳过整屏 clear 时那个"上一帧内容"是**按图分别保存**的 —— 用单一份记录去比,
+  // 会把 0 号图的状态套到 2 号图上,得到"画面没变"的错误结论,于是 2 号图残留
+  // 两帧前的内容显示出来。
+  //
+  // 不知道(单图后端/实现不追踪索引)就返回 0:所有帧都落到同一个槽里,
+  // 语义退化成"只记一份",仍然正确,只是少一点优化机会。
+  virtual std::uint32_t current_image_key() const { return 0; }
 };
 
 }  // namespace magicblocks::device

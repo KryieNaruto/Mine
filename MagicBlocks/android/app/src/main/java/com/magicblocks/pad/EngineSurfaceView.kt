@@ -1,6 +1,7 @@
 package com.magicblocks.pad
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.Context
 import android.util.Log
 import android.view.Choreographer
@@ -114,6 +115,8 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     private var windowCpuPct = -1f
     /** 本窗口 GPU 占用百分比；-1 表示读不到（Mali 非 root 常见）。 */
     private var windowGpuPct = -1
+    /** 本窗口 GPU 帧耗时(ms)中位数；<0 表示读不到。 */
+    private var windowGpuMs = -1f
 
     /** 引擎侧一次采样的性能快照，供 Compose 状态栏展示。 */
     data class PerfSnapshot(
@@ -126,6 +129,15 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         val cpuPct: Float = -1f,
         /** GPU 占用百分比；-1 表示该机型读不到（Mali 非 root 常见）。 */
         val gpuPct: Int = -1,
+        /**
+         * GPU 端每帧耗时(ms)中位数；<0 表示读不到。
+         *
+         * 这个值来自 `dumpsys gfxinfo <pkg>` 的 GPU HISTOGRAM，**不是**占用率：
+         * Mali/MTK 上 `/sys/class/devfreq` 下的 mali 目录对 app uid 是 Permission denied，
+         * 所以"占用率"没有可靠来源；但帧耗时是系统侧计的真实数字，反而更直接
+         * —— 它和执行时间一起说明瓶颈在 GPU 还是 CPU。
+         */
+        val gpuMs: Float = -1f,
     )
 
     private var perf = PerfSnapshot(0f, 0f, 0f, 0f, 1)
@@ -242,6 +254,14 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         Log.i(MbRenderer.TAG, "surfaceChanged ${width}x$height")
+        // 首次 surfaceCreated 之后系统**总是**紧跟一次 surfaceChanged（同样的尺寸）。
+        // 那时交换链刚建好、渲染线程刚起，再走一遍 detach/attach 纯属白折腾 ——
+        // 而且正是这个窗口最容易撞上"旧线程还在 present、新线程已经起来"的竞态。
+        // 尺寸没变就直接返回。
+        if (width == surfaceWidth && height == surfaceHeight && renderThread != null) {
+            Log.i(MbRenderer.TAG, "surfaceChanged：尺寸未变，跳过重建")
+            return
+        }
         surfaceWidth = width
         surfaceHeight = height
         // 尺寸变了要重建交换链。
@@ -252,6 +272,13 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         // 以及 acquire 一直超时（BufferQueue 里的图迟迟不 present）。
         // stopRenderLoop() 会 join，保证 swapchain 换掉的过程中没有人碰它。
         stopRenderLoop()
+        // 线程没停干净（见 stopRenderThread 的注释）→ **不能** detach：
+        // detach 会销毁交换链，而旧线程还可能在 present 它，那就是 use-after-free。
+        // 宁可这一帧尺寸不对，也不要崩。
+        if (renderThread != null) {
+            Log.e(MbRenderer.TAG, "surfaceChanged：渲染线程未退出，跳过本次 detach/attach")
+            return
+        }
         session.detachSurface()
         attach(holder)
     }
@@ -280,7 +307,24 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         // 这里**不能**在主线程同步画第一帧 —— 首帧最慢（要建管线/MS 图），
         // 同步画会让启动瞬间卡一下甚至触发 ANR。
         startRenderLoop()
+
+        // 引擎已经就绪 → 通知 UI 把材质/天空盒的真值读回去。
+        //
+        // 【为什么要延后一拍】这些读接口要拿 SceneRenderer::mutex_，而第一帧
+        // 正在同一个线程上录命令、提交、present（冷启动时这一帧可能几十毫秒，
+        // 且 present 还要等 BufferQueue 的 fence）。在 attach 里**同步**调回调
+        // 会让主线程在渲染线程刚起步的瞬间去抢同一把锁，把首帧卡在中间。
+        // post 到下一轮消息队列即可：那时首帧已经走了，UI 也照样在首屏看到真值。
+        post { onEngineAttached?.invoke() }
     }
+
+    /**
+     * 引擎 attach 完成（设备 + 交换链 + 管线都建好）时回调。
+     *
+     * 在**主线程**调用，紧跟在 startRenderLoop() 之后 —— 此时 handle 有效，
+     * 所有读接口都能拿到真值。UI 在这里 refreshMaterialFromEngine()。
+     */
+    var onEngineAttached: (() -> Unit)? = null
 
     // ── CPU / GPU 占用采样 ──────────────────────────────────────────────
     //
@@ -339,6 +383,125 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         return -1
     }
 
+    /**
+     * 读 GPU 端每帧耗时(ms) 的中位数，读不到返回 -1。
+     *
+     * 数据源：`dumpsys gfxinfo <pkg>` 里的 `GPU HISTOGRAM: 1ms=N 2ms=N ...`。
+     * 为什么不读占用率：Mali/MTK 的 `/sys/class/devfreq` 下 mali 目录对 app uid
+     * 一律 Permission denied（本站实测），编个假百分比比不显示更糟。
+     * 帧耗时是系统侧真实统计，正好拿来和 CPU 侧帧耗对比，判瓶颈更直接。
+     *
+     * 开销：dumpsys 大约 10~30ms，所以只在结算窗口（1 秒一次）调，放在渲染线程上
+     * 可接受 —— 不放在每帧路径上。
+     */
+    /**
+     * 读 GPU 端每帧耗时(ms) 的中位数，读不到返回 -1。
+     *
+     * 数据源：`ActivityManager.getGfxInfo()` 里的 `GPU HISTOGRAM`。
+     * 为什么不用 `dumpsys gfxinfo` 子进程：本站实测 app uid 执行
+     * `/system/bin/dumpsys gfxinfo <pkg>` 会返回 "Can't find service: gfxinfo"
+     * （shell 服务对非 shell uid 不可见），所以走公开 API 拿同一份数据。
+     *
+     * 为什么不读占用率：Mali/MTK 的 `/sys/class/devfreq` 下 mali 目录对 app uid
+     * 一律 Permission denied，编个假百分比比不显示更糟。帧耗时是系统侧真实
+     * 统计，正好和 CPU 侧帧耗对比，判瓶颈更直接。
+     *
+     * 开销：binder 往返几毫秒，只在结算窗口（1 秒一次）调用，不在每帧路径上。
+     */
+    private fun readGpuFrameMs(): Float {
+        // 两条路都试，谁通用谁：
+        //   1) ActivityManager.getGfxInfo（@hide，AOSP 有，但本 ROM 把它剥掉了）；
+        //   2) 直接执行 `dumpsys gfxinfo <pkg>`（走 shell 域以外的 app 进程 fork）。
+        // 都失败就返回 -1，由调用方显示 n/a —— 绝不编数字。
+        return readGpuFrameMsViaManager().takeIf { it >= 0f }
+            ?: readGpuFrameMsViaDumpsys()
+    }
+
+    private fun readGpuFrameMsViaManager(): Float {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return -1f
+            val cls = ActivityManager::class.java
+            val invoked: Any? = try {
+                cls.getMethod("getGfxInfo", String::class.java, Int::class.javaPrimitiveType)
+                    .invoke(am, context.packageName, 0)
+            } catch (_: NoSuchMethodException) {
+                cls.getMethod("getGfxInfo", String::class.java).invoke(am, context.packageName)
+            }
+            val info = invoked ?: return -1f
+            val buf = info.javaClass.getField("buffer").get(info) as? String ?: return -1f
+            parseGpuHistogramMs(buf)
+        } catch (_: Throwable) {
+            -1f
+        }
+    }
+
+    private fun readGpuFrameMsViaDumpsys(): Float {
+        return try {
+            val pb = ProcessBuilder("/system/bin/dumpsys", "gfxinfo", context.packageName)
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader().use { it.readText() }
+            proc.waitFor()
+            val v = parseGpuHistogramMs(out)
+            if (v < 0f) {
+                logGpuProbeOnce(
+                    "dumpsys 里没有 GPU HISTOGRAM（输出 ${out.length} 字节）：" +
+                        out.lines().firstOrNull { it.isNotBlank() }.orEmpty().take(120)
+                )
+            }
+            v
+        } catch (e: Throwable) {
+            logGpuProbeOnce("dumpsys 执行失败 ${e.javaClass.simpleName}: ${e.message}")
+            -1f
+        }
+    }
+
+    /** GPU 指标探测只在失败时打一次日志，避免每秒刷屏。 */
+    private var gpuProbeLogged = false
+    private fun logGpuProbeOnce(why: String) {
+        if (gpuProbeLogged) return
+        gpuProbeLogged = true
+        // 这两条路都失败是**该机型的常态**，不是 bug：MTK/Mali 的 devfreq 节点对
+        // app uid Permission denied，gfxinfo 服务在 app uid 下不可见（实测
+        // "Can't find service: gfxinfo"）。如实说明，UI 上就显示 n/a。
+        Log.i(MbRenderer.TAG, "GPU 指标本机不可得（将显示 n/a）: $why")
+    }
+
+    private fun parseGpuHistogramMs(text: String): Float {
+        // 真实输出形如（会折行，所以只取 "GPU HISTOGRAM:" 之后的那一段）：
+        //   GPU HISTOGRAM: 1ms=0 2ms=0 3ms=0 4ms=1 5ms=1 ... 4950ms=0
+        // 注意 `HISTOGRAM:`（无 GPU 前缀）是渲染线程直方图，必须排除。
+        val start = text.indexOf("GPU HISTOGRAM:")
+        if (start < 0) return -1f
+        val seg = text.substring(start + "GPU HISTOGRAM:".length)
+        // 桶表一直延续到下一个非 "NNNms=N" 的 token 为止，这样不会被后续行污染。
+        val buckets = ArrayList<Pair<Int, Int>>(64)
+        for (tok in seg.split(' ', '\n', '\r', '\t')) {
+            val t = tok.trim()
+            if (t.isEmpty()) continue
+            val eq = t.indexOf("ms=")
+            if (eq <= 0) {
+                // 已经读到桶表以外的内容就停（如 "50th gpu percentile: 9ms"）。
+                if (buckets.isNotEmpty()) break else continue
+            }
+            val ms = t.substring(0, eq).toIntOrNull() ?: break
+            val n = t.substring(eq + 3).toIntOrNull() ?: break
+            buckets.add(ms to n)
+        }
+        if (buckets.isEmpty()) return -1f
+        val total = buckets.sumOf { it.second }
+        if (total <= 0) return -1f
+        // 中位数：累计到超过一半的那个桶的**上界**（桶是 [ms-1, ms)）。
+        val half = total / 2
+        var acc = 0
+        for ((ms, n) in buckets) {
+            acc += n
+            if (acc > half) return ms.toFloat()
+        }
+        return buckets.last().first.toFloat()
+    }
+
     private fun renderOnce(): Long {
         // 只在**渲染线程**上调用（见 renderLoopBody）。
         // 计时包住 session.render()：这段时间 = 录制 + 提交 + 等 GPU 完成 + present，
@@ -388,6 +551,8 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             windowCpuPct = cpuPct
             val gpuPct = readGpuUtilisation()
             windowGpuPct = gpuPct
+            val gpuMs = readGpuFrameMs()
+            windowGpuMs = gpuMs
             val failRate = if (frameCount + renderFailCount > 0) {
                 renderFailCount * 100f / (frameCount + renderFailCount)
             } else {
@@ -401,6 +566,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                 msaa = session.msaaSamples(),
                 cpuPct = cpuPct,
                 gpuPct = gpuPct,
+                gpuMs = gpuMs,
             )
             // ── t21 帧率权威判据（每秒一条）──
             //
@@ -422,6 +588,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                     "ms_max=${"%.1f".format(perf.frameMsMax)} msaa=${perf.msaa} " +
                     "cpu=${if (cpuPct >= 0) "%.0f".format(cpuPct) else "n/a"}%" +
                     (if (gpuPct >= 0) " gpu=$gpuPct%" else " gpu=n/a") +
+                    (if (gpuMs >= 0f) " gpu_ms=${"%.1f".format(gpuMs)}" else " gpu_ms=n/a") +
                     " status=${session.status()}"
             )
             frameCount = 0
@@ -1110,15 +1277,36 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     private fun stopRenderThread() {
         val t = renderThread ?: return
-        renderLoopRunning = false      // 先关灯，循环下一拍自行退出
-        renderThread = null
+        // 先关灯：循环下一拍检查到就会退出。
+        renderLoopRunning = false
         // 等它真正退出：detach surface 之前必须保证没人还在用 swapchain，
         // 否则会在渲染线程里对已销毁的 swapchain 取图（use-after-free）。
+        //
+        // 【2026-11-12 修复 · present 段错误】原来的写法是 join(2000) 超时也照样
+        // 把 renderThread 置 null，然后 attach() 里 startRenderThread() 又起一个
+        // **新**线程。于是旧线程还卡在 QueuePresentKHR（等 BufferQueue 的 fence，
+        // 冷启动 + MSAA4 + 2160x1440 时能超过 2 秒）继续用旧 swapchain，
+        // 新线程同时用新 swapchain —— 表现为 attach 后两帧内 SIGSEGV
+        // （崩溃栈顶端是 libui.so Fence::waitForever，看起来像系统 bug，其实是这里）。
+        //
+        // 现在：join 不上就**不**起新线程，把控制权交回去，让调用方知道"没停干净"。
+        var joined = false
         try {
-            t.join(2000)
+            t.join(5000)
+            joined = !t.isAlive
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
+        if (!joined) {
+            // 线程还在跑：保留引用，绝不置 null —— 否则下一轮 startRenderThread()
+            // 会再起一个线程，两个线程同时 present 同一个 surface。
+            Log.e(
+                MbRenderer.TAG,
+                "渲染线程 5s 内未退出（可能卡在 present），跳过本次重建以免双线程抢 swapchain"
+            )
+            return
+        }
+        renderThread = null
     }
 
     private fun renderLoopBody() {
@@ -1232,8 +1420,14 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
      * 为什么笔和相机必须互斥：涂鸦模式下单指是落笔，绝不能同时旋转相机 ——
      * 否则画一笔画面就转一下，"画在哪挤出就在哪"这个前提直接没了。
      * 双指仍然留给相机（缩放/平移），这样用户还能把画布摆到顺手的位置。
+     *
+     * 3D 检视态是唯一的例外：那时画笔已经失效，单指就该拿去转视角，
+     * 否则用户进了 3D 却完全动不了相机（字面上"检视"不了）。这时整条手势
+     * 原样交回相机逻辑 —— 和"不处于涂鸦模式"走的是同一条路径。
      */
     private fun handleSketchTouch(ev: MotionEvent): Boolean {
+        // 3D 检视态：不碰画笔，全部交回相机。放在最前面，避免任何一笔被喂进文档。
+        if (sketchInspect) return false
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 sketchActivePointer = ev.getPointerId(0)
@@ -1311,6 +1505,29 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         return ok
     }
 
+    /**
+     * 进出 3D 检视态：进 3D 后画笔失效，触摸只用于转视角 / 缩放。
+     *
+     * 与 [sketchPushStrokes] 一起构成"2D 画 → 3D 看"的两段式：先推笔迹，
+     * 再进检视态，顺序不能反（反了的话推笔迹之前的触摸已经被挡掉，虽然
+     * 结果一样，但语义上说不通）。
+     */
+    fun sketchSetInspect(on: Boolean): Boolean {
+        val ok = session.sketchSetInspect(on)
+        sketchInspect = on
+        requestRender()
+        return ok
+    }
+
+    /**
+     * 是否处于 3D 检视态（引擎里画笔已失效）。
+     *
+     * 这个标志决定单指的去向：2D 是落笔，3D 是转视角。**引擎侧必须也有同一道闸**
+     * （SceneRenderer::set_sketch_inspect）—— 两层都要有，因为触摸在这里就能被拦
+     * 下来，而引擎那道闸是"就算有别的路径送进来也不会落笔"的兜底。
+     */
+    private var sketchInspect = false
+
     fun dispose() {
         stopMotion()
         stopRenderLoop()
@@ -1333,6 +1550,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         // 与 surfaceChanged 同一条理由：detach 前必须先把渲染线程停干净，
         // 否则它会在这段窗口里对着空 swapchain 出帧。
         stopRenderLoop()
+        if (renderThread != null) {
+            Log.e(MbRenderer.TAG, "applyMsaa：渲染线程未退出，跳过本次重建")
+            return msaaEffective
+        }
         session.detachSurface()
         attach(holder)
         return msaaEffective
@@ -1358,6 +1579,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         renderScale = scale.coerceIn(MIN_RENDER_SCALE, 1f)
         val holder = this.holder ?: return renderScale
         stopRenderLoop()
+        if (renderThread != null) {
+            Log.e(MbRenderer.TAG, "applyRenderScale：渲染线程未退出，跳过本次重建")
+            return renderScale
+        }
         session.detachSurface()
         attach(holder)
         return renderScale
@@ -1383,6 +1608,56 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     /** 当前请求的缩放比。 */
     fun requestedRenderScale(): Float = renderScale
+
+    // ------------------------------------------------------------ 材质 / 天空盒
+    //
+    // 这一组都**不重建交换链**：材质参数是每帧刷新的实例数据，
+    // 天空盒只换贴图与管线（管线的附件形状没变）。所以全部直接转发，
+    // 调用后下一帧就生效，不需要 detach/attach 那一套时序。
+
+    /** 内置材质预设表（静态数据，无需 attach 就能拿）。 */
+    fun materialPresets(): List<MaterialPresetInfo> = session.materialPresets()
+
+    /** 切预设。false = 拒绝，调用方要把选中态回滚。 */
+    fun applyMaterialPreset(presetId: Int): Boolean = session.setMaterialPreset(presetId)
+
+    /** 改一个材质参数。false = 值非法（引擎侧没写入）。 */
+    fun applyMaterialParam(param: Int, value: Float): Boolean =
+        session.setMaterialParam(param, value)
+
+    /** 当前材质参数（7 个，顺序同 [MaterialParam]）。 */
+    fun materialParams(): FloatArray = session.materialParams()
+
+    fun currentMaterialPresetId(): Int = session.materialPresetId()
+
+    fun currentMaterialTransparent(): Boolean = session.materialTransparent()
+
+    /** 环境亮度（0..4，内部钳制）。 */
+    fun applyEnvIntensity(v: Float) {
+        session.setEnvIntensity(v)
+    }
+
+    fun currentEnvIntensity(): Float = session.envIntensity()
+
+    /** 曝光（0.1..8，内部钳制）。 */
+    fun applyExposure(v: Float) {
+        session.setExposure(v)
+    }
+
+    fun currentExposure(): Float = session.exposure()
+
+    /** 候选天空盒名。目录不存在 → 空表。 */
+    fun skyBoxNames(cubeMapDir: String): List<String> = session.skyBoxes(cubeMapDir)
+
+    /** 设天空盒。false = 失败且原天空盒保持不变。 */
+    fun applySkyBox(cubeMapDir: String, baseName: String): Boolean =
+        session.setSkyBox(cubeMapDir, baseName)
+
+    fun clearSkyBox() {
+        session.clearSkyBox()
+    }
+
+    fun currentSkyBoxName(): String = session.skyBoxName()
 
     /** 当前交换链的像素尺寸（已按缩放比取整），例如 "1944x1296"。 */
     fun renderSizeText(): String {

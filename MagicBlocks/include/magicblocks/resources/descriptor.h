@@ -1,0 +1,136 @@
+// MagicBlocks SDK —— L1 **按管线形状声明的采样纹理槽**(R4 的受限扩展)
+//
+// ============================================================================
+// 为什么要加这一层(先读这段,不要另起一套)
+// ============================================================================
+//
+// L1 的既有裁定是 R4 / X1:纹理采样走**一条管线建 1 个描述符集、固定 set=0、
+// binding = slot、最多 1 个 image-sampler**(见 resources/pipeline.h 的
+// PipelineDesc::sampled_texture_slots 与 ICommandList::bind_sampled_texture)。
+// 那条通路只表达得了一种纹理 —— 天空盒(samplerCube)正好够,但
+//
+//   PBR + 天空盒 + IBL(漫反射辐照度 + 镜面预滤波 + BRDF LUT)
+//
+// 一次就要 **1 个立方体 + 2 张 2D 纹理 + 1 张 2D 查找表**,共 4 张。用 x1 那套
+// 只能绑 1 张,其余 3 张无处可放;而把贴图塞进 push constant 更不可能(移动端
+// 128 字节,连一个 mat4 + vec4 都紧)。
+//
+// 于是本文件把"管线需要哪些采样纹理"从**一个数字**提升成**一张槽位表**:
+//
+//   DescriptorSlot { binding, kind(Cube/Texture2D), stage(bits) }
+//
+// 与 pipeline.h 的 x1 通路是**严格增量**关系,不是替代:
+//   - 没有声明 `descriptorSlots` 的管线 → 行为与今天逐字节相同
+//     (descriptor_set_count() 仍按 sampled_texture_slots 给 0 或 1,
+//      既有 5 张 golden 与全部既有用例不受影响);
+//   - 声明了的管线 → **恰好 1 个**描述符集(set=0),binding 取表里的值。
+//     **不做** bindless / 多集 / 动态数组 / 更新后绑定(裁定见下)。
+//
+// 三条硬约束(与 X1 同源,只是从"1 张"放宽到"1 个集合里的几项"):
+//   1. 仍然**只有 1 个** descriptor set layout(set=0);
+//   2. 每个 binding 只放 **1 个** COMBINED_IMAGE_SAMPLER(不做数组/不做动态下标);
+//   3. 采样器与纹理**一起绑定**(bind_sampled_texture_at),不做"采样器表"。
+//
+// ============================================================================
+// 与 x1(`sampled_texture_slots`)的互斥规则
+// ============================================================================
+//
+//   sampled_texture_slots == 0 且 descriptorSlots 为空  → 不建描述符集(既有默认)
+//   sampled_texture_slots == 0 且 descriptorSlots 非空  → 建 1 个集,binding 按表
+//   sampled_texture_slots  > 0                         → 建 1 个集,binding = 0..n-1
+//                                                         (x1 通路,**不允许**再声明表)
+//   两者同时非空 → 创建管线时 InvalidArgument(拒绝"两套 binding 规则打架")
+//
+// ============================================================================
+// 图片布局
+// ============================================================================
+//
+// 整条通路假定纹理在**绑定时**已经是 SHADER_READ_ONLY_OPTIMAL
+// (x1 通路与所有 L3 离屏贴图本来就是这个布局,见 vulkan_* 的上传/刷新语义)。
+// 本层**不做**运行时布局转换 —— 需要转换的调用方必须先自己转好再绑,
+// 而不是在这里偷偷插一条管线屏障(那会让命令流多出一条没人预期的命令)。
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "magicblocks/resources/handles.h"
+
+namespace magicblocks::resources {
+
+using device::u32;
+
+// ---------------------------------------------------------------- 槽位种类
+
+// 绑定时**必须**与声明的种类一致:给 Cube 槽位绑一张 2D 纹理时,硬件上的
+// VkImageView 类型(root view 的 dimensionality)是固定的 —— 采样结果不是
+// "看起来不对劲",而是未定义行为。所以这里在 CPU 侧就拒绝(InvalidArgument)。
+enum class DescriptorKind : std::uint8_t {
+  Texture2D = 0,  // ITexture(Sampled 用途)
+  Cube = 1,       // ICubeMap(六面立方体)
+};
+
+// 着色器阶段位。取值与 device 层的 ShaderStage 位掩码同口径:
+//   Vertex = 0x1, Fragment = 0x10(见 sky.cpp 里的 kStageVertex/kStageFragment)。
+inline constexpr u32 kDescriptorStageVertex = 0x1u;
+inline constexpr u32 kDescriptorStageFragment = 0x10u;
+
+// 一个槽位声明。
+struct DescriptorSlot {
+  // 描述符集编号。默认 0 让既有构造点零改动。
+  //
+  // ★ 推论（改动这里之前必须读）：`{set=1,binding=0}` 与 `{set=0,binding=0}`
+  //   是**两个不同的槽位**。所以任何拿 DescriptorSlot 当 key / 做去重的地方，
+  //   语义都从"按 binding 唯一"变成"按 (set,binding) 唯一"。
+  //   已核实：当前代码里没有 set/map 以 DescriptorSlot 为键（唯一的相关逻辑是
+  //   validate_descriptor_slots 与 find_descriptor_slot，两者都已按 set 分组处理）。
+  //   新增此类容器时，必须把 set 一起放进 key，否则 set0.b0 会吞掉 set1.b0。
+  u32 set = 0;
+  u32 binding = 0;  // 该 set 内的 binding 号
+  DescriptorKind kind = DescriptorKind::Texture2D;
+  // 哪些阶段能看到这个 binding(上面的位掩码)。只给真正用到它的阶段,
+  // 移动端驱动对"阶段可见性"敏感到可以把无用 binding 从常量表里剔掉。
+  u32 stage_mask = kDescriptorStageFragment;
+
+  // 四个字段全部参与比较。set 一旦漏掉，set0.b0 与 set1.b0 会被判等，
+  // 而它们指向不同的资源 —— 这种"看起来相等"是最难查的一类。
+  bool operator==(const DescriptorSlot& o) const {
+    return set == o.set && binding == o.binding && kind == o.kind &&
+           stage_mask == o.stage_mask;
+  }
+  bool operator!=(const DescriptorSlot& o) const { return !(*this == o); }
+};
+
+// 校验一组槽位声明。规则(全部返回明确原因的 InvalidArgument,不降级):
+//   - 空表 → true(合法:表示"不走这张表");
+//   - binding 必须 < kMaxDescriptorSlotsPerSet;
+//   - binding 去重(同一 binding 出现两次 = 两套布局打架);
+//   - kind 必须是枚举里的合法值(防止 static_cast 出来的野值);
+//   - stage_mask 不得为 0(没有任何阶段能看到的绑定是死代码)。
+bool validate_descriptor_slots(const std::vector<DescriptorSlot>& slots, std::string* why);
+
+// 上限:一个 descriptor set 里最多几项。4 够用(PBR 天空 + IBL),再大就该
+// 考虑"分多个 pass / 预烘焙成一张图",而不是把 set 撑大。
+inline constexpr u32 kMaxDescriptorSlotsPerSet = 8;
+
+// 表里是否声明了该 (set, binding)（给命令列表做录制期校验）。
+//
+// ★ 为什么必须带 set：一旦表里出现 set0.b0 与 set1.b0，只按 binding 查会
+//   **随机命中先出现的那个**。调用方拿错槽位的 kind 去比对，结果是
+//   "声明为 Cube 但绑的是 Texture2D" 的误报，或者放过一个真错的绑定。
+//   Vulkan 本身不报错，画面表现是纹理花屏/采样到别的资源。
+const DescriptorSlot* find_descriptor_slot_in_set(const std::vector<DescriptorSlot>& slots, u32 set,
+                                                  u32 binding);
+
+// 旧的单参数入口：**只在整张表都不含非 0 set 时才可用**。
+//
+// 刻意**不**转发到 set=0。理由：静默转发等于给未来埋一个必然踩的坑 ——
+// 谁加了 set1 却忘了改调用点，这里会安静地返回一个可能错的结果。
+// 改成断言后，今天（表里只有 set0）永远不会触发；一旦触发就精确说明
+// "有人加了 set 却没改调用点"，那正是要抓住的那一刻。
+// 返回 nullptr 表示"查不到"；若表含多 set 属于调用错误，同样返回 nullptr 并通过 why 说明。
+const DescriptorSlot* find_descriptor_slot(const std::vector<DescriptorSlot>& slots, u32 binding,
+                                           std::string* why = nullptr);
+
+}  // namespace magicblocks::resources

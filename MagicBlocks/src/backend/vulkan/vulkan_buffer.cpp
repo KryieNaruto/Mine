@@ -439,6 +439,20 @@ Status VulkanBuffer::flush_pending_device_pages() {
   });
 
   destroy_staging();
+
+  // 归还每一条的暂存子块(M4:归还本页,不退 VMA)。
+  //
+  // 【曾漏】上面 mapped_ != nullptr 的分支在逐条 commit 后归还了,设备页分支
+  // 却没有 —— 数据已经 memcpy 进临时 staging 页,子块的生命周期就到这儿了。
+  // 漏掉之后每帧上传(例如场景渲染器每帧刷新实例缓冲)都永久吃掉一个 64 KiB
+  // 槽位:Host 页 8 MB / 64 KiB = 128 槽,约 2 秒就把 Staging 桶耗干,此后
+  // 所有上传都报 "当前页无空位 —— 请先 reserve_pages()",表现为画面卡死在
+  // 崩掉前的那一帧。归还与 flush 成败无关:无论拷贝提交成功与否,子块都不再
+  // 被引用。
+  for (const PendingUpload& up : pending_) {
+    (void)allocator_->free(up.staging);
+  }
+
   return out;
 }
 

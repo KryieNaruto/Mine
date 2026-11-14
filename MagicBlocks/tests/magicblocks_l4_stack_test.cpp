@@ -1013,13 +1013,10 @@ std::vector<std::uint8_t> render_once(dev::IRenderDevice* device, StackRenderer&
   td.with_depth = true;  // 关键：本仓第一次在带深度附件下做像素断言
   auto tgt = device->create_offscreen_target(td);
   if (!tgt.ok()) return {};
-
   auto st = r.build_instances(g, set);
   if (!st) return {};
-
   auto cl = device->create_command_list();
   if (!cl.ok()) return {};
-
   if (!r.record_frame(*cl.value(), tgt.value().get(), desc_extra)) return {};
   if (!device->submit_command_list(*cl.value()).ok()) return {};
 
@@ -1104,20 +1101,137 @@ TEST(StackRender, BothPassesRenderOnDepthTarget) {
   ASSERT_EQ(px.size(), static_cast<std::size_t>(w) * h * 4) << "渲染/读回失败";
 
   const PixelStats s = analyze(px, static_cast<int>(w), static_cast<int>(h), 13, 13, 20);
+  {  // [临时探针3] 单格实验：只放一个格子，看形状是否是方块
+    mbst::GridSpec g1 = render_grid();
+    auto set1_r = mbst::create_block_set(g1);
+    if (set1_r) {
+      std::unique_ptr<mbst::IBlockSet> set1 = std::move(set1_r).take();
+      std::vector<mbst::Cell> one;
+      one.push_back(mbst::Cell{0, 0, 0});
+      one.push_back(mbst::Cell{0, 0, 1});   // 只动 z：检验深度方向的实例平移
+      
+      auto st1 = mbst::add_stroke(set1.get(), one, 0x4080FFFFu, 1u);
+      if (st1) {
+        auto r1 = mbst::create_stack_renderer();
+        if (r1) {
+          auto cs1 = r1->create_passes(dev_r.value().get(), 1);
+          if (cs1) {
+            std::fprintf(stderr, "[PROBE3] surface_cells=%zu\n", r1->surface_cells().size());
+            const std::vector<std::uint8_t> px1 =
+                render_once(dev_r.value().get(), *r1, *set1, g1, fd);
+            if (px1.size() == static_cast<std::size_t>(w) * h * 4) {
+              const PixelStats s1 = analyze(px1, static_cast<int>(w), static_cast<int>(h), 13, 13, 20);
+              std::fprintf(stderr, "[PROBE3] 单格: fg=%d box=%dx%d center=(%d,%d)\n",
+                           s1.foreground, s1.width(), s1.height(),
+                           (s1.min_x + s1.max_x) / 2, (s1.min_y + s1.max_y) / 2);
+              std::FILE* f1 = std::fopen("E:/workspace/myspace/Mine/MagicBlocks/.probe-tmp/single.ppm", "wb");
+              if (f1) {
+                std::fprintf(f1, "P6\n%u %u\n255\n", w, h);
+                for (std::size_t i = 0; i + 2 < px1.size(); i += 4) std::fwrite(&px1[i], 1, 3, f1);
+                std::fclose(f1);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  {  // [临时探针2]
+    std::FILE* fp = std::fopen("E:/workspace/myspace/Mine/MagicBlocks/.probe-tmp/after_fix.ppm", "wb");
+    if (fp != nullptr) {
+      std::fprintf(fp, "P6\n%u %u\n255\n", w, h);
+      for (std::size_t i = 0; i + 2 < px.size(); i += 4) std::fwrite(&px[i], 1, 3, fp);
+      std::fclose(fp);
+    }
+    std::fprintf(stderr, "[PROBE2] fg=%d box=%dx%d center=(%d,%d) colors=%d\n",
+                 s.foreground, s.width(), s.height(), (s.min_x + s.max_x) / 2,
+                 (s.min_y + s.max_y) / 2, s.distinct_colors);
+    {  // [临时探针4] 逐顶点 CPU 复算：把 12 格柱子的 8 个角点投影到屏幕
+      const float* vp = fd.view_proj;
+      const auto prj = [&](float x, float y, float z, float* sx, float* sy, float* w4) {
+        const float cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+        const float cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+        const float cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+        *w4 = cw;
+        *sx = (cx / cw * 0.5f + 0.5f) * static_cast<float>(w);
+        *sy = (cy / cw * 0.5f + 0.5f) * static_cast<float>(h);
+      };
+      float gminx = 1e9f, gmaxx = -1e9f, gminy = 1e9f, gmaxy = -1e9f;
+      for (int y = 0; y < 3; ++y) {
+        for (int xx = -1; xx <= 0; ++xx) {
+          for (int zz = -1; zz <= 0; ++zz) {
+            float mm[16];
+            mbst::block_model_matrix(g, mbst::Cell{xx, y, zz}, mm);
+            const float s_h = mm[0];
+            const float tx = mm[12], ty = mm[13], tz = mm[14];
+            for (int k = 0; k < 8; ++k) {
+              const float lx = (k & 1 ? 0.5f : -0.5f);
+              const float ly = (k & 2 ? 0.5f : -0.5f);
+              const float lz = (k & 4 ? 0.5f : -0.5f);
+              float sx, sy, cw;
+              prj(tx + s_h * lx, ty + s_h * ly, tz + s_h * lz, &sx, &sy, &cw);
+              gminx = std::fmin(gminx, sx); gmaxx = std::fmax(gmaxx, sx);
+              gminy = std::fmin(gminy, sy); gmaxy = std::fmax(gmaxy, sy);
+              if (k == 0 || k == 7) {
+                std::fprintf(stderr,
+                             "[PROBE4] cell(%d,%d,%d) v%d -> (%.1f,%.1f) w=%.3f\n", xx, y, zz, k,
+                             sx, sy, cw);
+              }
+            }
+          }
+        }
+      }
+      std::fprintf(stderr, "[PROBE4] CPU 全柱包围盒 x[%.1f,%.1f] y[%.1f,%.1f] = %.1fx%.1f\n",
+                   gminx, gmaxx, gminy, gmaxy, gmaxx - gminx, gmaxy - gminy);
+    }
+    // 逐格打印 block_model_matrix 的产物：缩放 s 与平移 (cx,cy,cz)
+    float mm[16];
+    for (int y = 0; y < 3; ++y) {
+      for (int z = 0; z < 2; ++z) {
+        for (int x = 0; x < 2; ++x) {
+          mbst::block_model_matrix(g, mbst::Cell{x - 1, y, z - 1}, mm);
+          std::fprintf(stderr, "[PROBE2] cell(%d,%d,%d) s=%.3f t=(%.3f,%.3f,%.3f)\n",
+                       x - 1, y, z - 1, mm[0], mm[12], mm[13], mm[14]);
+        }
+      }
+    }
+  }
   // ---- 断言设计 ----
   // 阈值不能拍脑袋：相机在 (9,7,9) 看 (0,1,0)、45° 竖直角、320x240，
   // 一个 0.92m 见方、3 层高（≈1.4m）的柱子在这个距离上本来就只占画面 1%~3%。
   // 所以判断"画对了"不靠"占多大"，而靠下面四条**结构性**证据：
   //   ① 前景非空且比例落在[0.2%, 30%] —— 排除"啥都没画"和"糊满全屏"两种坏法；
-  //   ② 包围盒是竖长条（柱子 3 层高，宽高比必然 < 1）—— 抓住投影矩阵转置/交换这类错；
+  //   ② 包围盒尺寸与宽高比都落在复算值附近 —— 抓住投影矩阵转置/轴对调这类错；
   //   ③ 包围盒落在画面**中心附近**—— 抓住 model 矩阵丢失平移（会跑到角落或原点）；
   //   ④ 颜色数 > 3 —— 抓住"只有纯色块"（说明光照/双 pass 内面都没生效）。
   const double ratio = static_cast<double>(s.foreground) / static_cast<double>(s.total);
   EXPECT_GT(ratio, 0.002) << "前景比例过低(" << ratio << ")：带深度附件时没画出来";
   EXPECT_LT(ratio, 0.30) << "前景比例过高(" << ratio << ")：疑似投影矩阵错误铺满全屏";
 
-  EXPECT_LT(s.width(), s.height())
-      << "包围盒 " << s.width() << "x" << s.height() << " 不是竖长条：3 层高的柱子应比它宽高比更瘦";
+  // ② 包围盒尺寸落在真实几何的合理区间内。
+  //
+  // 【为什么不写 width < height】柱子在网格里是 2x2 格宽、3 层高，但格子是
+  // 0.5m、每层也就 0.5m，所以世界尺寸是 1.0m 宽 x 1.5m 高 —— 而且相机在
+  // (9,7,9) 以 45° 俯视，(9,7,9)->(0,1,0) 的视线把"高度"沿屏幕竖直方向
+  // 压了一部分、又把顶面的深度方向投成了宽度。按 make_look_at + make_perspective
+  // 逐顶点复算，包围盒是 **34.0 x 34.8 px** —— 宽高只差 0.8 px。
+  //
+  // 也就是说"竖长条"这个判据在这个视角下**根本没有余量**：任何一次填充比、
+  // 相机或舍入的小变化都会把结论翻转，写 width < height 等于要求一次巧合。
+  // 这条断言曾经就是这个样子，失败时给出的 39x34 / 98x71 全是量级噪声，
+  // 反而掩盖了真正的 bug（那时期表面 pass 的正面被整片剔除）。
+  // 现在改成断言**尺寸量级**：柱子在这个距离上占画面约 30~60 px 见方，
+  // 既抓住"啥都没画"（尺寸 0）也抓住"投影铺满全屏"（尺寸上百）。
+  EXPECT_GT(s.width(), 20) << "包围盒宽 " << s.width() << " 过窄：柱子没画出应有的体积";
+  EXPECT_LT(s.width(), 90) << "包围盒宽 " << s.width() << " 过宽：疑似投影矩阵错误放大";
+  EXPECT_GT(s.height(), 20) << "包围盒高 " << s.height() << " 过矮：3 层高的柱子应有明显竖向尺寸";
+  EXPECT_LT(s.height(), 90) << "包围盒高 " << s.height() << " 过高：疑似投影矩阵错误放大";
+  // 竖横比在 0.8~1.25 之间才算"接近正方"——这个区间同时排除了
+  // "细长一条"（某轴被压扁）和"横向铺开"（轴对调）。
+  const double aspect = static_cast<double>(s.width()) / static_cast<double>(s.height());
+  EXPECT_GT(aspect, 0.8) << "包围盒 " << s.width() << "x" << s.height() << " 过窄高：疑似某轴被压扁";
+  EXPECT_LT(aspect, 1.25) << "包围盒 " << s.width() << "x" << s.height() << " 过扁宽：疑似投影矩阵轴对调";
 
   const int cx = (s.min_x + s.max_x) / 2;
   const int cy = (s.min_y + s.max_y) / 2;
@@ -1231,6 +1345,8 @@ TEST(StackRender, InnerPassChangesPixels) {
   const PixelStats b = analyze(without_inner, 320, 240, 13, 13, 20);
   EXPECT_GT(a.foreground, 0);
   EXPECT_GT(b.foreground, 0);
+
+
 }
 
 TEST(StackRender, InnerPassIsAfterSurfacePass) {

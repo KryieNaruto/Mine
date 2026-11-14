@@ -15,7 +15,18 @@ android {
         versionCode 1
         versionName "1.0"
 
-        ndk { abiFilters 'arm64-v8a' }
+        // 产物 ABI。
+        //
+        // arm64-v8a 是真机（MDP1221）的 ABI；x86_64 是 Android Studio 虚拟设备
+        // （AVD）的 ABI —— 真机被别的进程占着时，靠它做上屏验证（见 AGENTS.md 规则 4）。
+        //
+        // 为什么必须真编一份 x86_64 而不是让模拟器跑 arm64 镜像：那会把整条
+        // 渲染栈翻译执行，Vulkan 走的是转译后的驱动 —— 画面能出来，但性能和
+        // 驱动行为都不具参考性，等于没验证。
+        //
+        // 引擎侧没有 ABI 相关的代码（VMA 头、tess2 都已经从源码编），
+        // 多出来的只是 build 时间与 APK 体积。
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
 
         externalNativeBuild {
             cmake {
@@ -99,4 +110,21 @@ dependencies {
     implementation 'androidx.compose.ui:ui-graphics'
     implementation 'androidx.compose.foundation:foundation'
     implementation 'androidx.compose.material3:material3'
+
+    // Google Ink：2D 画布的笔迹采集与低延迟渲染。
+    //
+    // 四个模块必须**逐个写出**，不能用 implementation 'androidx.ink:ink-authoring'
+    // 让它传递依赖带进来 —— ink-authoring 把 brush/strokes/rendering 声明成了
+    // compileOnly（它按"宿主应用自己会提供"来设计），于是 Gradle 的
+    // debugCompileClasspath 里只有 ink-authoring-android 一个 jar，
+    // 直接 import androidx.ink.brush.Brush 会报 Unresolved reference，
+    // 而报错位置全在"看起来无关"的行上（错在 Brush，第一处报错却在 View）。
+    //
+    // 版本必须**四个一致**：Ink 的内部模块之间共享 Kotlin/Native 的 native
+    // 符号，混版本会在运行时链接失败而不是编译期报错。
+    implementation 'androidx.ink:ink-authoring:1.1.0-alpha11'
+    implementation 'androidx.ink:ink-brush:1.1.0-alpha11'
+    implementation 'androidx.ink:ink-strokes:1.1.0-alpha11'
+    implementation 'androidx.ink:ink-rendering:1.1.0-alpha11'
+    implementation 'androidx.ink:ink-geometry:1.1.0-alpha11'
 }

@@ -36,6 +36,7 @@
 #include "magicblocks/resources/command.h"
 #include "magicblocks/resources/memory.h"
 #include "magicblocks/resources/pipeline.h"
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
 
 namespace dev = magicblocks::device;
@@ -131,53 +132,41 @@ std::string models_path(const Args& a) {
 }
 
 // 与 l3_cli 的 scene_pipeline_desc 同口径(实例化 3D 管线)。
+//
+// 顶点布局**全部来自反射契约**，不再手写 location。
+//
+// 历史（2026-11-14）：这里曾手敲 `attr(4..10, ...)`，数字照 .slang 源码抄。
+// slangc 对多参数 vertex entry point 按"参数累积基址 + 源码声明值"分配 location，
+// `l3SceneVS(MeshVert v, InstAttr i /*声明 4..10*/)` 的实例参数实际落在 **8..14**。
+// 引擎挂在 4..10、驱动按 8..14 取 → 实例矩阵读到邻位垃圾 → 空图且零报错。
 res::PipelineDesc scene_pipeline_desc(int msaa) {
   res::PipelineDesc d;
   {
-    res::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::Vertex);
-    vb.instanced = false;
-    d.vertexLayout.bindings.push_back(vb);
+    const res::reflect::EntryKey vs_key{"scene", "l3SceneVS", "vertex"};
+    auto layout = res::reflect::make_vertex_layout(vs_key);
+    if (!layout.ok()) {
+      // fail-loud：布局拿不到就无法建管线，退回手写值等于把错位请回来。
+      std::fprintf(stderr,
+                   "[MB][model_cli] 反射产出顶点布局失败（入口 scene/l3SceneVS/vertex）: %s\n",
+                   layout.status().message.c_str());
+      std::abort();
+    }
+    d.vertexLayout = layout.value();
   }
-  {
-    res::VertexInputBinding vb;
-    vb.binding = 1;
-    vb.stride = sizeof(mbp::InstanceAttribs);
-    vb.instanced = true;
-    d.vertexLayout.bindings.push_back(vb);
-  }
-  auto attr = [&d](std::uint32_t loc, std::uint32_t b, res::VertexFormat f, std::uint32_t off) {
-    res::VertexAttribute a;
-    a.location = loc;
-    a.binding = b;
-    a.format = f;
-    a.offset = off;
-    d.vertexLayout.attributes.push_back(a);
-  };
-  attr(0, 0, res::VertexFormat::Float3, 0);
-  attr(1, 0, res::VertexFormat::Float3, 16);
-  attr(2, 0, res::VertexFormat::UByte4Norm, 32);
-  attr(3, 0, res::VertexFormat::Float2, 36);
-  attr(4, 1, res::VertexFormat::Float4, 0);
-  attr(5, 1, res::VertexFormat::Float4, 16);
-  attr(6, 1, res::VertexFormat::Float4, 32);
-  attr(7, 1, res::VertexFormat::Float4, 48);
-  attr(8, 1, res::VertexFormat::Float4, 64);
-  attr(9, 1, res::VertexFormat::Float4, 80);
-  attr(10, 1, res::VertexFormat::Float4, 96);
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneVert);
-    m.size_bytes = magicblocks::shaders::kL3_sceneVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneVS);
+    m.size_bytes = magicblocks::shaders::kL3SceneVSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneFrag);
-    m.size_bytes = magicblocks::shaders::kL3_sceneFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneFS);
+    m.size_bytes = magicblocks::shaders::kL3SceneFSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneFS");
     d.stages.push_back(m);
   }
   d.blend.enabled = false;
@@ -186,7 +175,23 @@ res::PipelineDesc scene_pipeline_desc(int msaa) {
   d.raster.cull = res::CullMode::None;  // 模型朝向不定,双面都画
   d.samples = static_cast<res::u32>(msaa > 1 ? msaa : 1);
   d.primitive = res::PrimitiveType::TriangleList;
-  d.push_constant_bytes = 128;
+  // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
+  //
+  // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
+  // skyVS / fullscreenVS / l3SceneFS / overlay2dFS / strokeRibbonFS 等一批入口的
+  // push 块同时归零或变小。写死的 8 / 16 / 128 不会编译报错，校验层也不报
+  // （它只查范围是否越界，不查语义），只会在画面上静默错值。
+  // 反射拿不到就 fail-loud：那说明烘焙产物与源码不同步，不能猜个默认值继续跑。
+  {
+    auto push = res::reflect::max_push_constant_bytes(d.stages.data(),
+                                                     static_cast<res::u32>(d.stages.size()));
+    if (!push.ok()) {
+      std::fprintf(stderr, "[MB] 反射算不出 push constant 尺寸: %s\n",
+                   push.status().message.c_str());
+      std::abort();
+    }
+    d.push_constant_bytes = push.value();
+  }
   return d;
 }
 
@@ -300,8 +305,16 @@ std::string render_model(dev::IRenderDevice& device, const Args& a, const std::s
     float normal_matrix[16];
   } pc{};
   std::memcpy(pc.view_proj, camera->view_proj_matrix().m, sizeof(float) * 16);
+  // 诊断：把真正推给 GPU 的 view_proj 打出来。
+  // 这条日志存在的理由：矩阵布局装饰（RowMajor/ColMajor）与 CPU 侧 Mat4 的
+  // 行列约定一旦方向相反，整幅图会变成纯背景，而全程零报错 —— 只有把实际
+  // 推送的 16 个 float 打出来，才能区分"矩阵错"和"顶点流没进来"。
+  std::fprintf(stderr, "[diag] view_proj:");
+  for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %g", pc.view_proj[i]);
+  std::fprintf(stderr, "\n[diag] bounds radius=%f empty=%d idx=%u\n", mesh->bounds().radius(),
+               (int)mesh->bounds().empty, mesh->index_count());
   pc.normal_matrix[0] = pc.normal_matrix[5] = pc.normal_matrix[10] = pc.normal_matrix[15] = 1.0f;
-  if (auto s = cmd.value()->push_constants(0x11u, 0, sizeof(pc), &pc); !s.ok()) {
+  if (auto s = cmd.value()->push_constants(cmd.value()->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
     return "push_constants 失败: " + s.message;
   }
 
@@ -335,6 +348,18 @@ std::string render_model(dev::IRenderDevice& device, const Args& a, const std::s
   img.width = static_cast<std::uint32_t>(w);
   img.height = static_cast<std::uint32_t>(h);
   img.pixels = std::move(rgba);
+  // 诊断：统计非清屏色像素数。纯背景 = 0 说明几何没进光栅，
+  // 与"矩阵方向错"是同一类静默失败（零报错、exit=0、had_draw=true）。
+  {
+    const std::uint8_t br = img.pixels[0], bg = img.pixels[1], bb = img.pixels[2];
+    int nonbg = 0;
+    for (int i = 0; i < w * h; ++i) {
+      const std::uint8_t* p = img.pixels.data() + i * 4;
+      if (p[0] != br || p[1] != bg || p[2] != bb) ++nonbg;
+    }
+    std::fprintf(stderr, "[diag] clear=(%u,%u,%u) non-background=%d / %d\n", br, bg, bb, nonbg,
+                 w * h);
+  }
   std::string err;
   if (!magicblocks::write_png_rgba8(out, img, &err)) return "写 PNG 失败: " + err;
   return std::string();

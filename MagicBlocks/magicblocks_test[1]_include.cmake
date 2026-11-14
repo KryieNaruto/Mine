@@ -1,0 +1,5 @@
+if(EXISTS "E:/workspace/myspace/Mine/MagicBlocks/magicblocks_test[1]_tests.cmake")
+  include("E:/workspace/myspace/Mine/MagicBlocks/magicblocks_test[1]_tests.cmake")
+else()
+  add_test(magicblocks_test_NOT_BUILT magicblocks_test_NOT_BUILT)
+endif()

@@ -23,6 +23,7 @@
 #include "magicblocks/device/render_target.h"
 #include "magicblocks/device/result.h"
 #include "magicblocks/device/types.h"
+#include "magicblocks/resources/descriptor.h"
 #include "magicblocks/resources/handles.h"
 
 namespace magicblocks::resources {
@@ -123,6 +124,17 @@ class ICommandList {
   virtual Status push_constants(u32 stage_mask, u32 offset, u32 size_bytes,
                                 const void* data) = 0;
 
+  // 当前绑定管线**真正声明了** push constant 块的阶段位掩码。
+  //
+  // 为什么需要它(而不是让调用方写死 V|F):push constant range 是按**管线**一份,
+  // 各入口声明的块大小本来可以不同(l3SceneVS=128 / l3SceneFS=0 是合法的一对)。
+  // 若提交时无条件带上 FRAGMENT 位,而该管线的 FS 根本没声明 push 块,
+  // 校验层会逐帧报 VUID-vkCmdPushConstants-offset-01795 —— 我们实测吃过 54 次。
+  //
+  // 正确用法:调用方把 push_constants() 的 stage_mask 取自本函数,而不是硬编码。
+  // 未绑定管线时返回 0。
+  virtual u32 push_constant_stage_mask() const = 0;
+
   // R3 命令 8 / 9:视口与裁剪。
   virtual Status set_viewport(const Viewport& viewport) = 0;
   virtual Status set_scissor(const ScissorRect& rect) = 0;
@@ -154,6 +166,26 @@ class ICommandList {
   //   - 设备实现可以自动在 begin_pass() 时调用一次(本轮就是这样),
   //     所以普通调用方**通常不需要**显式调它。
   virtual Status sync_resources() = 0;
+
+  // ---------------------------------------------------------------- 按形状声明的槽位表
+  //
+  // 为 PipelineDesc::descriptorSlots 声明的那些槽位绑定**任意**纹理(2D 或立方体)。
+  // 这是 PBR/IBL 用的那条路:PBR 管线一次要 1 个立方体 + 2 张 2D + 1 张 LUT。
+  //
+  // 契约:
+  //   - 当前管线**没有**声明这个 binding → InvalidArgument(不静默丢弃);
+  //   - 声明的是 Texture2D 槽位却绑立方体(或反之)→ InvalidArgument
+  //     (VkImageView 的 dimensionality 固定,错绑不是"看着不对"而是未定义行为);
+  //   - 未 bind_pipeline / 不在 pass 内 → InvalidArgument;
+  //   - 计入 command_count()(与 bind_sampled_texture 同口径);
+  //   - 允许重复绑定同一 binding(后一次覆盖前一次),不需要在 pass 之间解绑。
+  virtual Status bind_sampled_cube(const ResourceId& cube, const ResourceId& sampler,
+                                   u32 binding) = 0;
+  virtual Status bind_sampled_texture_at(const ResourceId& texture, const ResourceId& sampler,
+                                         u32 binding) = 0;
+  // 形状表的查询(录制期校验 + 测试断言用):该管线是否声明了 binding。
+  // 未 bind_pipeline 或未声明 → false 且不写 kind_out。
+  virtual bool descriptor_slot_kind(u32 binding, DescriptorKind* kind_out) = 0;
 
   // R3 命令 10 / 11:pass 边界。未在 pass 内录制绘制命令 → InvalidArgument;
   // 未 end_pass 就 submit → InvalidArgument(录制期校验,不放过半个 pass)。

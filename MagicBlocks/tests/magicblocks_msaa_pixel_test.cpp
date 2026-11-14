@@ -247,10 +247,10 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
                                             &vb_keep);
     if (vb == nullptr) return dev::Status::InitFailed("MSAA 像素用例: 上传三角顶点失败");
     auto pl = device.create_pipeline(mb_msaa::solid_ndc_pipeline_desc(
-        samples, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionVert),
-        magicblocks::shaders::kPixel_regressionVertSize,
-        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionFrag),
-        magicblocks::shaders::kPixel_regressionFragSize));
+        samples, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionVS),
+        magicblocks::shaders::kPixelRegressionVSSize,
+        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionFS),
+        magicblocks::shaders::kPixelRegressionFSSize));
     if (!pl.ok()) return pl.status();
     pipe_keep = std::move(pl.value());
     pipeline = pipe_keep.get();
@@ -262,10 +262,10 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
                                             quad.size() * sizeof(mb_msaa::NdcVertex), &vb_keep);
     if (vb == nullptr) return dev::Status::InitFailed("MSAA 像素用例: 上传四边形顶点失败");
     auto pl = device.create_pipeline(mb_msaa::solid_ndc_pipeline_desc(
-        samples, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionVert),
-        magicblocks::shaders::kPixel_regressionVertSize,
-        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionFrag),
-        magicblocks::shaders::kPixel_regressionFragSize));
+        samples, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionVS),
+        magicblocks::shaders::kPixelRegressionVSSize,
+        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionFS),
+        magicblocks::shaders::kPixelRegressionFSSize));
     if (!pl.ok()) return pl.status();
     pipe_keep = std::move(pl.value());
     pipeline = pipe_keep.get();
@@ -299,10 +299,10 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     // 这不是放宽判据：判据是"4x 的边沿比 1x 软"，与剔除与否无关；
     // 开着剔除只会让场景变成一张空图，AA 断言就失去了判别对象。
     auto pl = device.create_pipeline(mb_msaa::l3_scene_pipeline_desc(
-        samples, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kL3_sceneVert),
-        magicblocks::shaders::kL3_sceneVertSize,
-        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kL3_sceneFrag),
-        magicblocks::shaders::kL3_sceneFragSize,
+        samples, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kL3SceneVS),
+        magicblocks::shaders::kL3SceneVSSize,
+        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kL3SceneFS),
+        magicblocks::shaders::kL3SceneFSSize,
         /*cull_back=*/false));
     if (!pl.ok()) return pl.status();
     pipe_keep = std::move(pl.value());
@@ -329,10 +329,10 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     res::IBuffer* vb = upload_vertex_buffer(device, verts, sizeof(verts), &vb_keep);
     if (vb == nullptr) return dev::Status::InitFailed("MSAA 像素用例: 上传条带顶点失败");
     auto pl = device.create_pipeline(mb_msaa::stroke_ribbon_pipeline_desc(
-        samples, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kStroke_ribbonVert),
-        magicblocks::shaders::kStroke_ribbonVertSize,
-        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kStroke_ribbonFrag),
-        magicblocks::shaders::kStroke_ribbonFragSize));
+        samples, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kStrokeRibbonVS),
+        magicblocks::shaders::kStrokeRibbonVSSize,
+        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kStrokeRibbonFS),
+        magicblocks::shaders::kStrokeRibbonFSSize));
     if (!pl.ok()) return pl.status();
     pipe_keep = std::move(pl.value());
     pipeline = pipe_keep.get();
@@ -395,13 +395,13 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     }
     res::ShaderModule v;
     v.stage = res::ShaderStage::Vertex;
-    v.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dVert);
-    v.size_bytes = magicblocks::shaders::kOverlay2dVertSize;
+    v.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dVS);
+    v.size_bytes = magicblocks::shaders::kOverlay2dVSSize;
     od.stages.push_back(v);
     res::ShaderModule f;
     f.stage = res::ShaderStage::Fragment;
-    f.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dFrag);
-    f.size_bytes = magicblocks::shaders::kOverlay2dFragSize;
+    f.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dFS);
+    f.size_bytes = magicblocks::shaders::kOverlay2dFSSize;
     od.stages.push_back(f);
     od.blend.enabled = true;
     od.blend.src_color = res::BlendFactor::One;
@@ -470,7 +470,7 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     pc.normal_matrix[5] = 1.0f;
     pc.normal_matrix[10] = 1.0f;
     pc.normal_matrix[15] = 1.0f;
-    s = cmd->push_constants(0x1u | 0x10u, 0, sizeof(pc), &pc);
+    s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc);
     if (!s.ok()) return s;
     cmd->bind_vertex_buffer(vb_keep->id(), 0, 0);
     cmd->bind_vertex_buffer(vb2_keep->id(), 1, 0);
@@ -481,7 +481,7 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     s = cmd->draw_indexed(da);
   } else if (scene == Scene::kStrokeRibbon) {
     const float vps[4] = {static_cast<float>(kW), static_cast<float>(kH), 0.0f, 0.0f};
-    s = cmd->push_constants(0x1u | 0x10u, 0, sizeof(vps), vps);
+    s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(vps), vps);
     if (!s.ok()) return s;
     cmd->bind_vertex_buffer(vb_keep->id(), 0, 0);
     res::DrawArgs da;
@@ -490,7 +490,7 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     s = cmd->draw(da);
   } else if (scene == Scene::kOverlay2d) {
     const float vps[2] = {static_cast<float>(kW), static_cast<float>(kH)};
-    s = cmd->push_constants(0x1u | 0x10u, 0, sizeof(vps), vps);
+    s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(vps), vps);
     if (!s.ok()) return s;
     cmd->bind_vertex_buffer(vb_keep->id(), 0, 0);
     cmd->bind_index_buffer(ib_keep->id(), res::IndexFormat::UInt32, 0);
@@ -1399,10 +1399,11 @@ TEST(MsaaPixel, Swapchain_ResolveReachesPresentedImage) {
     if (vb == nullptr) return {};
     auto pl = device.create_pipeline(mb_msaa::solid_ndc_pipeline_desc(
         chain->msaa_samples(),
-        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionVert),
-        magicblocks::shaders::kPixel_regressionVertSize,
-        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionFrag),
-        magicblocks::shaders::kPixel_regressionFragSize));
+        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionVS),
+        magicblocks::shaders::kPixelRegressionVSSize,
+        reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionFS),
+        magicblocks::shaders::kPixelRegressionFSSize,
+        chain->format()));
     EXPECT_TRUE(pl.ok()) << "建管线失败: " << pl.message();
     if (!pl.ok()) return {};
 
@@ -1512,10 +1513,11 @@ TEST(MsaaPixel, Swapchain_PresentLayoutIsPresentSrc) {
                                           tri.size() * sizeof(mb_msaa::NdcVertex), &vb_keep);
   ASSERT_TRUE(vb != nullptr);
   auto pl = device.create_pipeline(mb_msaa::solid_ndc_pipeline_desc(
-      1u, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionVert),
-      magicblocks::shaders::kPixel_regressionVertSize,
-      reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionFrag),
-      magicblocks::shaders::kPixel_regressionFragSize));
+      1u, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionVS),
+      magicblocks::shaders::kPixelRegressionVSSize,
+      reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionFS),
+      magicblocks::shaders::kPixelRegressionFSSize,
+      chain->format()));
   ASSERT_TRUE(pl.ok()) << "建管线失败: " << pl.message();
 
   auto cl = device.create_command_list();
@@ -1596,10 +1598,11 @@ TEST(MsaaPixel, Swapchain_SteadyStateNoVmaTraffic) {
                                           tri.size() * sizeof(mb_msaa::NdcVertex), &vb_keep);
   ASSERT_TRUE(vb != nullptr);
   auto pl = device.create_pipeline(mb_msaa::solid_ndc_pipeline_desc(
-      msaa, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionVert),
-      magicblocks::shaders::kPixel_regressionVertSize,
-      reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixel_regressionFrag),
-      magicblocks::shaders::kPixel_regressionFragSize));
+      msaa, reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionVS),
+      magicblocks::shaders::kPixelRegressionVSSize,
+      reinterpret_cast<const unsigned char*>(magicblocks::shaders::kPixelRegressionFS),
+      magicblocks::shaders::kPixelRegressionFSSize,
+      chain->format()));
   ASSERT_TRUE(pl.ok()) << "建管线失败: " << pl.message();
 
   auto draw_one_frame = [&]() -> bool {
@@ -1685,13 +1688,19 @@ TEST(MsaaPixel, Pipeline_DeclaresDepthAttachment) {
   }
   res::ShaderModule v;
   v.stage = res::ShaderStage::Vertex;
-  v.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixel_regressionVert);
-  v.size_bytes = magicblocks::shaders::kPixel_regressionVertSize;
+  v.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixelRegressionVS);
+  v.size_bytes = magicblocks::shaders::kPixelRegressionVSSize;
+  // entry_point 必须显式给：create_pipeline 现在会对着它校验
+  // "管线指向的 OpEntryPoint 确实存在"。留空会 fail-loud
+  // （"Vertex 的 entry_point 为空"），而不是静默退回下标 0 ——
+  // 退回下标 0 在多入口模块里会绑到别的入口上，画面全错且零报错。
+  v.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPixelRegressionVS");
   desc.stages.push_back(v);
   res::ShaderModule f;
   f.stage = res::ShaderStage::Fragment;
-  f.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixel_regressionFrag);
-  f.size_bytes = magicblocks::shaders::kPixel_regressionFragSize;
+  f.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixelRegressionFS);
+  f.size_bytes = magicblocks::shaders::kPixelRegressionFSSize;
+  f.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPixelRegressionFS");
   desc.stages.push_back(f);
   // 和 l3_cli 的 scene_pipeline_desc 一样：深度测试 + 深度写都打开。
   desc.depth.depthTest = true;

@@ -41,6 +41,7 @@
 // 内嵌 shader(由 glslc + embed_shaders.py 生成,在二进制目录里)。
 // L2 用 l2_scene.vert/frag:实例化 4x4 色块,无几何着色器(G1/G2),
 // 纯绿标定点 + 深蓝清屏,与 L0 的(纯红 + 黑)**逐像素可区分**。
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
 
 namespace {
@@ -261,19 +262,38 @@ sc::SceneSnapshot build_demo_scene(sc::IScene& scene) {
 // 用内嵌 L2 shader 建一条图形管线。
 //
 // l2_scene.vert 按 gl_InstanceIndex 程序化生成色块、按 gl_VertexIndex 取
-// unit quad 的 4 个角,因此**不需要顶点/索引缓冲**,顶点布局为空 ——
-// 这正是 G2「无 GS,一切几何走实例化」的形态。
+// unit quad 的 4 个角，因此**不需要顶点/索引缓冲**。
+//
+// ⚠️ 但"不需要缓冲"不等于"顶点布局为空"（这里是历史上写错的地方）：
+// 按 RULE_I_DECISION.md，`gl_VertexIndex` / `gl_InstanceIndex` 的载体是
+// **注入的 uint 顶点属性**（Location 0 / 1，stride 8），不是 SV_VertexID。
+// 留空 ⇒ 管线声明"无任何顶点输入"，而 SPIR-V 里 l2SceneVS 明确要 Location 0/1
+// ⇒ 验证层每次绘制报 VUID-VkPipelineShaderStageCreateInfo-Input-07904，
+// 驱动侧读到未定义值，色块位置全错或全同 —— 画面"有东西"却不对。
+//
+// 布局由反射直出，手写一份就是再造一个会漂移的第二真值。
 res::PipelineDesc demo_pipeline_desc() {
   res::PipelineDesc desc;
-  desc.vertexLayout = res::VertexLayout{};
+  {
+    auto layout = res::reflect::make_vertex_layout(
+        res::reflect::EntryKey{"screen", "l2SceneVS", "vertex"});
+    if (!layout.ok()) {
+      // 不退回空布局冒充成功：那正是 8 次 Input-07904 的来源。
+      std::fprintf(stderr, "[l2_cli] 反射产出顶点布局失败（入口 screen/l2SceneVS/vertex）: %s\n",
+                   layout.status().message.c_str());
+    }
+    desc.vertexLayout = layout.value();
+  }
   res::ShaderModule vs;
   vs.stage = res::ShaderStage::Vertex;
-  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL2_sceneVert);
-  vs.size_bytes = magicblocks::shaders::kL2_sceneVertSize;
+  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL2SceneVS);
+  vs.size_bytes = magicblocks::shaders::kL2SceneVSSize;
+  vs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL2SceneVS");
   res::ShaderModule fs;
   fs.stage = res::ShaderStage::Fragment;
-  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL2_sceneFrag);
-  fs.size_bytes = magicblocks::shaders::kL2_sceneFragSize;
+  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL2SceneFS);
+  fs.size_bytes = magicblocks::shaders::kL2SceneFSSize;
+  fs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL2SceneFS");
   desc.stages = {vs, fs};
   desc.primitive = res::PrimitiveType::TriangleList;
   desc.raster.cull = res::CullMode::None;

@@ -10,6 +10,11 @@
 //     Command.RecordsAllOps 守着;新 op 走独立用例。枚举现共 12 个值。
 //     历史上这句注释停留在 11、而枚举已是 12 —— 正是回放侧漏实现
 //     BindSampledTexture 的诱因(见 vulkan_device_frame.cpp 的 default 分支)。
+//     2026-xx(PBR/IBL):再追加两处 —— bind_sampled_cube(12) 与
+//     bind_sampled_texture_at(复用 11,按"命名 binding"解释)。两者服务于
+//     PipelineDesc::descriptorSlots 这套命名槽位表(见 resources/descriptor.h),
+//     同样只追加、不改既有取值。裁定 1 的「恰好 11 类」仍由
+//     Command.RecordsAllOps 守着,新 op 各有独立用例。
 //   - **命令流记录偏移而不是指针(M3)**:内部每条命令存 ResourceId(值语义),
 //     并把可打包的句柄 pack 成 u64(packed_resource)—— 回放时同一 page_id/offset
 //     指向同一片内存,且命令流可以整块序列化(L2)。
@@ -49,6 +54,8 @@ using resources::IPipeline;
 using resources::ISampler;
 using resources::ICubeMap;
 using resources::ITexture;
+using resources::DescriptorKind;
+using resources::DescriptorSlot;
 using resources::RenderPassDesc;
 using resources::ResourceId;
 using resources::ScissorRect;
@@ -72,6 +79,10 @@ enum class CommandOp : std::uint8_t {
   // P0(X1)新增第 12 类。**追加在末尾、不改既有取值** ——
   // L2 已按 0..10 落盘的命令流保持兼容,新 op 只是多一个未知编号。
   BindSampledTexture = 11,
+  // 命名槽位表(DescriptorSlot)扩展:cube 走独立一条,便于回放侧明确区分
+  // "要 CUBE_COMPATIBLE 采样器",而不是靠"猜这个句柄是不是立方体贴图"。
+  // 同样追加在末尾,既有编号一个不动。
+  BindSampledCube = 12,
 };
 
 const char* command_op_name(CommandOp op);
@@ -130,12 +141,37 @@ class VulkanCommandList final : public ICommandList {
   device::Status draw_instanced(const DrawArgs& args) override;
   device::Status push_constants(u32 stage_mask, u32 offset, u32 size_bytes,
                                 const void* data) override;
+  // 当前绑定管线**真正声明了 push constant 块**的 stage 位（0 = 未知/软状态）。
+  //
+  // 调用点用它代替写死的 0x11（Vertex|Fragment）：push 只能推给"声明了 range 且
+  // 该 stage 真有块"的阶段，否则就是 VUID-vkCmdPushConstants-offset-01795。
+  // 见 push_constants() 里的说明。
+  u32 push_constant_stage_mask() const { return bound_.push_constant_stage_mask; }
   device::Status set_viewport(const Viewport& viewport) override;
   device::Status set_scissor(const ScissorRect& rect) override;
   device::Status begin_pass(const RenderPassDesc& pass) override;
   device::Status end_pass() override;
   device::Status bind_sampled_texture(const ResourceId& texture, const ResourceId& sampler,
                                       u32 slot) override;
+  // ------------------------------------------------------------ 命名槽位表(加法扩展)
+  //
+  // 语义与 bind_sampled_texture 相同,区别有两点:
+  //   1) `binding` **只在该管线的 PipelineDesc::descriptorSlots 里出现过才成立**
+  //      (否则 InvalidArgument)—— 命名槽位表按 binding 号寻址,不是数组下标;
+  //   2) bind_sampled_cube 强制走"立方体贴图"这一侧(句柄必须在 cube 反查表里,
+  //      且采样器必须能带 CUBE_COMPATIBLE 位),bind_sampled_texture_at 强制走
+  //      "2D 纹理"这一侧。回放时各自产出独立的 CommandOp,不需要再反查句柄种类。
+  //
+  // 录制侧记录格式与 BindSampledTexture 完全一致(resource=纹理/cube,a=binding,
+  // sampler/packed_sampler/i 同口径),只是 op 不同 —— 这让设备帧回放可以复用
+  // 同一套反查与描述符写入代码。
+  device::Status bind_sampled_cube(const ResourceId& cube, const ResourceId& sampler,
+                                   u32 binding) override;
+  device::Status bind_sampled_texture_at(const ResourceId& texture, const ResourceId& sampler,
+                                         u32 binding) override;
+  // 当前绑定管线的描述符槽位种类查询。管线没声明该 binding / 未绑管线 /
+  // 非 VulkanPipeline 实现 → false(并把 *kind_out 置回默认值)。
+  bool descriptor_slot_kind(u32 binding, DescriptorKind* kind_out) override;
   // R1 扩展:从设备刷新"句柄 → 对象"反查表(设备态自动在 begin_pass 调用)。
   device::Status sync_resources() override;
   // 设备在创建命令列表时挂上刷新回调(资源可能晚于命令列表创建)。
@@ -254,9 +290,22 @@ class VulkanCommandList final : public ICommandList {
     IPipeline* pipeline = nullptr;
     u64 hash = 0;
     u32 push_constant_bytes = 0;
+    // 本管线在 layout 里**真正声明了** push range 的 stage 位（来自 VulkanPipeline::init
+    // 按反射算出的 push_stage_mask_）。push_constants() 用它校验调用方的 stage_mask
+    // 有没有越界到"没声明 range"的阶段 —— 那正是 VUID-vkCmdPushConstants-offset-01795
+    // 的成因：layout 只有 VERTEX 段，而调用侧声明了 VERTEX|FRAGMENT。
+    u32 push_constant_stage_mask = 0;
   };
 
   device::Status begin_recording();
+  // bind_sampled_* 三兄弟的公共实现(见 vulkan_command.cpp 里 record_sampled_binding)。
+  //   Auto    —— 旧口径:句柄在 cube 表里就算立方体贴图;
+  //   Cube    —— 强制走立方体贴图(句柄必须是已登记的 cube);
+  //   Texture —— 强制走 2D 纹理。
+  enum class BindSide { Auto, Cube, Texture };
+  device::Status record_sampled_binding(CommandOp op, const char* what,
+                                        const ResourceId& resource, const char* res_what,
+                                        const ResourceId& sampler, u32 binding, BindSide side);
   // 追加一条命令:成功计数 +1(唯一的计数入口,防止漏计/重复计)。
   void append(const RecordedCommand& cmd);
   // 尝试把句柄打包进命令流(M3);失败不阻塞录制,但记录 packed_ok=false。

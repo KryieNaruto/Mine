@@ -2,8 +2,13 @@
 #include "scene_renderer.h"
 #include <android/log.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <set>
+#include <system_error>
 #include <vector>
 
 #if defined(MB_ANDROID_USE_NDK)
@@ -18,15 +23,39 @@
 
 #include "magicblocks_shaders.h"
 
-// 模型网格的顶点定义（48 字节/顶点）。模型管线必须按它的真实布局去读，
-// 不能沿用内置立方体那份 36 字节布局 —— 详见 model_pipeline_desc()。
+// 零依赖 PNG 解码器（IBL 需要 CPU 侧的六面原始像素 —— 立方体贴图没有 readback）。
+#include "core/image_io.h"
+
+// 模型/立方体的顶点定义（48 字节/顶点）。**内置立方体现在也是这个格式**，
+// 所以所有管线都按同一条流去读 —— 详见 build_cube_prim_vertices()。
+// 曾经的 36 字节布局已删除，理由见 scene_renderer.h 里 struct Vertex 的注释。
 #include "magicblocks/primitives/mesh.h"
+// 顶点流契约的唯一权威：shader 反射表 + C++ 结构体逐字段对账。
+// check_item_vertex_contract 用 find_vertex_input / validate_vertex_layout。
+#include "magicblocks/resources/shader_reflection.h"
+// ShaderKey / shader_names：材质 → 哪个 shader 入口 的映射起点。
+#include "magicblocks/primitives/shader_library.h"
+// 内置立方体包成 ILoadedModel 需要它（set_scene_items 只认 ILoadedModel*）。
+#include "magicblocks/primitives/model_catalog.h"
 
 namespace magicblocks::android {
 
 namespace {
 constexpr float kPi = 3.14159265358979323846f;
 static_assert(sizeof(PushConstants) == 128, "push constant 必须是 128 字节");
+
+// ---- 涂鸦画布的世界尺寸与检视相机距离 ----
+//
+// 画布 2.0 x 1.0：宽高比 **必须**等于 2D 纸面（SketchCanvasView.CANVAS_ASPECT = 2f），
+// 否则 push_stroke 按比例缩放会把图案压扁。
+//
+// 相机距离按"灰板刚好铺满视口"反算：fov_y = 60°，距离 d 处可见高度
+// = 2·d·tan(30°)。让画布高度 1.0 占满再留 8% 边距：
+//     d = 1.0 / (2·tan(30°)) * 1.08 ≈ 0.87 * 1.08 ≈ 0.94
+// 取 0.94。用户进 3D 看到的就是 2D 那张纸原样放大，而不是缩在远处一小块。
+constexpr float kSketchCanvasWidth = 2.0f;
+constexpr float kSketchCanvasHeight = 1.0f;
+constexpr float kSketchCameraDist = 0.94f;
 
 struct FaceDef {
   float normal[3];
@@ -77,6 +106,53 @@ std::vector<Vertex> build_vertices() {
   return v;
 }
 
+// ============================================================================
+// 内置立方体 → 48 字节 primitives::Vertex（与预设 OBJ 走同一条顶点流）
+// ============================================================================
+//
+// 这里只做一件事：把 kFaces 的草稿数据摊成**唯一一种**顶点格式。
+//
+// 【为什么只有一种格式了】
+//   以前有两条路：cube_pipeline_desc 吃 36 字节的 scene_renderer::Vertex，
+//   PBR/模型管线吃 48 字节的 primitives::Vertex。两条路一旦交叉（PBR 拿到
+//   36B 数据按 48B 步长解析），就是"从第二个顶点起每个字段都错位、每个三角形
+//   三个角各自飞走"——用户看到的"立方体炸成几根尖刺"，而 Vulkan 只按步长算
+//   偏移、不校验语义，**一条 validation 消息都没有**。
+//   当时的绕法是"再建一份 48B 缓冲"，那是把两份几何来源的病症固化成代码。
+//   现在的做法是：只产出一份 48B 顶点，所有管线（含 cube.frag）都吃它。
+//
+// 【顶点色为什么是白】
+//   顶点色在 PBR 片元里与材质基色相乘（vColor = inColor * inBaseColor）。
+//   内置立方体的面色是"面标签"（每面一个饱和色，给 cube.frag 区分朝向用），
+//   乘上去会把材质色染掉 —— 那是"16 个材质预设看起来完全一样"的原因。
+//   PBR 通路**完全不用顶点色**（见 t8 缺陷类 2），所以这里写白不影响 PBR；
+//   而 cube.frag 那条调试通路本来就不看材质，白色对它也无害（它按法线明暗）。
+std::vector<prim::Vertex> build_cube_prim_vertices() {
+  const std::vector<Vertex> src = build_vertices();
+  std::vector<prim::Vertex> out;
+  out.reserve(src.size());
+  for (const Vertex& s : src) {
+    prim::Vertex v{};
+    v.position[0] = s.px;
+    v.position[1] = s.py;
+    v.position[2] = s.pz;
+    v.normal[0] = s.nx;
+    v.normal[1] = s.ny;
+    v.normal[2] = s.nz;
+    // 纯白：与材质基色相乘后等于材质基色本身。
+    v.color[0] = 255;
+    v.color[1] = 255;
+    v.color[2] = 255;
+    v.color[3] = 255;
+    // uv 给 0：PBR 着色器不用 uv 的值，但 pbrSceneVS 的顶点流里确实有
+    // location=3（反射产物），所以 48B 的 Vertex 必须留这 8 字节。
+    v.uv[0] = 0.0f;
+    v.uv[1] = 0.0f;
+    out.push_back(v);
+  }
+  return out;
+}
+
 std::vector<std::uint32_t> build_indices() {
   std::vector<std::uint32_t> idx;
   idx.reserve(36);
@@ -92,52 +168,155 @@ std::vector<std::uint32_t> build_indices() {
   return idx;
 }
 
+// 把一个**已有的** IMesh 包成 ILoadedModel。
+//
+// 为什么需要它：`set_scene_items` 只认 `ILoadedModel*`（它同时拥有 mesh 与两个
+// 缓冲，生命周期自洽 —— 见 SceneItem::model 的注释），而内置立方体是**程序化
+// 生成**的，没有 OBJ 文件可读。model_catalog.h 的两个公开工厂都要 OBJ 输入
+// （load_and_upload_model 要路径、upload_model_from_text 要文本），
+// 所以这里做一个最小适配器。
+//
+// 为什么不用"把立方体转成 OBJ 文本再 upload_model_from_text"：
+// 那会**重新上传一份缓冲**，而现成的 vertex_buffer_/index_buffer_ 就在手上 ——
+// 白费一次 GPU 分配，还会让"画面用的是哪份缓冲"变成两个可能。
+//
+// 为什么不去改 model_catalog.h 加一个公开工厂：那是 L3 的公共契约，
+// 为一个只服务本文件的用途扩公共 API 不划算。特例被限制在这个文件里。
+//
+// ⚠️ `load()` 返回的是**合成值**，不是"从文件加载的结果"：name 会标注
+// [procedural]，stats 全 0，source_bounds 就是几何本身的包围盒。
+// 不要把它当成真实的加载记录去读（比如据 stats 做什么重试逻辑）。
+class ProceduralModel final : public prim::ILoadedModel {
+ public:
+  ProceduralModel(std::unique_ptr<prim::IMesh> mesh, const prim::MeshData& cpu,
+                  std::string name)
+      : mesh_(std::move(mesh)), cpu_(cpu), name_(std::move(name)) {
+    result_.data = cpu_;
+    result_.source_bounds = cpu_.bounds;
+    result_.applied_scale = 1.0f;
+    result_.error = prim::MeshLoadError::kNone;
+    result_.message = "程序化生成（无文件来源）";
+  }
+
+  const std::string& name() const override { return name_; }
+  const prim::IMesh* mesh() const override { return mesh_.get(); }
+  const prim::MeshData& cpu_data() const override { return cpu_; }
+  const prim::ModelLoadResult& load() const override { return result_; }
+  prim::u64 gpu_bytes() const override { return mesh_ != nullptr ? mesh_->gpu_bytes() : 0; }
+
+ private:
+  std::unique_ptr<prim::IMesh> mesh_;
+  prim::MeshData cpu_;
+  std::string name_;
+  prim::ModelLoadResult result_;
+};
+
+// mesh 为空 → 返回 nullptr（调用方负责报错）。
+std::unique_ptr<prim::ILoadedModel> wrap_mesh_as_loaded_model(
+    std::unique_ptr<prim::IMesh> mesh, const prim::MeshData& cpu, const std::string& name) {
+  if (mesh == nullptr) return nullptr;
+  return std::unique_ptr<prim::ILoadedModel>(
+      new ProceduralModel(std::move(mesh), cpu, name + " [procedural]"));
+}
+
 // 两条管线描述**故意不放进**上面的匿名 namespace：它们的布局契约必须能被测试
 // 断言（声明在 scene_renderer.h，测试在
 // tests/magicblocks_android_scene_renderer_test.cpp）。"36 字节步长去读 48 字节
 // 数据"这类错误编译期完全看不出来，跑起来也不报错，只能靠断言钉住。
 }  // namespace
 
+// 把 C++ 侧 struct Vertex 的**真实字节布局**描述成反射层的 StructDecl。
+//
+// 这是"反射为唯一权威"这条约束的落地点：反射说 shader 要什么，这里说
+// C++ 实际给什么，两者在 validate_vertex_layout 里**逐字段对账**。
+// 任何一边单独改动都会被挡在建设备之前，而不是变成一张错位后依然"能出图"的画面。
+//
+// 为什么用 offsetof 自动化而不是手抄数字：
+//   手抄的 offset 只是"我以为是那样"。一旦 primitives::Vertex 加字段/改格式，
+//   手抄值不会变，于是校验照样通过、画面开始炸 —— 那正是 36B/48B 那次事故的
+//   复现路径。offsetof 由编译器算，改结构体就自动跟着变。
+//
+// 🔁 注意 field_count 必须与 shader 顶点流的属性个数一致：反射层按
+//   location 升序把第 i 个属性对到第 i 个字段，多一个少一个都直接报错。
+res::reflect::StructDecl vertex_struct_decl() {
+  using prim::Vertex;
+  static const res::reflect::FieldDecl kFields[] = {
+      {"position", offsetof(Vertex, position), sizeof(float) * 3, res::reflect::ScalarKind::Float,
+       static_cast<res::u32>(offsetof(Vertex, normal) - offsetof(Vertex, position) -
+                             sizeof(float) * 3)},
+      {"normal", offsetof(Vertex, normal), sizeof(float) * 3, res::reflect::ScalarKind::Float,
+       static_cast<res::u32>(offsetof(Vertex, color) - offsetof(Vertex, normal) - sizeof(float) * 3)},
+      {"color", offsetof(Vertex, color), 4, res::reflect::ScalarKind::Unorm, 0},
+      {"uv", offsetof(Vertex, uv), sizeof(float) * 2, res::reflect::ScalarKind::Float, 0},
+  };
+  res::reflect::StructDecl d;
+  d.name = "magicblocks::primitives::Vertex";
+  d.size = static_cast<res::u32>(sizeof(Vertex));
+  d.fields = kFields;
+  d.field_count = static_cast<res::u32>(sizeof(kFields) / sizeof(kFields[0]));
+  return d;
+}
+
+// 从 shader 反射拿顶点布局，并**当场**用 struct Vertex 的真值对账。
+//
+// 唯一失败策略是 fail-loud：拿不到契约或对不上，就直接 std::abort()，
+// 绝不"猜一个默认布局继续跑"。理由很直接 —— 猜错的后果是画面裂成尖刺，
+// 而 Vulkan 按步长算偏移、不校验语义，**一条 validation 消息都不会有**。
+// 进程安静地画错图，比进程崩掉难查一百倍。
+res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res::u32 binding) {
+  auto layout = res::reflect::make_vertex_layout(key);
+  if (!layout.ok()) {
+    __android_log_print(ANDROID_LOG_ERROR, "MB",
+                        "[MB][vertex_layout] 反射产出顶点布局失败（入口 %s）: %s",
+                        res::reflect::describe_key(key).c_str(),
+                        layout.status().message.c_str());
+    std::abort();
+  }
+  const res::reflect::StructDecl decl = vertex_struct_decl();
+  const res::Status v = res::reflect::validate_vertex_layout(key, binding, decl);
+  if (!v.ok()) {
+    // 这条消息本身就是"哪里对不上"的完整答案：字段名、offset、宽度、stride 全在里面。
+    __android_log_print(ANDROID_LOG_ERROR, "MB",
+                        "[MB][vertex_layout] C++ 结构体与反射契约不一致（入口 %s 绑定 %u）: %s",
+                        res::reflect::describe_key(key).c_str(), binding, v.message.c_str());
+    std::abort();
+  }
+  return layout.value();
+}
+
 res::PipelineDesc cube_pipeline_desc(res::u32 samples, bool with_depth) {
   res::PipelineDesc desc;
 
-  res::VertexInputBinding binding{};
-  binding.binding = 0;
-  binding.stride = sizeof(Vertex);
-  binding.instanced = false;
-
-  res::VertexAttribute pos{};
-  pos.location = 0;
-  pos.binding = 0;
-  pos.format = res::VertexFormat::Float3;
-  pos.offset = offsetof(Vertex, px);
-
-  res::VertexAttribute nrm{};
-  nrm.location = 1;
-  nrm.binding = 0;
-  nrm.format = res::VertexFormat::Float3;
-  nrm.offset = offsetof(Vertex, nx);
-
-  res::VertexAttribute col{};
-  col.location = 2;
-  col.binding = 0;
-  col.format = res::VertexFormat::Float3;
-  col.offset = offsetof(Vertex, r);
-
-  desc.vertexLayout.bindings.push_back(binding);
-  desc.vertexLayout.attributes.push_back(pos);
-  desc.vertexLayout.attributes.push_back(nrm);
-  desc.vertexLayout.attributes.push_back(col);
+  // 【布局：48 字节 primitives::Vertex，与模型/PBR 管线**完全同一条流**】
+  //
+  // 以前这里是 36 字节的 scene_renderer::Vertex（pos3/nrm3/col3 全 float）。
+  // 改成 48 字节不是为了统一好看，是为了消灭"两种顶点格式"这个 bug 温床：
+  // 两条流一旦交叉就是三角形炸开且零报错（见 build_cube_prim_vertices 的注释），
+  // 而交叉是必然会发生的 —— 谁也没法保证下一个人不会把 cube 的缓冲绑到
+  // 模型管线上。现在只有一种格式，交叉也无从发生。
+  //
+  // 顶点色换成 RGBA8 归一化（location 2）是配套的：cube.frag 读到的还是 0..1，
+  // 乘法口径不变。
+  //
+  // 【布局不再手写】数字（location / format / offset）以前是照 .slang 源码抄的。
+  // 抄错了不会编译报错，只会让"从第二个顶点起每个字段都错位"：
+  // 立方体炸成尖刺，而 Vulkan 零报错（它只按 stride 算偏移，不校验语义）。
+  // l3SceneVS 的实例参数就踩过这个坑 —— 源码写 4..10，slangc 实际给 8..14。
+  // 现在 location / format / stride 全部来自反射产物，offset 来自 offsetof，
+  // 两者在 reflected_vertex_layout 里对账，对不上就 abort。
+  desc.vertexLayout = reflected_vertex_layout(res::reflect::EntryKey{"scene", "cubeVS", "vertex"}, 0);
 
   res::ShaderModule vs;
   vs.stage = res::ShaderStage::Vertex;
-  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeVert);
-  vs.size_bytes = magicblocks::shaders::kCubeVertSize;
+  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeVS);
+  vs.size_bytes = magicblocks::shaders::kCubeVSSize;
+  vs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kCubeVS");
 
   res::ShaderModule fs;
   fs.stage = res::ShaderStage::Fragment;
-  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeFrag);
-  fs.size_bytes = magicblocks::shaders::kCubeFragSize;
+  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeFS);
+  fs.size_bytes = magicblocks::shaders::kCubeFSSize;
+  fs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kCubeFS");
 
   desc.stages.push_back(vs);
   desc.stages.push_back(fs);
@@ -187,36 +366,160 @@ res::PipelineDesc cube_pipeline_desc(res::u32 samples, bool with_depth) {
 res::PipelineDesc model_pipeline_desc(res::u32 samples, bool with_depth) {
   res::PipelineDesc desc = cube_pipeline_desc(samples, with_depth);
 
-  desc.vertexLayout.bindings.clear();
-  desc.vertexLayout.attributes.clear();
+  // 顶点布局同样由反射决定，并且**用的是另一个入口**（l3SceneVS）：模型管线与
+  // 立方体管线吃同一份 48B 数据，但着色器入口不同，反射契约也可能不同 ——
+  // 各自独立校验，谁被改坏了就报谁，不会互相掩护。
+  desc.vertexLayout =
+      reflected_vertex_layout(res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"}, 0);
+  return desc;
+}
 
-  res::VertexInputBinding binding{};
-  binding.binding = 0;
-  binding.stride = static_cast<res::u32>(sizeof(primitives::Vertex));
-  binding.instanced = false;
+// ---------------------------------------------------------------- PBR 管线
+//
+// PBR 管线与 model_pipeline_desc 的区别只有三处，但三处都必须说清楚：
+//
+//   ① 实例属性（binding 1）。PBR 的参数（base_color/roughness/metallic/emissive）
+//      走**逐实例属性**而不是 push constant —— 这是 material.h 的设计表里
+//      明确算过的那笔账：走 push constant 的话"换一个材质"= 一次 push + 一次 draw，
+//      材质数直接等于 drawcall 数。走实例属性时同一 draw 里可以有任意多材质。
+//      内置立方体本来不用实例属性，所以要给 PBR 补上 binding 1。
+//
+//   ② 命名描述符槽位表。PBR 片元要 3 张表（辐照度立方体、预滤波立方体、BRDF LUT），
+//      这是 L1 的 PipelineDesc::descriptorSlots 存在的理由（X1 的
+//      sampled_texture_slots 只能表达"一个 binding 里的 N 个 2D 纹理数组"，
+//      表达不了"binding 1 是立方体、binding 2 是 2D"）。
+//
+//   ③ 混合与深度按材质来。不透明预设：不混合、写深度；玻璃：alpha 混合、不写深度。
+//      两者是**不同的管线**（同 ShaderKey 不同 raster 会派生出不同管线），
+//      所以 SceneRenderer 按当前材质是否透明分别缓存。
+//
+// 顶点布局与 model_pipeline_desc **完全相同**（48B primitives::Vertex）：
+// 预设模型与 PBR 共用同一份网格数据，切材质只换管线不换几何。
+res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool transparent) {
+  // 从模型管线起步：顶点布局（binding 0 的 48B Vertex）已经在里面了。
+  res::PipelineDesc desc = model_pipeline_desc(samples, with_depth);
 
-  res::VertexAttribute pos{};
-  pos.location = 0;
-  pos.binding = 0;
-  pos.format = res::VertexFormat::Float3;
-  pos.offset = static_cast<res::u32>(offsetof(primitives::Vertex, position));
+  // ---- ② 整个顶点布局改由**反射**产出，不再手写 location/offset/stride ----
+  //
+  // 旧写法是手工敲一串 `attr(4, ..., Float4, offsetof(...))`，注释写着"与
+  // shaders/pbr_scene.vert 的 location 4..10 逐项对应"。它是**错的**，而且错得
+  // 无声：
+  //
+  //   Slang 编译多参数 vertex entry point 时无视 `[[vk::location]]`，按参数
+  //   顺序累积分配。`pbrSceneVS(MeshVert v, InstAttr i)` 里 MeshVert 有 4 个
+  //   字段，于是 InstAttr 首字段从 4 被推到 8，整条实例流 4..10 → 8..14。
+  //
+  //   手写 4..10 → 引擎把 112B InstanceAttribs 填在 location 4..10，驱动按
+  //   SPIR-V 在 8..14 取 → shader 读到的 model 矩阵是邻位垃圾 → 顶点全被投影
+  //   到画面外 → **空图**。管线创建成功、提交成功、验证层一句话都不报。
+  //
+  // 现在从烘焙契约直接生成：location / format / offset / stride / instanced
+  // 全部来自反射，`make_vertex_layout` 内部还会过 `validate_vertex_layout_shape`。
+  // 源里写 4 而产物是 8 时，这里自然跟着产物走，不会再分叉。
+  {
+    // 与 cube/model 两条管线走**同一个**校验入口：布局来自反射，offset/宽度
+    // 来自 offsetof(struct Vertex)，对不上就 abort。
+    //
+    // 这里以前只调 make_vertex_layout（不校验 C++ 侧），于是"反射说 location 3
+    // 是 float2 @ 40，而 C++ 把 uv 挪到了别处"这种事不会被发现 —— 布局本身
+    // 自洽，只是它描述的不是我们实际喂进去的那份数据。
+    desc.vertexLayout =
+        reflected_vertex_layout(res::reflect::EntryKey{"pbr", "pbrSceneVS", "vertex"}, 0);
+  }
 
-  res::VertexAttribute nrm{};
-  nrm.location = 1;
-  nrm.binding = 0;
-  nrm.format = res::VertexFormat::Float3;
-  nrm.offset = static_cast<res::u32>(offsetof(primitives::Vertex, normal));
+  // ---- 着色器 ----
+  desc.stages.clear();
+  {
+    res::ShaderModule vs{};
+    vs.stage = res::ShaderStage::Vertex;
+    vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPbrSceneVS);
+    vs.size_bytes = magicblocks::shaders::kPbrSceneVSSize;
+    vs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPbrSceneVS");
+    desc.stages.push_back(vs);
+  }
+  {
+    res::ShaderModule fs{};
+    fs.stage = res::ShaderStage::Fragment;
+    fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPbrSceneFS);
+    fs.size_bytes = magicblocks::shaders::kPbrSceneFSSize;
+    fs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPbrSceneFS");
+    desc.stages.push_back(fs);
+  }
 
-  res::VertexAttribute col{};
-  col.location = 2;
-  col.binding = 0;
-  col.format = res::VertexFormat::UByte4Norm;
-  col.offset = static_cast<res::u32>(offsetof(primitives::Vertex, color));
+  // ---- 2) 命名槽位表（IBL 三组表，共 7 个 binding）----
+  //
+  // 【改由反射直出，不再手写 7 条】手写表的性质和顶点布局手写完全一样：
+  // 它是"我认为 shader 声明了这几个 binding"的第二个真值，会和产物漂移。
+  // 漂移后的症状是**绑定号错位**——SSAO/IBL 的某张图落到别的槽位上，
+  // 画面是"金属反射出一片与背景无关的颜色"或"BRDF 项全黑"，而
+  // Vulkan 只会在验证层里报一句 binding 不存在的警告（甚至不报，因为
+  // 描述符集按 layout 建、按 layout 绑，错位完全合法）。
+  //
+  // 反射表里 `uPrefiltered` 是一条 `set=0 binding=1 count=5`；L1 的
+  // DescriptorSlot 没有数组概念，make_descriptor_slots 会把它展开成
+  // binding 1..5 五个独立槽位 —— 展开口径由 L1 统一负责，这里不重复。
+  desc.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥（L1 校验会拒绝同时非空）
+  desc.descriptorSlots.clear();
+  {
+    const res::reflect::EntryKey fs_key{"pbr", "pbrSceneFS", "fragment"};
+    auto slots = res::reflect::make_descriptor_slots(fs_key);
+    if (!slots.ok()) {
+      // 拿不到就无从建 pipeline layout。静默用空表会让描述符集**少 7 个绑定**，
+      // 后果是 bind_sampled_cube 时找不到槽位 → 每次绘制都在绑定时失败，
+      // 而失败信息会指向"绑定"，把根因（反射表过期）藏起来。所以在这里就炸掉。
+      std::fprintf(stderr,
+                   "[MB][pbr_pipeline_desc] 反射产出描述符槽位失败（入口 pbr/pbrSceneFS/fragment）: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    desc.descriptorSlots = slots.take();
+  }
+  // 逐项与"渲染器实际会去绑的槽位"对账。这张期望表是**下游约定**（record_pbr_scene
+  // 里用的 kPbrBinding* 常量），它和反射是两条独立来源 —— 两边比上了才说明
+  // "shader 声明的位置"与"引擎绑定的位置"是同一个。少了这一步，反射槽位表就算
+  // 正确，绑定代码仍可能照旧写死在错位置，而两边都很"自洽"。
+  {
+    struct Expect {
+      res::u32 binding;
+      res::DescriptorKind kind;
+    };
+    std::vector<Expect> want;
+    want.push_back({kPbrBindingIrradiance, res::DescriptorKind::Cube});
+    for (res::u32 i = 0; i < kPbrPrefilterLevels; ++i) {
+      want.push_back({kPbrBindingPrefilteredBase + i, res::DescriptorKind::Cube});
+    }
+    want.push_back({kPbrBindingBrdfLut, res::DescriptorKind::Texture2D});
+    if (want.size() != desc.descriptorSlots.size()) {
+      std::fprintf(stderr,
+                   "[MB][pbr_pipeline_desc] 描述符槽位数量对不上：反射 %zu 个，绑定侧约定 %zu 个\n",
+                   desc.descriptorSlots.size(), want.size());
+      std::abort();
+    }
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      const res::DescriptorSlot& got = desc.descriptorSlots[i];
+      if (got.set != 0 || got.binding != want[i].binding || got.kind != want[i].kind) {
+        std::fprintf(stderr,
+                     "[MB][pbr_pipeline_desc] 描述符槽位 #%zu 对不上：反射 {set=%u,binding=%u,kind=%d}，"
+                     "绑定侧约定 {set=0,binding=%u,kind=%d}\n",
+                     i, got.set, got.binding, static_cast<int>(got.kind), want[i].binding,
+                     static_cast<int>(want[i].kind));
+        std::abort();
+      }
+    }
+  }
 
-  desc.vertexLayout.bindings.push_back(binding);
-  desc.vertexLayout.attributes.push_back(pos);
-  desc.vertexLayout.attributes.push_back(nrm);
-  desc.vertexLayout.attributes.push_back(col);
+  // ---- ③ 混合与深度 ----
+  desc.blend.enabled = transparent;
+  desc.depth.depthTest = with_depth;
+  // 透明不写深度：否则玻璃会挡住它后面本来应该透出来的东西。
+  desc.depth.depthWrite = with_depth && !transparent;
+  desc.depth.depthOp = res::CompareOp::LessOrEqual;
+  desc.raster.cull = res::CullMode::None;  // 与模型管线同口径（绕序来自第三方导出器）
+
+  // push constant 用 96 字节布局（view_proj + viewport + misc），
+  // 与 shaders/pbr_scene.vert/.frag 的声明逐字段对应。
+  desc.push_constant_bytes = static_cast<res::u32>(sizeof(PbrPushConstants));
+  desc.samples = samples;
   return desc;
 }
 
@@ -242,7 +545,29 @@ bool SceneRenderer::init(std::string* err) {
   if (!dr.ok()) return fail("创建设备失败: " + dr.message());
   device_ = dr.take();
 
-  return create_resources(err);
+  if (!create_resources(err)) return false;
+
+  // ==========================================================================
+  // 默认 IBL 在这里就绪 —— **必须早于 attach_surface**
+  // ==========================================================================
+  //
+  // 为什么时序这么关键(这个 bug 不报错,只表现为"默认环境像没生效"):
+  //   attach_surface → rebuild_pbr_pipelines() 开头有一句
+  //     if (ibl_irradiance_ == nullptr || ibl_brdf_lut_ == nullptr ||
+  //         ibl_prefiltered_.empty()) return true;      // 直接返回,不建管线
+  //   也就是说 IBL 没就绪时 PBR 管线**根本不会被创建**。之后 record_into 里
+  //   pbr_ready() 为假 → 画面一路落到 cube.frag 老通路。用户看到的还是老画面,
+  //   而任何日志里都不会出现错误。
+  //   所以"先建默认 IBL、再 attach"是这条链唯一的正确顺序。
+  //
+  // 顺序上 BRDF LUT 先建:它是环境无关的纯函数,且 build_ibl_brdf_lut 是全套
+  // 预计算里最贵的一段(本机 Release 实测 256² 约 6.1 秒)。以前它被放在
+  // set_sky_box 里,于是**每换一次天空盒**都要重算一份逐字节相同的结果 ——
+  // 真机 19.7 秒的等待里有约三分之一花在这上面。现在它只在进程启动时算一次。
+  if (!create_brdf_lut_once(err)) return false;
+  if (!create_neutral_ibl(err)) return false;
+
+  return true;
 }
 
 bool SceneRenderer::create_resources(std::string* err) {
@@ -252,7 +577,9 @@ bool SceneRenderer::create_resources(std::string* err) {
     return false;
   };
 
-  const std::vector<Vertex> verts = build_vertices();
+  // 只产出一份顶点数据：48 字节 primitives::Vertex。
+  // **不再有第二份 36 字节的**（那是 36B/48B 交叉 bug 的温床，见 Vertex 的注释）。
+  const std::vector<prim::Vertex> verts = build_cube_prim_vertices();
   const std::vector<std::uint32_t> inds = build_indices();
 
   // 分配器的桶不会自动长页，必须显式预取（L1 既定契约）。
@@ -266,7 +593,7 @@ bool SceneRenderer::create_resources(std::string* err) {
 
   // 顶点缓冲
   res::BufferDesc vbd;
-  vbd.size = verts.size() * sizeof(Vertex);
+  vbd.size = verts.size() * sizeof(prim::Vertex);
   vbd.usage = res::BufferUsage::Vertex;
   auto vb = device_->create_buffer(vbd);
   if (!vb.ok()) return fail("创建顶点缓冲失败: " + vb.message());
@@ -288,6 +615,32 @@ bool SceneRenderer::create_resources(std::string* err) {
   }
   index_count_ = static_cast<std::uint32_t>(inds.size());
   index_buffer_->flush_pending();
+
+  // 把内置立方体也包成 ILoadedModel，让 cube 与预设 OBJ 走**同一条**类型路径
+  // （set_scene_items 只认 ILoadedModel*）。这样"cube 是特例"的分支不会再出现
+  // —— 以前每加一条特例，就多一处"某个分支忘了同步"的静默错。
+  //
+  // 这里用 create_mesh 直接包现成的两个缓冲：缓冲所有权仍在本类
+  // （vertex_buffer_/index_buffer_），IMesh 按约定**不拥有**它们，随本类一起析构。
+  // 所以 cube_model_ 的生命周期必须短于那两个 unique_ptr —— 它们是同族成员，
+  // 声明顺序上 cube_model_ 在 vertex_buffer_/index_buffer_ **之前**，析构顺序相反，
+  // 正好满足。
+  prim::MeshData cube_data;
+  cube_data.vertices = verts;
+  cube_data.indices = inds;
+  // 包围盒按立方体半边长 0.5 给（与 kFaces 的角点一致）。
+  // 现在没有消费者（剔除只在 l3_cli 的 ECS 路径上），但漏填会让将来接剔除时
+  // 变成一个"物体被整块剔掉"的静默错。
+  cube_data.bounds.min[0] = -0.5f;
+  cube_data.bounds.min[1] = -0.5f;
+  cube_data.bounds.min[2] = -0.5f;
+  cube_data.bounds.max[0] = 0.5f;
+  cube_data.bounds.max[1] = 0.5f;
+  cube_data.bounds.max[2] = 0.5f;
+  cube_model_ = wrap_mesh_as_loaded_model(
+      prim::create_mesh(vertex_buffer_.get(), index_buffer_.get(), 1, cube_data), cube_data,
+      "builtin-cube");
+  if (cube_model_ == nullptr) return fail("创建内置立方体的 ILoadedModel 失败");
 
   // 管线(attach 之前的初始管线永远是 1x:此时还没有交换链)
   auto pr = device_->create_pipeline(cube_pipeline_desc(1, false));
@@ -548,7 +901,20 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   // 环绕关系：eye = center + dist * back，看向 center，up 用 R 的列 1。
   // 列 1 与列 2 天然正交，所以 make_look_at 不会退化——前提是
   // 四元数保持单位长度（Kotlin 每次右乘后都归一化）。
-  const float dist = 2.6f / (scale > 0.05f ? scale : 0.05f);
+  // 相机距离。
+  //
+  // 立方体/模型：2.6，那是内建立方体（边长 1）的最佳观赏距离。
+  // 涂鸦玩法：**按画布尺寸算**，让灰板刚好铺满视口 —— 用户的要求是
+  // "画笔占用多少，3D 画面也是如此"，即 3D 里看到的就是 2D 那块纸。
+  //
+  // 推导：fov_y = 60° 时，距离 d 处可见高度 = 2·d·tan(30°)。要画布高度
+  // （kSketchCanvasHeight）刚好占满，取 d = h / (2·tan30°)。再留 8% 边距
+  // 免得边缘贴死 viewport（那会让用户觉得"被裁掉了"）。
+  //
+  // 注意这里**只改距离、不改画布几何**：画布的宽高比仍是 2:1，与 2D 纸面一致；
+  // 距离只决定它在大屏幕上占多大。
+  const float dist_base = (play_mode_ == "sketch") ? kSketchCameraDist : 2.6f;
+  const float dist = dist_base / (scale > 0.05f ? scale : 0.05f);
 
   // ==========================================================================
   // 平移 == **纯视口平移**：视点恒在世界原点，只有眼睛在动
@@ -619,6 +985,38 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   const prim::Mat4 proj = prim::make_perspective(60.f * kPi / 180.f, aspect, 0.1f, 100.f);
   const prim::Mat4 view_proj = proj * view;
 
+  // 记住本帧的姿态：触摸求交必须复用**同一个相机**，否则"手指点在 A、
+  // 笔画出现在 B"。sync_session_camera 用与上面完全相同的公式重建相机。
+  //
+  // 【注意顺序】必须放在 PBR 分支之前：PBR 分支提前 return，漏掉这段会让
+  // 触摸求交读到上一帧的姿态（表现为笔迹整体偏移一点，很难看出来）。
+  last_q_[0] = qx;
+  last_q_[1] = qy;
+  last_q_[2] = qz;
+  last_q_[3] = qw;
+  last_scale_ = scale;
+  last_pan_[0] = pan_x;
+  last_pan_[1] = pan_y;
+
+  // ============================== PBR 通路 ==============================
+  //
+  // 条件：没有激活玩法（涂鸦有自己的管线）、PBR 就绪（有 IBL + 管线）。
+  //
+  // 为什么要和涂鸦玩法并列而不是嵌在里面：涂鸦的网格已经是**世界坐标 + 逐实例
+  // 颜色**，它的板结在 features/sketch 里，与 PBR 的材质语义无关。两者同时
+  // 可用会让"当前这一帧画什么"变成三个分支的乘积，不值得。
+  {
+    // 每帧无条件清屏（见下面 begin_pass 处的长注释）。这里仍然调一次
+    // content_unchanged() 只为维护 last_pose_ 记录，结果不再参与 clear 决策 ——
+    // 传 false 下去就是"别跳过 clear"。
+    (void)content_unchanged(qx, qy, qz, qw, scale, pan_x, pan_y);
+    if (play_mode_ != "sketch" && pbr_ready()) {
+      if (!upload_material_instance(err)) return false;
+      return record_pbr_scene(cmd, target, view_proj, view, qx, qy, qz, qw, scale, pan_x,
+                              pan_y, /*static_frame=*/false, err);
+    }
+  }
+
   // 模型矩阵：**恒等**。物体待在世界原点不动，旋转全部由上面的相机实现。
   //
   // 这里曾经是 `world = rot_yaw * rot_pitch`（转物体）。改掉的两个理由：
@@ -636,23 +1034,24 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   std::memcpy(pc.view_proj, view_proj.m, sizeof(pc.view_proj));
   std::memcpy(pc.world, world.m, sizeof(pc.world));
 
-  // ── 跳过整屏清除（性能优化 ①）────────────────────────────────────────
+  // 【已废弃：跳过整屏清除】
   //
-  // 2160x1440 @ MSAA4 的整屏 clear 是一趟 ~1240 万像素的写带宽，实测就是
-  // 这个场景 15.5ms/帧里的大头。画面**没变化**时这一趟是纯浪费：交换链图
-  // 里本来就还是上一帧画好的内容，LOAD 而不是 CLEAR 就能得到同样的一帧。
+  // 这里曾经有一个"画面没变化就 LOAD 上一帧、不 clear"的优化，判据是
+  // content_unchanged()（相机姿态 / 玩法 / MSAA / 尺寸 / 笔画版本号都没变）。
+  // 它在**任何**会动画的画面上都不成立：交换链是 mailbox/fifo 多图轮转，
+  // "上一帧"指的是同一张图上次被画时，而那张图里残留的是当时的内容。
+  // 相机一动，旧区域不会被新 draw 覆盖到，LOAD 下来就原样留在屏幕上 ——
+  // 表现为拖影、历史轮廓叠加。涂鸦里尤其明显（灰板面积大、还开 alpha 混合）。
   //
-  // 判据（全部满足才跳过）：
-  //   * 构图没变：型号 / 玩法 / MSAA / 上屏分辨率 / 目标尺寸 都相同
-  //   * 姿态没变：七个相机参数逐位相同
-  //   * 玩法画面没变：sketch 的笔画几何版本号相同（见 sketch_revision_）
+  // 现在**每帧无条件清屏**。理由是这条优化省下的带宽换不回正确性：
+  // 一旦画面里任何东西动了（相机旋转、模型动画、玩法内容变化），它就
+  // 开始叠加历史帧；而"画面对不对"比"省一趟 clear"重要得多。
   //
-  // 注意 clear 标志**参与 render pass 兼容性比较**（AttachmentShape 有
-  // clear_color/clear_depth），所以这里只能走"管线自带 pass 恒 CLEAR"之外的
-  // 那条路：设备帧会在 pass_compatible 判定失败时**按本次形状新建 pass**。
-  // 也就是说 clear=false 时不能复用管线自带 pass，必须让后端自建 —— 这正是
-  // vulkan_device_frame.cpp 里已经实现好的分工，不需要额外改动。
-  const bool static_frame = content_unchanged(qx, qy, qz, qw, scale, pan_x, pan_y);
+  // content_unchanged() 仍然保留并每帧调用：它把本帧姿态记进 last_pose_，
+  // 还有别处（如触摸求交）依赖这份记录。
+  const bool same_as_last = content_unchanged(qx, qy, qz, qw, scale, pan_x, pan_y);
+  (void)same_as_last;  // 只用来更新记录，不再参与 clear 决策
+  const bool static_frame = false;
   res::RenderPassDesc pass{};
   pass.target = target;
   pass.clear_color = !static_frame;
@@ -677,15 +1076,8 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   sc.height = static_cast<dev::u32>(height_);
   if (auto s = cmd->set_scissor(sc); !s.ok()) return fail("set_scissor: " + s.message);
 
-  // 记住本帧的姿态：触摸求交必须复用**同一个相机**，否则"手指点在 A、
-  // 笔画出现在 B"。sync_session_camera 用与上面完全相同的公式重建相机。
-  last_q_[0] = qx;
-  last_q_[1] = qy;
-  last_q_[2] = qz;
-  last_q_[3] = qw;
-  last_scale_ = scale;
-  last_pan_[0] = pan_x;
-  last_pan_[1] = pan_y;
+  // （姿态记录已提前到 view_proj 之后 —— PBR 分支会提前 return，漏掉的话
+  //   触摸求交会读到上一帧姿态。这里不再重复。）
 
   // ============================== 涂鸦玩法 ==============================
   //
@@ -758,9 +1150,9 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
     return fail("bind_pipeline: " + s.message);
   }
 
-  constexpr dev::u32 kStageVertex = 0x1u;
-  constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(kStageVertex | kStageFragment, 0, sizeof(pc), &pc); !s.ok()) {
+  // stage 位取自当前绑定管线真实声明的 push 块（见 VulkanCommandList::push_constants）。
+  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc);
+      !s.ok()) {
     return fail("push_constants: " + s.message);
   }
   if (auto s = cmd->bind_vertex_buffer(vb->id(), 0, 0); !s.ok()) {
@@ -884,6 +1276,1334 @@ void SceneRenderer::clear_model() {
   model_name_.clear();
 }
 
+// ---------------------------------------------------------------- 场景 item
+
+// 按 (模型指针, 首次出现序) 排序后分组。
+//
+// 【为什么第一关键字是**指针地址**而不是 IMesh::id()】
+//   id() 看起来是天然的分组键，但它有两个坑，都会让"同一批 item 换个顺序
+//   就换一种画法"：
+//     ① IMesh::id() 是 u32，kInvalidMeshId == 0，而 0 在稀疏表语义里是
+//        "合法但全 0"的保留值 —— 两个不同 mesh 都可能拿到 0；
+//     ② 内置立方体目前根本没有 MeshId 体系（它是 create_mesh 里现给的 1，
+//        预设 OBJ 的 id 由 loader 决定），两套编号没有共同的上位规则。
+//   用指针地址做第一关键字，唯一性由对象本身保证，不依赖任何人正确分配 id。
+//
+// 【为什么第二关键字是"首次出现序"而不是别的】
+//   指针地址只保证"不同模型不混在一组"，不保证同一批 item 的**组间顺序**稳定
+//   （换一次分配就可能变）。首次出现序让顺序完全由调用方的 items 数组决定 ——
+//   调用方给同样的 items，就得到同样的绘制顺序，截图 diff 不会抖动。
+std::vector<SceneRenderer::ItemGroup> SceneRenderer::build_item_groups() const {
+  std::vector<ItemGroup> groups;
+  if (scene_items_.empty()) return groups;
+
+  // 先按 (指针, 首现序) 排出稳定顺序的索引序列。
+  std::vector<std::uint32_t> order(scene_items_.size());
+  for (std::uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(),
+                   [this](std::uint32_t a, std::uint32_t b) {
+                     const auto* pa = scene_items_[a].model;
+                     const auto* pb = scene_items_[b].model;
+                     if (pa != pb) return pa < pb;  // 指针地址：见上方说明
+                     return a < b;                  // 同模型 → 首现序
+                   });
+
+  // 再按相邻同模型切组。因为排序是稳定的、且 instance 下标**必须等于**
+  // scene_items_ 里的下标（实例缓冲就是按那个顺序排的），所以这里要求
+  // 同模型的 item 在 scene_items_ 里出现时，它们的下标能构成连续区间。
+  // 不连续时不能强行合并（会取错材质），拆成多个组 —— 代价是多次 draw，
+  // 正确性优先。
+  for (std::uint32_t idx : order) {
+    const prim::ILoadedModel* m = scene_items_[idx].model;
+    if (!groups.empty() && groups.back().model == m &&
+        groups.back().first_instance + groups.back().instance_count == idx) {
+      ++groups.back().instance_count;
+      continue;
+    }
+    ItemGroup g;
+    g.model = m;
+    g.first_instance = idx;
+    g.instance_count = 1;
+    const prim::IMesh* mesh = m != nullptr ? m->mesh() : nullptr;
+    g.index_count = mesh != nullptr ? mesh->index_count() : 0;
+    groups.push_back(g);
+  }
+  return groups;
+}
+
+// 顶点流与该材质所用 shader 的反射要求是否一致。
+//
+// 【这是 36B/48B 那个 bug 的**唯一**防线】
+//
+//   历史故障：内置立方体顶点 36 字节（pos3+nrm3+col3），模型网格 48 字节
+//   （pos3+pad / nrm3+pad / RGBA8+uv2+pad）。用 48B 步长去读 36B 数据时，
+//   **Vulkan 不报任何错**，画面上是"每个三角形的三个角各自飞走"。
+//   所以这条校验宁可拒绝，也不能放行。
+//
+//   权威来源是 shader 反射（magicblocks_shader_reflection.h 的烘焙产物）：
+//     MaterialDesc → ShaderKey → 源文件名 → EntryKey → 反射出的 VertexStream
+//                                              → 与 C++ 结构体逐字段对账
+//   "逐字段对账"由 res::reflect::validate_vertex_layout 完成：它比对
+//   stride / 每个 location 的格式与偏移 / 标量种类，任何一项不符都带
+//   **字段名与 location** 报出来，不需要人肉反推。
+//
+// 【当前覆盖范围】已验证流 0（逐顶点，48B）。流 1（逐实例 112B）尚未对账，
+//   因为 InstanceAttribs 的字段声明不在本文件里 —— 见函数末尾的说明。
+bool SceneRenderer::check_item_vertex_contract(const SceneItem& item, std::string* err) const {
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) *err = m;
+    return false;
+  };
+  if (item.model == nullptr) {
+    return fail("set_scene_items: 有一项的 model 为空（必须是有效的 ILoadedModel 指针）");
+  }
+  const prim::IMesh* mesh = item.model->mesh();
+  if (mesh == nullptr) {
+    return fail("set_scene_items: model->mesh() 为空（ILoadedModel 不完整）");
+  }
+  if (mesh->vertex_buffer() == nullptr) {
+    return fail("set_scene_items: mesh 的 vertex_buffer 为空");
+  }
+  if (mesh->index_buffer() == nullptr) {
+    return fail("set_scene_items: mesh 的 index_buffer 为空");
+  }
+  if (mesh->index_count() == 0) {
+    return fail("set_scene_items: mesh 的 index_count 为 0（画不出任何东西）");
+  }
+
+  // ---- 材质 → Slang 模块 + 顶点入口 ----
+  //
+  // ShaderKey 里只有 name_hash，**反推不出名字**。所以按已知模板名逐个哈希比对
+  // 来确定它属于哪个模板。比不了就报错，绝不猜一个默认模板 —— 猜错等于拿 A 的
+  // 顶点契约给 B 放行，正是本函数要防的事。
+  const prim::MaterialDesc* md = nullptr;
+  if (material_table_ != nullptr) md = material_table_->desc_of(item.material);
+  if (md == nullptr) {
+    return fail("set_scene_items: 材质槽位 " + std::to_string(item.material) +
+                " 在材质表里查不到（槽位必须来自 IMaterialTable::intern）");
+  }
+  // 6 模块落地后一个 .slang 容纳多条管线，所以归属是 (模块名, 具名入口) 一对，
+  // 不再是"源文件名 + main"。入口名带模块前缀，天然唯一。
+  const char* shader_module = nullptr;
+  const char* shader_entry = nullptr;
+  if (md->shader.name_hash == prim::make_shader_key(prim::shader_names::kStandardPbr).name_hash) {
+    shader_module = "pbr";
+    shader_entry = "pbrSceneVS";  // std_pbr 对应的顶点入口
+  }
+  if (shader_module == nullptr) {
+    return fail(
+        "set_scene_items: 材质槽位 " + std::to_string(item.material) +
+        " 的 ShaderKey(name_hash=" + std::to_string(md->shader.name_hash) +
+        ") 没有登记对应的反射入口 —— 目前只有 std_pbr → pbr/pbrSceneVS 这一条映射。"
+        "未登记的 shader 不能放行：放行就等于不校验顶点流，36B/48B 步长错配会在"
+        "完全没有报错的情况下把几何炸开。");
+  }
+
+  // ---- 查反射 ----
+  //
+  // 三元组 (module, entry, stage) 任一为空都会被 find_entry 明确拒绝，
+  // 不会退化成"查到一个最像的"。
+  const res::reflect::EntryKey key{shader_module, shader_entry, "vertex"};
+  auto spec = res::reflect::find_vertex_input(key);
+  if (!spec.ok()) {
+    return fail("set_scene_items: 查不到 " + res::reflect::describe_key(key) +
+                " 的顶点流反射: " + spec.status().message);
+  }
+
+  // ---- 与 C++ 结构体逐字段对账 ----
+  //
+  // 这张 decl 是"我认为 primitives::Vertex 长这样"的声明，用 offsetof 写成
+  // 编译期常量；校验器拿它和**反射表**比。两边都由独立来源决定，才能互相纠错 ——
+  // 这正是"校验 C++ 结构体的 offsetof 与反射结果逐字段一致"的要求。
+  const res::reflect::FieldDecl kFields[] = {
+      {"position", static_cast<res::u32>(offsetof(prim::Vertex, position)), 12,
+       res::reflect::ScalarKind::Float, 4},
+      {"normal", static_cast<res::u32>(offsetof(prim::Vertex, normal)), 12,
+       res::reflect::ScalarKind::Float, 4},
+      {"color", static_cast<res::u32>(offsetof(prim::Vertex, color)), 4,
+       res::reflect::ScalarKind::Unorm, 0},
+      {"uv", static_cast<res::u32>(offsetof(prim::Vertex, uv)), 8,
+       res::reflect::ScalarKind::Float, 4},
+  };
+  const res::reflect::StructDecl decl{"primitives::Vertex",
+                                      static_cast<res::u32>(sizeof(prim::Vertex)), kFields, 4};
+  // binding 0 = 逐顶点流（pbr_scene.vert 反射出来的流 0，stride 48）。
+  const res::Status vst = res::reflect::validate_vertex_layout(*spec.value(), 0, decl);
+  if (!vst.ok()) {
+    return fail(
+        "set_scene_items: mesh 的顶点流与该材质的 shader 契约不一致（这会让三角形的三个角"
+        "各自飞走，而 Vulkan 一句话都不报）—— " + vst.message);
+  }
+
+  // ---- 流 1（逐实例 112B）：primitives::InstanceAttribs 的逐字段对账 ----
+  //
+  // 为什么必须补这一段：流 0 查过不等于流 1 查过。实例属性错位的症状比顶点错位
+  // 更隐蔽 —— 模型矩阵四列全是垃圾，所有顶点被投影到屏幕外，**画面全空且零报错**
+  // （2026-11-14 真实事故就是这个：手写表写 4..10，产物是 8..14）。
+  // 只查流 0 时，那场事故照样能溜过去。
+  //
+  // offset 一律用 offsetof 写，不写字面量：字面量是第二个真值，会漂移。
+  const res::reflect::FieldDecl kInstFields[] = {
+      // model[16] 是 4 个 vec4，slang 侧对应 inModel0..3 四条 location。
+      {"model0", static_cast<res::u32>(offsetof(prim::InstanceAttribs, model) + 0), 16,
+       res::reflect::ScalarKind::Float, 0},
+      {"model1", static_cast<res::u32>(offsetof(prim::InstanceAttribs, model) + 16), 16,
+       res::reflect::ScalarKind::Float, 0},
+      {"model2", static_cast<res::u32>(offsetof(prim::InstanceAttribs, model) + 32), 16,
+       res::reflect::ScalarKind::Float, 0},
+      {"model3", static_cast<res::u32>(offsetof(prim::InstanceAttribs, model) + 48), 16,
+       res::reflect::ScalarKind::Float, 0},
+      {"base_color", static_cast<res::u32>(offsetof(prim::InstanceAttribs, base_color)), 16,
+       res::reflect::ScalarKind::Float, 0},
+      // emissive 是 float[3]（12B），但 shader 侧打包成 vec4（location 13，
+      // 80..95 跨 emissive + roughness）。宽度按 16 声明是**故意的**：
+      // 它描述的是这条 location 覆盖的字节跨度，不是 emissive 自己的 sizeof。
+      {"material", static_cast<res::u32>(offsetof(prim::InstanceAttribs, emissive)), 16,
+       res::reflect::ScalarKind::Float, 0},
+      // location 14 = metallic + _pad。起点是 metallic，不是 emissive。
+      {"material2", static_cast<res::u32>(offsetof(prim::InstanceAttribs, metallic)), 16,
+       res::reflect::ScalarKind::Float, 0},
+  };
+  const res::reflect::StructDecl inst_decl{"primitives::InstanceAttribs",
+                                           static_cast<res::u32>(sizeof(prim::InstanceAttribs)),
+                                           kInstFields, 7};
+  const res::Status ist = res::reflect::validate_vertex_layout(*spec.value(), 1, inst_decl);
+  if (!ist.ok()) {
+    return fail(
+        "set_scene_items: 实例属性流与该材质的 shader 契约不一致（模型矩阵会整块错位，"
+        "所有顶点被投影到屏幕外，而 Vulkan 一句话都不报）—— " + ist.message);
+  }
+  return true;
+}
+
+// 【补上 world_render.h 里说的「合批前必须由渲染器改写」这一跳】
+//
+// 背景：`build_draw_requests()` 把 ECS 实体翻成 `DrawRequest` 时，
+// `pipeline_hash` 一律填 `kUnresolvedPipelineHash`(=0)，注释写明
+// 「合批前必须由渲染器改写」。但**从来没有任何渲染器消费过 DrawRequest**，
+// 于是这一跳从未发生。
+//
+// 不改写的后果（都是静默的）：
+//   - 所有请求的 pipeline_hash 都是 0 → 合批器认为它们是同一管线、
+//     永远合并 → `BatchStats::pipeline_switches` **恒为 0**，而它是 §4.1
+//     的门控指标（≤16）。指标恒 0 等于永远显示完美，测不出管线抖动。
+//   - 若真把含哨兵值的请求交给 IPrimitiveRenderer::record_frame，
+//     它会因为 `register_pipeline` 拒绝 0 而记 missing_pipelines ——
+//     画面直接少画，且错误埋在帧统计里。
+//
+// 权威来源是 **IMaterial::pipeline_key()**，不是渲染器自己再算一遍：
+// 那个值由 `hash_pipeline_key_material(shader, raster)` 算出，只包含
+// ShaderKey 与 RasterState ——**不含**材质参数值。这一点很关键：
+// 16 个预设里 15 个不透明、1 个玻璃，所以它们只落入 **2 个**管线键。
+// 如果换成 hash_material_desc（含基色/粗糙度），每种颜色都会变成一次
+// 管线切换，批次数与 pipeline_switches 会一起炸掉 —— 而且画面上完全
+// 看不出问题，只是变慢，属于最难发现的一类退化。
+dev::u64 SceneRenderer::resolve_pipeline_hash(prim::MaterialSlot slot, std::string* err) const {
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) *err = m;
+    return prim::kUnresolvedPipelineHash;
+  };
+  if (material_table_ == nullptr) {
+    return fail("resolve_pipeline_hash: 材质表未设置，无法把材质槽位解析成管线键");
+  }
+  const prim::IMaterial* mat = material_table_->material(slot);
+  if (mat == nullptr) {
+    return fail("resolve_pipeline_hash: 材质槽位 " + std::to_string(slot) +
+                " 在材质表里查不到（槽位必须来自 IMaterialTable::intern）");
+  }
+  const dev::u64 key = mat->pipeline_key();
+  // 派生出来的键恰好是哨兵值时必须报错：说明哈希退化，继续往下走
+  // 就等于"改写过了还是未改写"，指标依旧失效。
+  if (key == prim::kUnresolvedPipelineHash) {
+    return fail("resolve_pipeline_hash: 材质槽位 " + std::to_string(slot) +
+                " 派生的管线键恰好等于 kUnresolvedPipelineHash(0)，哈希退化了");
+  }
+  return key;
+}
+
+bool SceneRenderer::set_scene_items(const std::vector<SceneItem>& items, std::string* err) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+
+  // 上限：见 kMaxPbrInstances 的说明（约束来自每帧整块重传，不是拍脑袋）。
+  if (items.size() > kMaxPbrInstances) {
+    return fail("set_scene_items: 给了 " + std::to_string(items.size()) + " 项，上限 " +
+                std::to_string(kMaxPbrInstances) +
+                "（实例缓冲每帧整块重传 112B×N；更大需要增量上传，不是调大这个上限）");
+  }
+  // 槽位校验必须有表可查，否则下面那条"材质槽位查不到"就永远为真/为假
+  // 取决于指针是否为空，而不是取决于数据对不对。
+  if (!items.empty() && material_table_ == nullptr) {
+    return fail("set_scene_items: 材质表未设置（先调 set_material_table），无法校验材质槽位");
+  }
+
+  // 逐项校验。**全部通过才落值** —— 不做半个场景（改一半再报错，画面会自相矛盾）。
+  for (const SceneItem& item : items) {
+    if (!check_item_vertex_contract(item, err)) {
+      return false;
+    }
+    const prim::MaterialDesc* md = material_table_->desc_of(item.material);
+    if (md == nullptr) {
+      return fail("set_scene_items: 材质槽位 " + std::to_string(item.material) +
+                  " 在材质表里查不到（槽位必须来自 IMaterialTable::intern）");
+    }
+  }
+
+  scene_items_ = items;
+  // 实例缓冲的内容与条数都可能变了。
+  pbr_instance_dirty_ = true;
+  last_error_.clear();
+  return true;
+}
+
+// ---------------------------------------------------------------- 材质
+
+bool SceneRenderer::set_material_preset(std::uint32_t preset_id, std::string* err) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  const prim::MaterialPreset* p = prim::find_material_preset(preset_id);
+  if (p == nullptr) {
+    return fail("set_material_preset: 没有 id=" + std::to_string(preset_id) + " 的预设");
+  }
+  if (!set_material_locked(p->desc, err)) return false;
+  material_preset_id_ = preset_id;
+  return true;
+}
+
+bool SceneRenderer::set_material(const prim::MaterialDesc& desc, std::string* err) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  if (!set_material_locked(desc, err)) return false;
+  // 自定义材质不再对应任何内置预设。
+  material_preset_id_ = prim::kMaterialPresetDefault;
+  return true;
+}
+
+bool SceneRenderer::set_material_locked(const prim::MaterialDesc& desc, std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  // 校验口径与 material_presets 完全一致（越界/NaN/透明标志不一致都拒绝）。
+  std::string why;
+  if (!prim::validate_material_desc(desc, &why)) {
+    return fail("set_material: " + why);
+  }
+  if (material_table_ == nullptr) {
+    return fail("set_material: 材质表未设置（先调 set_material_table）");
+  }
+  // 唯一来源是材质表：intern 拿到槽位。
+  //
+  // 【这里**不**改写场景里每一项的材质 —— 用户裁决】
+  //
+  // 原先这里是：
+  //     for (SceneItem& item : scene_items_) item.material = slot.value();
+  // 即"改预设 = 全场景换材质"。那是把 UI 的**预览/编辑材质**和**场景物品材质**
+  // 混成了同一个概念，后果是：
+  //   - 用户在面板上选个颜色预览一下，场景里所有物体（包括玻璃、玻璃旁边
+  //     的石头）的材质**一起被覆盖**；
+  //   - 于是"给某件物品单独指定材质"这件事根本存不住 —— 只要动过一次预设，
+  //     之前 set_scene_items 逐件指定的材质全部丢失；
+  //   - 更隐蔽的是：覆盖之后没人报错，画面看起来"正常"，用户只会觉得
+  //     "我设的材质怎么又变回去了"。
+  //
+  // 裁决后的语义（UI 预览材质 与 场景物品材质互不影响）：
+  //   - set_material_preset / set_material / set_material_param
+  //       → 只更新"当前编辑/预览材质"（material_cache_），供 UI 回读与预览；
+  //   - 场景物品的材质**只**由 set_scene_items 逐件指定。
+  // 想让某件物品用新材质，就调 set_scene_items 重新给那一件的 material 槽位。
+  //
+  // 仍然 intern 一次：它把 desc 写进材质表并**校验**表能接受它（越界/NaN
+  // 已在上面拦过，这里拦"表本身不可用"）。即使本帧暂时没有 item 用它，
+  // 提前失败也比把坏 desc 存进 material_cache_ 更诚实 —— 后者会让预览
+  // 读到一个表里不存在的材质。
+  auto slot = material_table_->intern(desc);
+  if (!slot.ok()) {
+    return fail("set_material: 写入材质表失败: " + slot.message());
+  }
+  material_cache_ = desc;
+  // 预览材质变了，实例缓冲里的材质参数可能过期（预览通路/未来的 set1 材质表
+  // 会读它），下一帧重传一次。场景物品的材质没有变，但整块重传是当前的
+  // 上传口径（无增量上传路径），这里置脏是**保守且正确**的。
+  pbr_instance_dirty_ = true;
+  last_error_.clear();
+  return true;
+}
+
+bool SceneRenderer::set_material_param(prim::MaterialParamId param, float value,
+                                       std::string* err) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  float lo = 0.0f, hi = 0.0f;
+  if (!prim::material_param_range(static_cast<std::uint32_t>(param), &lo, &hi)) {
+    return fail("set_material_param: 参数 id=" + std::to_string(static_cast<int>(param)) +
+                " 不存在");
+  }
+  // **不钳制**：用户拖到 1.5 应当看到明确报错，而不是"拖到头了但没反应"。
+  // 越界值进 shader 会在低粗糙度区触发 GGX 的奇点，表现为一块死白亮斑，
+  // 而从 UI 上完全看不出原因。
+  if (!std::isfinite(value)) {
+    return fail(std::string("set_material_param: ") +
+                prim::material_param_name_zh(static_cast<std::uint32_t>(param)) +
+                " 的值不是有限数");
+  }
+  if (value < lo || value > hi) {
+    return fail(std::string("set_material_param: ") +
+                prim::material_param_name_zh(static_cast<std::uint32_t>(param)) + "=" +
+                std::to_string(value) + " 超出 [" + std::to_string(lo) + ", " +
+                std::to_string(hi) + "]");
+  }
+  // 改的是**场景里所有 item 共用的那个材质**（UI 语义：当前材质）。
+  // 实现走 set_material_locked：它会把改后的 desc intern 成新槽位并改写每一项的
+  // SceneItem::material。**不能**只改 material_cache_.params —— 那份只是给 UI
+  // 回读的缓存，改了它渲染路径读不到，表现就是"拖滑条画面不动"，
+  // 而这个症状我们花了一整轮才定位到，不能再用第二个来源把它请回来。
+  prim::MaterialDesc updated = material_cache_;
+  prim::material_param_set(&updated.params, static_cast<std::uint32_t>(param), value);
+  if (!set_material_locked(updated, err)) return false;
+  last_error_.clear();
+  return true;
+}
+
+// ---------------------------------------------------------------- 天空盒
+
+std::vector<std::string> SceneRenderer::list_sky_boxes(const std::string& cube_map_dir) {
+  std::vector<std::string> out;
+  // 目录不存在 / 扫描失败 → 空表（这是合法状态，不是错误：用户可以没有天空盒资源）。
+  std::error_code ec;
+  if (!std::filesystem::is_directory(cube_map_dir, ec)) return out;
+
+  // cubeMap 目录里每个场景是一组 `<base>_right.png` … `<base>_back.png` 六个文件。
+  // 扫出"六面齐全"的 base 名。用后缀反推 base 比逐目录猜更稳
+  // （有的资源是一个子目录，有的是平铺的一堆文件，两种都要认）。
+  std::set<std::string> bases;
+  const char* const kSuffixes[res::kCubeFaceCount] = {"_right", "_left", "_top",
+                                                       "_bottom", "_front", "_back"};
+  for (const auto& entry : std::filesystem::directory_iterator(cube_map_dir, ec)) {
+    if (ec) break;
+    if (!entry.is_regular_file(ec)) continue;
+    const std::string name = entry.path().filename().string();
+    if (name.size() <= 4) continue;
+    if (name.compare(name.size() - 4, 4, ".png") != 0) continue;
+    const std::string stem = name.substr(0, name.size() - 4);
+    for (const char* suf : kSuffixes) {
+      const std::string s(suf);
+      if (stem.size() > s.size() &&
+          stem.compare(stem.size() - s.size(), s.size(), s) == 0) {
+        bases.insert(stem.substr(0, stem.size() - s.size()));
+        break;
+      }
+    }
+  }
+  // 只保留六面真的都在的（少一面就不是完整的天空盒，列出来只会让用户点了报错）。
+  for (const std::string& base : bases) {
+    bool complete = true;
+    for (const char* suf : kSuffixes) {
+      if (!std::filesystem::is_regular_file(cube_map_dir + "/" + base + suf + ".png", ec)) {
+        complete = false;
+        break;
+      }
+    }
+    if (complete) out.push_back(base);
+  }
+  return out;
+}
+
+bool SceneRenderer::set_sky_box(const std::string& cube_map_dir, const std::string& base_name,
+                                std::string* err) {
+  // 【第一段：纯 CPU 的读图 + IBL 预计算 —— **不持锁**】
+  //
+  // 为什么必须把这一段挪出锁外：真机实测整条 IBL 预计算 19.7 秒，而此前它在
+  // mutex_ 里跑 —— 渲染线程每一帧都要拿 mutex_ 才能录帧，于是切换天空盒期间
+  // 画面**冻死近 20 秒**。现在锁只保护"提交资源"那几行（微秒级）。
+  //
+  // 代价是并发语义变了：两个 set_sky_box 可能同时在算。这不危险 ——
+  // 它们各自算各自的 env/maps，提交时按锁内顺序**后者胜**，与"快速连点两个
+  // 场景、最后一个生效"的直觉一致。用 device_ 指针做一次"设备还在"的判据，
+  // 真正的资源创建仍全部发生在锁内。
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    return false;
+  };
+  if (base_name.empty()) return fail("set_sky_box: 场景名为空");
+
+  // 先把六张面读进 CPU（后续 IBL 要用同一份像素）。
+  //
+  // 为什么要自己读而不是从 ICubeMap 读回：立方体**没有** readback
+  // （ICubeMap 的接口上没有 readback_rgba8，见 ibl.h 的说明），而 IBL 的
+  // 三张表必须在**线性亮度**上积分 —— 必须拿到原始 8bit 像素。
+  prim::IblEnvironment env;
+  if (!load_cube_faces_to_environment(cube_map_dir, base_name, &env, err)) return false;
+
+  // CPU 侧预计算 —— 只算**环境相关**的两张表（辐照度 32²、预滤波 128²×5）。
+  //
+  // BRDF LUT **不在这里**：build_ibl_brdf_lut 的签名里没有 env 参数，它只依赖
+  // IblConfig，所以对任何天空盒产出的都是逐字节相同的表。以前它在这个链里，
+  // 于是每切一次天空盒就重算约 6.1 秒（本机 Release 实测）的重复工作，占整套
+  // 预计算(约 7.6 秒)的 80%。现在它归 init 的 create_brdf_lut_once()，终身复用。
+  //
+  // 分段调用而不用 build_ibl_maps：手机上前两段耗时相差一个数量级，
+  // 一次性调用时日志里只有"总共十几秒"这一个数，根本看不出是哪一段吃掉了时间。
+  // 分段各打一条，下次调参才有依据。
+  struct Stage {
+    const char* name;
+    double ms;
+  };
+  Stage stages[2] = {{"辐照度", 0}, {"预滤波", 0}};
+  prim::IblMaps maps;
+  {
+    const prim::IblConfig cfg = prim::kIblDefaultConfig;
+    auto timed = [](auto&& fn, double* out_ms) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const dev::Status s = fn();
+      const auto t1 = std::chrono::steady_clock::now();
+      *out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      return s;
+    };
+    if (!timed([&] { return prim::build_ibl_irradiance(env, cfg, &maps.irradiance); },
+               &stages[0].ms)
+             .ok() ||
+        !timed([&] { return prim::build_ibl_prefiltered(env, cfg, &maps.prefiltered); },
+               &stages[1].ms)
+             .ok()) {
+      return fail("set_sky_box(" + base_name + "): CPU 预计算失败");
+    }
+  }
+  __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                      "IBL 预计算: %s %.1fms | %s %.1fms = %.1fms "
+                      "(辐照度 %u², 预滤波 %u²×%u; BRDF LUT 复用启动时那份)",
+                      stages[0].name, stages[0].ms, stages[1].name, stages[1].ms,
+                      stages[0].ms + stages[1].ms, maps.irradiance.base_size,
+                      maps.prefiltered.base_size, maps.prefiltered.mip_levels);
+
+  // 【第二段：创建 GPU 资源 —— 持锁】
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto fail_locked = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (!device_) return fail_locked("set_sky_box: 设备未初始化");
+
+  // 建 GPU 立方体（与 source_env 同源，所以背景与 IBL 必然一致）。
+  const std::uint8_t* face_ptrs[res::kCubeFaceCount];
+  for (std::uint32_t f = 0; f < res::kCubeFaceCount; ++f) {
+    face_ptrs[f] = env.faces[f].data();
+  }
+  auto cube_r = prim::create_cube_map_from_pixels(*device_, env.width, env.height, face_ptrs);
+  if (!cube_r.ok()) {
+    return fail_locked("set_sky_box(" + base_name + "): 建立方体贴图失败: " + cube_r.message());
+  }
+  std::unique_ptr<res::ICubeMap> new_cube = cube_r.take();
+
+  // 全部建到临时变量里：任何一步失败都**不改变**当前天空盒。
+  //
+  // 注意这里**没有** new_lut：BRDF LUT 与环境无关，由 init 的
+  // create_brdf_lut_once() 建一次、全程复用。以前它在这里被每次重建，
+  // 是本函数等待时间里最大的一块(约 6.1 秒)。
+  std::unique_ptr<res::ICubeMap> new_irradiance;
+  std::vector<std::unique_ptr<res::ICubeMap>> new_prefiltered;
+  if (!upload_ibl_resources(maps, &new_irradiance, &new_prefiltered, err)) {
+    return fail_locked("set_sky_box(" + base_name + "): IBL 上传失败（已保留原天空盒）: " +
+                       (err != nullptr ? *err : std::string()));
+  }
+
+  // 采样器：立方体用 Linear + ClampToEdge（面内回绕会把边缘拉成条纹，
+  // 见 sky.h 的 SkyPassDesc::sampler 注释）；BRDF LUT 复用同一个采样器
+  // （两者要求的过滤/寻址完全一致）。
+  res::SamplerDesc sd{};
+  sd.min_filter = res::FilterMode::Linear;
+  sd.mag_filter = res::FilterMode::Linear;
+  sd.wrap_u = res::WrapMode::ClampToEdge;
+  sd.wrap_v = res::WrapMode::ClampToEdge;
+
+  auto samp_r = device_->create_sampler(sd);
+  if (!samp_r.ok()) return fail_locked("set_sky_box: 建采样器失败: " + samp_r.message());
+
+  // 提交：全部成功后才替换。
+  sky_cube_ = std::move(new_cube);
+  sky_box_name_ = base_name;
+  ibl_irradiance_ = std::move(new_irradiance);
+  ibl_prefiltered_ = std::move(new_prefiltered);
+  ibl_cube_sampler_ = samp_r.take();
+  // 现在生效的是**真实天空盒**，不再是中性环境。这个标记决定
+  // using_neutral_ibl() 的返回值，以及日志/UI 里"这些材质在什么环境下看的"。
+  neutral_ibl_active_ = false;
+
+  // 天空盒通道（ISkyPass）：形状取决于交换链；有 surface 时建。
+  if (swapchain_ != nullptr) {
+    if (!rebuild_pbr_pipelines(err)) return fail_locked(*err);
+  }
+  last_error_.clear();
+  return true;
+}
+
+// 关掉天空盒：回到**中性默认环境**（有环境光、无天空背景、清屏色背景）。
+//
+// 语义变化说明(这是有意的,不是降级):
+//   以前清空之后 IBL 三张表全为 null → PBR 的环境项为 0 → 金属纯黑。
+//   那让"关掉背景"和"材质失效"在画面上长得一样,用户无法区分是自己关了背景
+//   还是材质切换坏了。
+//   现在清空之后回到中性默认环境(启动时就建好的那份):环境光仍在，
+//   只是没有具体天空可看、也没有具体环境可反射。金属依然能反映粗糙度/金属度,
+//   只是反射的是一片中性灰 —— 物理上正确,且与"选了天空盒"在画面上可区分。
+//
+// 幂等：没有天空盒时调用不报错、不崩（UI 可能重复点），且会确保中性环境在场。
+void SceneRenderer::clear_sky_box() {
+  std::lock_guard<std::mutex> lk(mutex_);
+  // 顺序无所谓，但先拆通道再拆贴图：通道持有 cube 的引用。
+  sky_pass_.reset();
+  sky_cube_.reset();
+  sky_box_name_.clear();
+
+  // 丢掉用户天空盒的 IBL，换回中性环境。
+  // **BRDF LUT 不动**：它与环境无关，是整个进程共用的一份。
+  ibl_irradiance_.reset();
+  ibl_prefiltered_.clear();
+  neutral_ibl_active_ = false;
+
+  // 重建中性环境。失败**不吞掉**：没有环境光的 PBR 会在画面上表现为
+  // "材质切了但没反应"，那正是我们要消灭的症状，必须让错误可见。
+  std::string err;
+  if (!create_neutral_ibl(&err)) {
+    // create_neutral_ibl 内部已把原因写进 last_error_；这里保留它，
+    // 不覆盖成更笼统的信息。同时保留 sky_* 已清空的状态（回到无背景）。
+    return;
+  }
+
+  // 管线本身保留（形状没变，可以继续用）：只有 pass 依赖天空盒的资源。
+  last_error_.clear();
+}
+
+// 按交换链形状重建 PBR 管线与天空盒通道。
+//
+// 形状必须与 rebuild_pipeline_for_swapchain 逐项相同（color_format / samples /
+// has_depth / from_swapchain）—— 差异会让 vkCmdDraw 被静默丢弃。
+bool SceneRenderer::rebuild_pbr_pipelines(std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  // 先把旧管线清掉：形状变了（换 MSAA / 换分辨率）之后旧管线立即不兼容。
+  pbr_pipeline_.reset();
+  pbr_pipeline_blend_.reset();
+  sky_pass_.reset();
+  pbr_pipeline_hash_ = 0;
+  pbr_pipeline_blend_hash_ = 0;
+
+  if (!device_) return fail("rebuild_pbr_pipelines: 设备未初始化");
+  auto* vkdev = dynamic_cast<backend::VulkanRenderDevice*>(device_.get());
+  if (vkdev == nullptr) return fail("rebuild_pbr_pipelines: 需要 VulkanRenderDevice");
+
+  // 没有 IBL 就没有 PBR（见 pbr_ready()），不必建管线。
+  //
+  // 注意判据是"IBL 三张表在不在"，**不是** sky_cube_ 在不在：中性默认环境下
+  // sky_cube_ 为 null（没有可显示的天空背景），但 IBL 表齐全 —— 那是一种
+  // 合法的"有环境光、无天空背景"状态。曾经这里用 sky 相关判据的思路写过，
+  // 后果是默认环境建好了却永远不建 PBR 管线，画面静默停在 cube.frag 老路径。
+  if (ibl_irradiance_ == nullptr || ibl_brdf_lut_ == nullptr || ibl_prefiltered_.empty()) {
+    return true;
+  }
+
+  backend::AttachmentShape shape{};
+  shape.color_format = swapchain_->format();
+  shape.has_depth = swapchain_has_depth_;
+  shape.depth_format = device::Format::D16_UNORM;
+  shape.samples = effective_msaa_samples_;
+  shape.from_swapchain = true;
+
+  // 不透明与透明各一条（同 ShaderKey + 不同 raster → 不同管线）。
+  {
+    auto pr = vkdev->create_pipeline_for_shape(
+        pbr_pipeline_desc(effective_msaa_samples_, swapchain_has_depth_, /*transparent=*/false),
+        shape);
+    if (!pr.ok()) return fail("按交换链形状建 PBR 管线失败: " + pr.message());
+    pbr_pipeline_ = pr.take();
+    pbr_pipeline_hash_ = pbr_pipeline_->hash();
+  }
+  {
+    auto pr = vkdev->create_pipeline_for_shape(
+        pbr_pipeline_desc(effective_msaa_samples_, swapchain_has_depth_, /*transparent=*/true),
+        shape);
+    if (!pr.ok()) return fail("按交换链形状建 PBR 透明管线失败: " + pr.message());
+    pbr_pipeline_blend_ = pr.take();
+    pbr_pipeline_blend_hash_ = pbr_pipeline_blend_->hash();
+  }
+
+  // 天空盒通道。它与 PBR 共用同一张立方体 —— 背景与反射同源。
+  auto sky = prim::create_sky_pass(*device_);
+  if (sky == nullptr) return fail("rebuild_pbr_pipelines: create_sky_pass 返回空");
+  prim::SkyPassDesc sd{};
+  sd.target_shape.color_format = shape.color_format;
+  sd.target_shape.has_depth = shape.has_depth;
+  sd.target_shape.samples = shape.samples;
+  sd.cube = sky_cube_.get();
+  // 天空盒要求 Linear + ClampToEdge（面内回绕会把边缘拉成条纹）。
+  sd.sampler.min_filter = res::FilterMode::Linear;
+  sd.sampler.mag_filter = res::FilterMode::Linear;
+  sd.sampler.wrap_u = res::WrapMode::ClampToEdge;
+  sd.sampler.wrap_v = res::WrapMode::ClampToEdge;
+  if (auto s = sky->prepare(sd); !s.ok()) {
+    return fail("rebuild_pbr_pipelines: 天空盒 prepare 失败: " + s.message);
+  }
+  sky_pass_ = std::move(sky);
+  return true;
+}
+
+// 读六张面 PNG → IblEnvironment（CPU，纯文件 IO）。
+bool SceneRenderer::load_cube_faces_to_environment(const std::string& cube_map_dir,
+                                                   const std::string& base_name,
+                                                   prim::IblEnvironment* out, std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (out == nullptr) return fail("load_cube_faces: out 为空");
+
+  std::vector<std::uint8_t> faces[res::kCubeFaceCount];
+  std::uint32_t w = 0, h = 0;
+  const prim::CubeFacePaths paths{cube_map_dir, base_name};
+  for (std::uint32_t f = 0; f < res::kCubeFaceCount; ++f) {
+    const std::string path = paths.path(static_cast<res::CubeFace>(f));
+    // read_png_rgba8 是引擎自带的零依赖解码器（src/core/image_io.h），
+    // 与 create_cube_map_from_faces 用的是同一个 —— 两条路径读出的像素必然一致。
+    magicblocks::ImageRgba8 img;
+    std::string read_err;
+    if (!magicblocks::read_png_rgba8(path, &img, &read_err)) {
+      return fail("load_cube_faces: 读图失败: " + path + "（" + read_err + "）");
+    }
+    if (f == 0) {
+      w = img.width;
+      h = img.height;
+    } else if (img.width != w || img.height != h) {
+      return fail("load_cube_faces: 六面尺寸不一致（第 " + std::to_string(f) + " 面是 " +
+                  std::to_string(img.width) + "x" + std::to_string(img.height) +
+                  "，第 0 面是 " + std::to_string(w) + "x" + std::to_string(h) + "）");
+    }
+    faces[f] = std::move(img.pixels);
+  }
+  const std::uint8_t* ptrs[res::kCubeFaceCount];
+  for (std::uint32_t f = 0; f < res::kCubeFaceCount; ++f) ptrs[f] = faces[f].data();
+  if (auto s = prim::make_environment(w, h, ptrs, out); !s.ok()) {
+    return fail("load_cube_faces: " + s.message);
+  }
+  return true;
+}
+
+// 上传 IBL 的**环境相关**两张表（辐照度 + 预滤波）。
+//
+// 注意函数名与参数的变化:以前这里还顺带传 BRDF LUT,那条路让"每换一个天空盒
+// 就重算一份逐字节相同的 LUT"成立 —— LUT 与环境无关(签名里没有 env),现在
+// 归 create_brdf_lut_once() 一次建好。这里只管真正依赖环境的那两张。
+//
+// **不**改动 SceneRenderer 的成员（失败可安全丢弃）。
+bool SceneRenderer::upload_ibl_resources(const prim::IblMaps& maps,
+                                         std::unique_ptr<res::ICubeMap>* irradiance,
+                                         std::vector<std::unique_ptr<res::ICubeMap>>* prefiltered,
+                                         std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (!device_) return fail("IBL 上传: 设备未初始化");
+
+  // ① 先**预取纹理页**，再传。
+  //
+  // 【真机实测的失败】少了这一步，天空盒切换会走到：
+  //   build_ibl: 上传 BRDF LUT 失败: VulkanTexture(256x256, size=262144):
+  //   内存不足: ... [桶 Texture];当前页无空位 —— 请先 reserve_pages() 预取整页
+  // 分配器**从不**自己触发 VMA（M1/M2 的硬约束：热路径 0 次 VMA 调用），
+  // 所以"用之前先预取"是调用方的义务。此前的 create_resources 只预取了
+  // Vertex/Index/Staging 三个桶，Texture 桶一直是 0 页 —— 之前没人从这条路
+  // 传纹理，所以一直没暴露。
+  //
+  // 放在上传**之前**而不是预计算之前：预计算已经在锁外做完了（见 set_sky_box），
+  // 这里只剩微秒级的上传，预取必须紧挨着它的唯一使用者。
+  // 设备页 64 MB，一页足够装下辐照度 + 5 级预滤波 + BRDF LUT（合计 ~1.7 MB）。
+  {
+    res::IMemoryAllocator* alloc = device_->memory_allocator();
+    if (alloc == nullptr) return fail("IBL 上传: 设备没有内存分配器");
+    if (alloc->page_count(res::MemoryKind::Texture) == 0) {
+      if (auto s = alloc->reserve_pages(res::MemoryKind::Texture, 1); !s.ok()) {
+        return fail("IBL 上传: 预取纹理页失败: " + s.message);
+      }
+    }
+  }
+
+  // ① CPU 侧预计算已由 set_sky_box 在**锁外**分段完成，这里只管上传。
+  //
+  // ② 辐照度：单级立方体。
+  {
+    prim::IblCubeMips single;
+    single.base_size = maps.irradiance.base_size;
+    single.mip_levels = 1;
+    for (std::uint32_t f = 0; f < res::kCubeFaceCount; ++f) {
+      single.levels[f].push_back(maps.irradiance.levels[f][0]);
+    }
+    auto r = prim::upload_ibl_cube(*device_, single);
+    if (!r.ok()) return fail("IBL 上传: 辐照度失败: " + r.message());
+    *irradiance = r.take();
+  }
+
+  // ③ 预滤波：**每一级单独一张立方体**。
+  //
+  // 原因：ICubeMap 没有 mip 链（vulkan_cubemap.cpp 里 ici.mipLevels = 1 写死），
+  // upload_ibl_cube 对 mip_levels != 1 明确返回 Unsupported —— 这是刻意的，
+  // 静默只传第 0 级会让所有材质都变成镜子（粗糙度完全失效）。
+  //
+  // 代价是显存：128² + 64² + 32² + 16² + 8² ≈ 6 × 21.8k 像素 × 4B ≈ 660KB。
+  // 对移动端完全可接受，换来的是"粗粗糙度能正确采到低通结果"。
+  prefiltered->clear();
+  prefiltered->reserve(maps.prefiltered.mip_levels);
+  for (std::uint32_t m = 0; m < maps.prefiltered.mip_levels; ++m) {
+    prim::IblCubeMips single;
+    single.base_size = maps.prefiltered.level_size(m);
+    single.mip_levels = 1;
+    for (std::uint32_t f = 0; f < res::kCubeFaceCount; ++f) {
+      single.levels[f].push_back(maps.prefiltered.levels[f][m]);
+    }
+    auto r = prim::upload_ibl_cube(*device_, single);
+    if (!r.ok()) {
+      return fail("IBL 上传: 预滤波第 " + std::to_string(m) + " 级失败: " + r.message());
+    }
+    prefiltered->push_back(r.take());
+  }
+
+  return true;
+}
+
+// BRDF LUT 的一次性创建。**与环境无关**，所以进程生命周期内只做一次。
+//
+// 为什么把它从 set_sky_box 里搬出来：build_ibl_brdf_lut 的签名里就没有
+// IblEnvironment 参数 —— 它只依赖 IblConfig。以前它却在 set_sky_box 的
+// `irr || pre || lut` 链里，于是每切一次天空盒就重算一份**逐字节相同**的结果。
+// 本机 Release 实测 256² 约 6.1 秒，占整套预计算(约 7.6 秒)的 80%。
+//
+// 失败必须显式返回 false：没有 LUT 的 PBR 会在镜面项上采到未定义内容，
+// 而那种画面"看起来只是有点怪"，没人能联想到 LUT 上。
+bool SceneRenderer::create_brdf_lut_once(std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (!device_) return fail("create_brdf_lut_once: 设备未初始化");
+  if (ibl_brdf_lut_ != nullptr) return true;  // 幂等
+
+  res::IMemoryAllocator* alloc = device_->memory_allocator();
+  if (alloc == nullptr) return fail("create_brdf_lut_once: 设备没有内存分配器");
+  if (alloc->page_count(res::MemoryKind::Texture) == 0) {
+    if (auto s = alloc->reserve_pages(res::MemoryKind::Texture, 1); !s.ok()) {
+      return fail("create_brdf_lut_once: 预取纹理页失败: " + s.message);
+    }
+  }
+
+  // 用全质量档算 LUT：它一次生成、终身复用，省这点时间没有意义，
+  // 而 LUT 的精度直接决定镜面高光的形状。
+  prim::IblTexture2D lut;
+  if (auto s = prim::build_ibl_brdf_lut(prim::kIblDefaultConfig, &lut); !s.ok()) {
+    return fail("create_brdf_lut_once: 预计算失败: " + s.message);
+  }
+  auto r = prim::upload_ibl_texture(*device_, lut);
+  if (!r.ok()) return fail("create_brdf_lut_once: 上传失败: " + r.message());
+  ibl_brdf_lut_ = r.take();
+  return true;
+}
+
+// 中性默认环境的建立：严格常量环境 + kIblNeutralConfig。
+//
+// 只做"环境相关"的两张表(辐照度/预滤波)；BRDF LUT 由 create_brdf_lut_once
+// 独立负责 —— 两者生命周期不同(一个跟环境走、一个跟进程走)，混在一起正是
+// 之前那个"每次切天空盒重算 LUT"的性能 bug 的成因。
+bool SceneRenderer::create_neutral_ibl(std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (!device_) return fail("create_neutral_ibl: 设备未初始化");
+
+  // ① 严格常量环境。尺寸取 8²：常量环境下任何 >= 2 的尺寸结果都一样
+  //    （见 ibl.h 的实测数据），8² 足够让立方体面内插值不露出量化台阶。
+  prim::IblEnvironment env;
+  if (auto s = prim::make_neutral_environment(8, &env); !s.ok()) {
+    return fail("create_neutral_ibl: " + s.message);
+  }
+
+  // ② CPU 预计算。用中性档：常量环境下 16²/32² 与 32²/128² 逐字节相同
+  //    （实测见 ibl.h），全质量档纯属浪费 1.4 秒。
+  prim::IblCubeMips irr;
+  prim::IblCubeMips pre;
+  const prim::IblConfig cfg = prim::kIblNeutralConfig;
+  {
+    const dev::Status st1 = prim::build_ibl_irradiance(env, cfg, &irr);
+    if (!st1.ok()) return fail("create_neutral_ibl: 辐照度预计算失败: " + st1.message);
+    const dev::Status st2 = prim::build_ibl_prefiltered(env, cfg, &pre);
+    if (!st2.ok()) return fail("create_neutral_ibl: 预滤波预计算失败: " + st2.message);
+  }
+
+  // ③ 上传。失败时**不改动成员**（upload_ibl_resources 的契约）。
+  std::unique_ptr<res::ICubeMap> new_irr;
+  std::vector<std::unique_ptr<res::ICubeMap>> new_pre;
+  prim::IblMaps maps;
+  maps.irradiance = std::move(irr);
+  maps.prefiltered = std::move(pre);
+  if (!upload_ibl_resources(maps, &new_irr, &new_pre, err)) {
+    return fail("create_neutral_ibl: 上传失败: " + (err != nullptr ? *err : std::string()));
+  }
+
+  // ④ 采样器：与真实天空盒同口径（Linear + ClampToEdge）。
+  //    面内回绕会把立方体边缘拉成条纹（见 sky.h 的说明）。
+  if (ibl_cube_sampler_ == nullptr) {
+    res::SamplerDesc sd{};
+    sd.min_filter = res::FilterMode::Linear;
+    sd.mag_filter = res::FilterMode::Linear;
+    sd.wrap_u = res::WrapMode::ClampToEdge;
+    sd.wrap_v = res::WrapMode::ClampToEdge;
+    auto samp = device_->create_sampler(sd);
+    if (!samp.ok()) return fail("create_neutral_ibl: 建采样器失败: " + samp.message());
+    ibl_cube_sampler_ = samp.take();
+  }
+
+  // ⑤ 提交。
+  ibl_irradiance_ = std::move(new_irr);
+  ibl_prefiltered_ = std::move(new_pre);
+  neutral_ibl_active_ = true;
+  __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                      "使用内置中性默认 IBL（无天空盒）: 严格常量环境 %.3f 线性灰, "
+                      "辐照度 %u², 预滤波 %u²×%u",
+                      prim::kNeutralEnvironmentLinearGray,
+                      prim::kIblNeutralConfig.irradiance_size,
+                      prim::kIblNeutralConfig.prefilter_size,
+                      prim::kIblNeutralConfig.prefilter_mip_levels);
+  return true;
+}
+
+
+bool SceneRenderer::pbr_ready() const {
+  // 没有 IBL 也能渲染 PBR（只是环境项为 0），但那样金属会是全黑 —— 那不是
+  // 有用的画面。所以"PBR 可用" = 有材质 + 有 IBL + 管线建好。
+  //
+  // 【默认环境让这条判据在冷启动就为真】
+  //   以前 ibl_irradiance_ 只在用户**选了天空盒**之后才非空，于是冷启动第一帧
+  //   pbr_ready() 恒为假 → 画面落到 cube.frag 老通路 → 用户看到的立方体是
+  //   面标签色的调试画面，拖材质滑条毫无反应，于是得出"材质联动是坏的"。
+  //   现在中性默认环境在 init 里就建好，这条判据冷启动即为真，
+  //   **不需要先选天空盒就能验收 16 预设 × 7 参数**。
+  // 【门控只看"设备与 IBL 就绪"，**不看**场景里有没有 item】
+  //
+  // 这条单一职责是刻意的：把"场景还空着"混进来，会让"设备坏了"和"还没加
+  // 模型"涨成同一个信号，两类完全不同的故障就分不清了。空场景由
+  // record_pbr_scene 报一条 last_error_（见那里），不在这里拦。
+  //
+  // 也不能反过来让"有 item"成为必要条件：那样冷启动第一帧就为假 →
+  // 落到 cube.frag 老通路 → 用户看到面标签色的调试画面、拖材质滑条毫无反应，
+  // 于是得出"材质联动是坏的"。这正是之前那个体验问题的成因。
+  // 【透明性的真源和 record_pbr_scene 必须是同一个】
+  //
+  // 这里曾经读 material_cache_.transparent（"最后一次 set_material_preset 的材质"）。
+  // 它和场景里实际的 item 无关，于是出现两种静默错：
+  //   - material_cache_ 是玻璃、场景全是石头 → 这里要求 blend 管线存在，
+  //     而 record_pbr_scene 实际要用不透明管线 → 门控与实际不一致；
+  //   - 反过来 material_cache_ 是不透明的、场景里有玻璃 → 门控只检查了
+  //     不透明管线，玻璃那一组建管线失败就会落到非 PBR 分支。
+  // 现在两边都从**场景 item 各自的材质槽位**推导。
+  const bool transparent = scene_transparent_from_items();
+  return ibl_irradiance_ != nullptr && ibl_brdf_lut_ != nullptr &&
+         (transparent ? pbr_pipeline_blend_ != nullptr : pbr_pipeline_ != nullptr);
+}
+
+// 场景 item 是否走透明管线。**不报错、不校验**：它只回答"该看哪条管线"，
+// 混用/查不到材质的判定留给 record_pbr_scene（那里才有 fail 通道）。
+//
+// 判据：只要**有任何一件**是透明材质就返回 true。
+// 为什么不是"全部透明才 true"：混用场景在 record_pbr_scene 里会明确失败，
+// 这里返回 true 只是让 pbr_ready() 把 blend 管线也纳入就绪条件，
+// 避免"注定失败的帧"表现为 pbr_ready()=true 然后录制里才失败 —— 那会让
+// 用户看到黑屏而不是错误。真正的判定只有一处，不在这里重复。
+bool SceneRenderer::scene_transparent_from_items() const {
+  return transparent_item_count() != 0;
+}
+
+std::size_t SceneRenderer::transparent_item_count() const {
+  if (material_table_ == nullptr) return 0;
+  std::size_t n = 0;
+  for (const SceneItem& item : scene_items_) {
+    const prim::MaterialDesc* md = material_table_->desc_of(item.material);
+    if (md != nullptr && md->transparent) ++n;
+  }
+  return n;
+}
+
+// 实例数下限 1：设备帧在**单实例**时不绑实例缓冲（见 sketch_session.cpp 的
+// kMinInstances 注释），缓冲不能是 0 字节。上限见 kMaxPbrInstances。
+constexpr std::size_t kPbrInstanceCapacityMin = 1;
+
+bool SceneRenderer::upload_material_instance(std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (!device_) return fail("upload_material_instance: 设备未初始化");
+
+  // 场景/材质没变就不动 GPU：一次设备页上传是 vkCmdCopyBuffer + 一次 submit 等待，
+  // 对"用户没碰任何滑杆"的帧来说纯属浪费，还会持续消耗 Staging 槽位。
+  if (!pbr_instance_dirty_ && pbr_instance_buffer_ != nullptr) return true;
+
+  // 一条 item = 一条 InstanceAttribs，顺序与 scene_items_ 一致
+  // （分组绘制靠 first_instance + instance_count 从这里切片，见 build_item_groups）。
+  const std::size_t count = scene_items_.empty() ? kPbrInstanceCapacityMin
+                                                 : scene_items_.size();
+  std::vector<prim::InstanceAttribs> rows(count);
+  for (std::size_t i = 0; i < scene_items_.size(); ++i) {
+    const SceneItem& item = scene_items_[i];
+    prim::InstanceAttribs& ia = rows[i];
+    // 世界矩阵直接 memcpy（列主序，与 shader 的期望同序）。
+    for (int k = 0; k < 16; ++k) ia.model[k] = item.world.m[k];
+
+    // 材质参数**只能**来自材质表：item.material 是唯一权威来源。
+    // 取不到就是 set_scene_items 的校验漏了 —— 明确报错，绝不回落默认材质
+    // （回落的表现是"这个物体的材质没生效"，正是我们要消灭的症状）。
+    const prim::MaterialDesc* md =
+        material_table_ != nullptr ? material_table_->desc_of(item.material) : nullptr;
+    if (md == nullptr) {
+      return fail("upload_material_instance: 材质槽位 " + std::to_string(item.material) +
+                  " 在材质表里查不到（材质表为空或槽位已失效）");
+    }
+    const prim::StandardParams& p = md->params;
+    ia.base_color[0] = p.base_color[0];
+    ia.base_color[1] = p.base_color[1];
+    ia.base_color[2] = p.base_color[2];
+    ia.base_color[3] = p.base_color[3];
+    // emissive 在 shader 里按 vec3 用；StandardParams 只有一个标量 → 三通道同值。
+    // 标量是刻意的（改三通道会改变 hash_material_desc 对全部材质的哈希），
+    // 详见 material.h 里 StandardParams::emissive 的说明。
+    ia.emissive[0] = p.emissive;
+    ia.emissive[1] = p.emissive;
+    ia.emissive[2] = p.emissive;
+    ia.roughness = p.roughness;
+    ia.metallic = p.metallic;
+  }
+
+  const std::size_t bytes = rows.size() * sizeof(prim::InstanceAttribs);
+  // 缓冲要么没建过、要么**装不下当前实例数**（用户换了模型数/场景 item 数变了）。
+  // 装不下时继续往旧缓冲里写就是越界 —— 要重建。
+  // pbr_instance_capacity_ 记录现有缓冲的**条数**，不是字节数（避免每次除 sizeof）。
+  if (pbr_instance_buffer_ == nullptr || pbr_instance_capacity_ < rows.size()) {
+    res::BufferDesc bd{};
+    bd.size = bytes;
+    bd.usage = res::BufferUsage::Vertex;
+    auto br = device_->create_buffer(bd);
+    if (!br.ok()) return fail("upload_material_instance: 建实例缓冲失败: " + br.message());
+    pbr_instance_buffer_ = br.take();
+    pbr_instance_capacity_ = rows.size();
+  }
+  if (auto s = pbr_instance_buffer_->upload(rows.data(), bytes); !s.ok()) {
+    return fail("upload_material_instance: 写实例缓冲失败: " + s.message);
+  }
+  pbr_instance_buffer_->flush_pending();
+  pbr_instance_dirty_ = false;
+  // 计数放在**写完且 flush 之后**：上面的几个 return false 分支不该让计数上涨，
+  // 否则"上传失败"会被当成"上传过"，instance_upload_count() 这个探针就失去意义。
+  ++instance_upload_count_;
+  return true;
+}
+
+bool SceneRenderer::record_pbr_scene(res::ICommandList* cmd, dev::IRenderTarget* target,
+                                     const prim::Mat4& view_proj, const prim::Mat4& view,
+                                     float qx, float qy, float qz, float qw, float scale,
+                                     float pan_x, float pan_y, bool static_frame,
+                                     std::string* err) {
+  (void)qx;
+  (void)qy;
+  (void)qz;
+  (void)qw;
+  (void)scale;
+  (void)pan_x;
+  (void)pan_y;
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (cmd == nullptr) return fail("record_pbr_scene: 命令列表为空");
+  if (!pbr_ready()) return fail("record_pbr_scene: PBR 未就绪");
+
+  // ---- 1) 每个 pass 的开始 ----
+  //
+  // 天空盒与场景**共用一个 pass**：天空盒用全屏三角形铺满，场景几何带深度测试
+  // 盖在上面。分两个 pass 会多一次 clear + 一次 attachment 切换，
+  // 在移动端（tile-based）上等于把整个 tile 写两遍。
+  res::RenderPassDesc pass{};
+  pass.target = target;
+  // 有天空盒时由天空盒自己铺满 → 整屏 clear 是纯浪费（跳过）。
+  // 没天空盒时用清屏色兜底。
+  pass.clear_color = !static_frame && sky_pass_ == nullptr;
+  pass.clear_color_rgba[0] = 0.06f;
+  pass.clear_color_rgba[1] = 0.07f;
+  pass.clear_color_rgba[2] = 0.10f;
+  pass.clear_color_rgba[3] = 1.0f;
+  pass.clear_depth = !static_frame;
+  pass.clear_depth_value = 1.0f;
+  if (auto s = cmd->begin_pass(pass); !s.ok()) return fail("begin_pass(pbr): " + s.message);
+
+  res::Viewport vp{};
+  vp.width = static_cast<float>(width_);
+  vp.height = static_cast<float>(height_);
+  vp.min_depth = 0.f;
+  vp.max_depth = 1.f;
+  if (auto s = cmd->set_viewport(vp); !s.ok()) return fail("set_viewport(pbr): " + s.message);
+
+  res::ScissorRect sc{};
+  sc.width = static_cast<dev::u32>(width_);
+  sc.height = static_cast<dev::u32>(height_);
+  if (auto s = cmd->set_scissor(sc); !s.ok()) return fail("set_scissor(pbr): " + s.message);
+
+  // ---- 2) 天空盒（先画，铺满整屏）----
+  if (sky_pass_ != nullptr && sky_cube_ != nullptr) {
+    // 天空盒只需要"视线朝向"，不需要平移：
+    // make_sky_view_rotation_inverse(CameraSnapshot) 从 pose 重建视图矩阵的
+    // 3x3 旋转部分（平移强制为零），从 desc 重建投影（只用到 kind / fov /
+    // near-far / viewport 宽高比）。因此这里从 record_into 算好的 view 里
+    // 把位姿拆回来：
+    //   view 第 3 列（m[12..14]）= -R^T·t  →  eye = -transpose(R3)·t
+    //   view 第 3 行（m[2],m[6],m[10]）= -f →  look = -该行
+    const float* vm = view.m;
+    const float tx = vm[12], ty = vm[13], tz = vm[14];
+    const float eye_x = -(vm[0] * tx + vm[1] * ty + vm[2] * tz);
+    const float eye_y = -(vm[4] * tx + vm[5] * ty + vm[6] * tz);
+    const float eye_z = -(vm[8] * tx + vm[9] * ty + vm[10] * tz);
+    const float fwd_x = -vm[2], fwd_y = -vm[6], fwd_z = -vm[10];
+
+    prim::CameraSnapshot cam{};
+    cam.desc.kind = prim::ProjectionKind::Perspective;
+    cam.desc.viewport.width = width_;
+    cam.desc.viewport.height = height_;
+    cam.pose.position = prim::Vec3{eye_x, eye_y, eye_z};
+    cam.pose.target = prim::Vec3{eye_x + fwd_x, eye_y + fwd_y, eye_z + fwd_z};
+    cam.pose.up = prim::Vec3{0.0f, 1.0f, 0.0f};
+
+    prim::SkyRecordOptions opt{};
+    // 与场景共用 pass → 天空盒**不**清屏、也不清深度（深度已经由上面的
+    // begin_pass 清过了；再清一次会把"天空盒 pass 自己清"的语义搅乱）。
+    opt.clear_color = false;
+    opt.clear_depth = false;
+    if (auto s = sky_pass_->record(*cmd, cam, opt); !s.ok()) {
+      return fail("record(sky): " + s.message);
+    }
+  }
+
+  // ---- 3) 绑定 PBR 管线与三张 IBL 表 ----
+  //
+  // 透明/不透明是**两条管线**（blend 与 depthWrite 烘焙在管线里，不可运行时改）。
+  //
+  // 【逐件透明是唯一真源，不再看 material_cache_】
+  //
+  //   混合与写深度是**管线状态**而不是描述符状态，所以"这一件该不该透明"
+  //   必须逐件从**它自己的材质槽位**读出来：item.material → 材质表 → MaterialDesc。
+  //
+  //   曾经这里读的是 `material_cache_.transparent` —— 那是"最后一次
+  //   set_material_preset 设的材质"，和场景里到底有哪些 item 毫无关系。
+  //   后果是**一个值带偏整个场景**：用户给某一件选了玻璃材质，若 material_cache_
+  //   恰好不是它，整帧所有几何都按不透明画（玻璃变成实心块，且 Vulkan 不报错）；
+  //   反过来更糟 —— 只要 material_cache_ 是玻璃，连石头都会被画成半透明。
+  //   两种都是静默错，画面"看起来能跑"，正是最难查的那一类。
+  //
+  // 【分组】build_item_groups 目前只按**模型**分组。叠加透明维度有两种形态：
+  //   - 一帧里所有 item 的透明性一致（绝大多数场景）：现状即可，一条管线画完；
+  //   - 跨材质混用（同时有透明与不透明）：必须按透明性拆成两组、不透明先画
+  //     透明后画（透明要看到后面的不透明结果）。
+  //   第二种当前的数据结构还表达不了（同一模型下透明/不透明实例会被并进
+  //   一个 ItemGroup），所以**明确报错**而不是取其中之一糊过去（D8 不静默降级）。
+  //   等 SceneItem 拿到逐件 transparent 字段（B-4 待用户批准）后在这里拆组。
+  //
+  // 逐件从**各自的材质槽位**取 true/false，然后要求全帧一致。
+  bool any_opaque = false;
+  bool any_transparent = false;
+  for (const SceneItem& item : scene_items_) {
+    const prim::MaterialDesc* md =
+        material_table_ != nullptr ? material_table_->desc_of(item.material) : nullptr;
+    if (md == nullptr) {
+      // set_scene_items 已经拦过；走到这里说明材质表在设场景之后被换掉了。
+      return fail("record_pbr_scene: 材质槽位 " + std::to_string(item.material) +
+                  " 在材质表里查不到（材质表在 set_scene_items 之后被换掉了？）");
+    }
+    if (md->transparent) {
+      any_transparent = true;
+    } else {
+      any_opaque = true;
+    }
+    if (any_opaque && any_transparent) break;  // 混用已经成立，不必再看剩下的
+  }
+  // 【两种状态不会同时缺席】场景非空且每件都查到了材质，所以至少一个为真。
+  // 真出现"都假"说明 scene_items_ 为空 —— 由下面 groups.empty() 的检查负责报错，
+  // 这里选不透明只是给那条报错留一条能走通的路（选透明会让 pbr_ready() 的
+  // 管线指针为空的诊断变得含糊）。
+  if (any_opaque && any_transparent) {
+    // 【这是 fail-loud，不是能力不足的托词】
+    //
+    // 静默取其中之一会画出**看起来正常**的一帧：玻璃被画成实心块（或者石头
+    // 被画成半透明），几何位置全对、没有验证层报错、fps 也正常。
+    // 用户只会觉得"这个材质好像不太对"，而这条线索会一路指错方向。
+    return fail(
+        "record_pbr_scene: 同一帧里同时存在透明与不透明材质，当前脚手架无法正确分组"
+        "（透明/不透明是管线状态，必须拆成两组、不透明先画）。"
+        "请把场景拆成两帧，或等 SceneItem 支持逐件 transparent 字段。"
+        "这项检查是刻意失败的：静默按其中一个值画，玻璃会变成实心块且没有任何报错。");
+  }
+  const bool scene_transparent = any_transparent;
+  res::IPipeline* pipe = scene_transparent ? pbr_pipeline_blend_.get() : pbr_pipeline_.get();
+  const std::uint64_t pipe_hash =
+      scene_transparent ? pbr_pipeline_blend_hash_ : pbr_pipeline_hash_;
+  if (auto s = cmd->bind_pipeline(pipe, pipe_hash); !s.ok()) {
+    return fail("bind_pipeline(pbr): " + s.message);
+  }
+
+  // 三组 IBL 表：辐照度（binding 0）、预滤波 ×5（binding 1..5）、BRDF LUT（binding 6）。
+  // IBL 表：辐照度（binding 0）、预滤波 ×5（binding 1..5）、BRDF LUT（binding 6）。
+  //
+  // **5 张预滤波立方体全部绑定**，粗糙度插值在片元里做（见 pbr_scene.frag 的
+  // prefiltered_at）。以前这里只按材质的 roughness 挑最近的一张绑上去，于是
+  // 粗糙度滑条只能落在 5 个离散值上，拖动时画面会硬跳；而且材质一换就要
+  // 重绑。全绑之后 binding 与粗糙度无关，材质切换只动实例缓冲。
+  if (auto s = cmd->bind_sampled_cube(ibl_irradiance_->id(), ibl_cube_sampler_->id(),
+                                      kPbrBindingIrradiance);
+      !s.ok()) {
+    return fail("bind_sampled_cube(irradiance): " + s.message);
+  }
+  for (res::u32 i = 0; i < kPbrPrefilterLevels; ++i) {
+    if (i >= ibl_prefiltered_.size() || ibl_prefiltered_[i] == nullptr) {
+      return fail("bind_sampled_cube(prefiltered): 缺少第 " + std::to_string(i) + " 级");
+    }
+    if (auto s = cmd->bind_sampled_cube(ibl_prefiltered_[i]->id(), ibl_cube_sampler_->id(),
+                                        kPbrBindingPrefilteredBase + i);
+        !s.ok()) {
+      return fail("bind_sampled_cube(prefiltered #" + std::to_string(i) + "): " + s.message);
+    }
+  }
+  if (auto s = cmd->bind_sampled_texture_at(ibl_brdf_lut_->id(), ibl_cube_sampler_->id(),
+                                            kPbrBindingBrdfLut);
+      !s.ok()) {
+    return fail("bind_sampled_texture_at(brdf_lut): " + s.message);
+  }
+
+  // ---- 4) push constant（96B：view_proj + viewport + misc）----
+  PbrPushConstants pc{};
+  std::memcpy(pc.view_proj, view_proj.m, sizeof(pc.view_proj));
+  pc.viewport[0] = static_cast<float>(width_);
+  pc.viewport[1] = static_cast<float>(height_);
+  pc.viewport[2] = 0.f;
+  pc.viewport[3] = 0.f;
+  // 相机世界位置：从视图矩阵反算 —— view 的第 4 列是 -R^T * t，
+  // 所以 eye = -R^T * (view * (0,0,0))。这里直接用 view 的逆变换：
+  //   eye = -transpose(R) * t，其中 R 是 view 的 3x3，t 是 view 的平移列。
+  // Mat4 是列主序 m[col*4+row]。
+  {
+    const float* m = view.m;
+    const float tx = m[12], ty = m[13], tz = m[14];
+    // R^T 的三行 = view 的三列的前三行
+    const float ex = -(m[0] * tx + m[1] * ty + m[2] * tz);
+    const float ey = -(m[4] * tx + m[5] * ty + m[6] * tz);
+    const float ez = -(m[8] * tx + m[9] * ty + m[10] * tz);
+    pc.misc[0] = ex;
+    pc.misc[1] = ey;
+    pc.misc[2] = ez;
+    pc.misc[3] = exposure_;
+  }
+  // lighting：环境光强度 / 方向光强度。
+  //
+  // 这两行是 set_env_intensity() 的**唯一消费者**。改动前 shader 里写死
+  // kEnvIntensity = 3.0，于是 JNI 调 set_env_intensity(4.0) 能存进去、
+  // getter 也读得到、单测也绿，画面却一动不动 —— 用户拖滑条看不到任何反应。
+  //
+  // 下限再钳一次 0：setter 已钳 [0,4]，但 env_intensity_ 是公有可写路径之外的
+  // 成员，这里防御一次比在上层漏钳时算出负光照要好（负光 = 纯黑，很难归因）。
+  pc.lighting[0] = env_intensity_ < 0.f ? 0.f : env_intensity_;
+  // 方向光强度：与原 shader 硬编码 kDirectIntensity = 1.0 保持一致。
+  // 目前不是可调项，写常量即可；将来开放时改成成员变量，shader 侧不用动。
+  pc.lighting[1] = 1.0f;
+  pc.lighting[2] = 0.f;  // 预留
+  pc.lighting[3] = 0.f;  // 预留
+  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
+    return fail("push_constants(pbr): " + s.message);
+  }
+
+  // ---- 5) 几何：按模型分组，组内一次实例化 draw ----
+  //
+  // 【这是"Model 绑定 Material 即可更新渲染效果"的落点】
+  //   一个 SceneItem = 几何 + 材质 + 变换。材质参数已经在实例缓冲里逐条排好
+  //   （见 upload_material_instance），这里只按**模型**分组：
+  //     同一模型的 N 个 item → 一次 bind_vertex_buffer + 一次 draw_indexed，
+  //     instance_count = N，每个 instance 各自带自己的材质。
+  //   于是"同一帧画 2 个模型、各自不同材质"**不需要** N 次
+  //   set_material_preset + N 次 draw —— 换材质只是改 SceneItem::material，
+  //   下一帧该物体就用新材质。
+  //
+  // 内置立方体与预设 OBJ 走**同一条**路径：cube 也是一个 ILoadedModel
+  // （见 create_resources），所以这里没有任何 "if (cube)" 分支。
+  const std::vector<ItemGroup> groups = build_item_groups();
+  if (groups.empty()) {
+    // 空场景：不画任何 PBR 几何，但**不回落**默认材质、也不回落 cube.frag
+    // （后者正是这一整轮在消灭的东西）。记一条可见的错误让 UI 能显示原因。
+    return fail("record_pbr_scene: 场景里没有 PBR item（scene_items_ 为空）；未绘制任何 PBR 几何");
+  }
+  if (pbr_instance_buffer_ == nullptr) {
+    return fail("record_pbr_scene: 实例缓冲为空（upload_material_instance 未成功）");
+  }
+  // 实例缓冲是**整块**绑定一次的：所有组共用它，靠 firstInstance 切片。
+  if (auto s = cmd->bind_vertex_buffer(pbr_instance_buffer_->id(), kPbrBindingPerInstance, 0);
+      !s.ok()) {
+    return fail("bind_vertex_buffer(pbr instances): " + s.message);
+  }
+
+  for (const ItemGroup& g : groups) {
+    const prim::IMesh* mesh = g.model->mesh();
+    if (mesh == nullptr || mesh->vertex_buffer() == nullptr || mesh->index_buffer() == nullptr) {
+      // set_scene_items 已经校验过，走到这里是内部状态不一致。
+      return fail("record_pbr_scene: 分组里的模型几何不完整");
+    }
+    if (auto s = cmd->bind_vertex_buffer(mesh->vertex_buffer()->id(), kPbrBindingPerVertex, 0);
+        !s.ok()) {
+      return fail("bind_vertex_buffer(pbr): " + s.message);
+    }
+    if (auto s = cmd->bind_index_buffer(mesh->index_buffer()->id(), res::IndexFormat::UInt32, 0);
+        !s.ok()) {
+      return fail("bind_index_buffer(pbr): " + s.message);
+    }
+
+    res::DrawArgs da{};
+    da.index_count = g.index_count;
+    da.instance_count = g.instance_count;
+    // 从实例缓冲的第 first_instance 条开始取 —— 组的实例下标是连续的
+    // （build_item_groups 保证），所以这就能把"这一组的材质"取对。
+    da.first_instance = g.first_instance;
+    if (auto s = cmd->draw_indexed(da); !s.ok()) return fail("draw_indexed(pbr): " + s.message);
+  }
+
+  if (auto s = cmd->end_pass(); !s.ok()) return fail("end_pass(pbr): " + s.message);
+  if (auto s = device_->submit_command_list(*cmd); !s.ok()) {
+    return fail("提交命令列表失败(pbr): " + s.message);
+  }
+  return true;
+}
+
+
 std::vector<std::uint32_t> SceneRenderer::supported_msaa_levels() const {
   // 直接转发设备 caps：这是驱动 vkGetPhysicalDeviceImageFormatProperties
   // 查出来的真实结果，不是猜的。UI 拿它来循环切换，就不会点到不支持的档位。
@@ -900,6 +2620,9 @@ std::string SceneRenderer::status_text() const {
   s += " rot=" + std::to_string(rotation_deg_);  // 调试用：验证手势轴向时要看它
   s += " model=" + (model_ ? model_name_ : std::string("cube"));
   s += " play=" + play_mode_;
+  // IBL 来源必须能在现场一眼看到：用户报"金属不对"时，第一个要排除的就是
+  // "他其实在看中性占位环境而不是自己选的天空盒"。
+  s += neutral_ibl_active_ ? " ibl=neutral" : " ibl=skybox";
   s += swapchain_has_depth_ ? " depth=on" : " depth=off";
   if (sketch_ && play_mode_ == "sketch") s += " " + sketch_->status_text();
   if (!last_error_.empty()) s += " last_error=" + last_error_;
@@ -930,12 +2653,15 @@ bool SceneRenderer::set_play_mode(const std::string& mode_id, std::string* err) 
       return fail("set_play_mode: 玩法管线未就绪（Surface 还没 attach?）");
     }
     if (!sketch_) {
-      // 画布参数：2.0 x 1.5 的世界平面，贴在 XY 上、法线朝 +z（正对默认视角），
-      // 挤出厚度 0.08。与 l3_cli 的 sketch 子命令同一组默认值，CLI 出的图与
-      // 屏幕上看到的是同一套几何口径。
+      // 画布参数：2.0 x 1.0 的世界平面，贴在 XY 上、法线朝 +z（正对默认视角），
+      // 挤出厚度 0.08。
+      //
+      // 宽高比**必须**等于 2D 画布的宽高比（SketchCanvasView.CANVAS_ASPECT = 2f）。
+      // 曾经这里是 2.0 x 1.5（4:3），而纸面是 2:1，于是 push_stroke 按 4:3 缩放
+      // 归一化坐标把图案压扁 —— 看到的就是笔画歪斜、灰板像斜插着。
       featsketch::CanvasParams cp;
       cp.width = 2.0f;
-      cp.height = 1.5f;
+      cp.height = 1.0f;
       cp.extrude_thickness = 0.08f;
       cp.clamp_to_canvas = true;
       cp.min_spacing = 0.008f;         // 约 2 个像素的外接距离，去掉抖动重采样
@@ -953,6 +2679,14 @@ bool SceneRenderer::set_play_mode(const std::string& mode_id, std::string* err) 
   // 明确失败，并且**不改变**当前玩法 —— 用户按下去发现没反应，
   // 比"切到了一个画不出东西的模式"更容易诊断。
   return fail("set_play_mode: 玩法 " + mode_id + " 尚未接入上屏渲染");
+}
+
+void SceneRenderer::set_sketch_inspect(bool on) {
+  sketch_inspect_ = on;
+  // 进出检视态时把"手正在画"的状态清掉：否则在 3D 里抬起手指后，
+  // Canvas 仍停在 drawing=1，回到 2D 的第一笔会与残留的按下状态连起来。
+  // 用 Cancel 是它本来就有的语义（整笔丢弃、文档不变），不需要新接口。
+  if (on && sketch_) sketch_->feed_screen(0.0f, 0.0f, prim::StrokeEventKind::Cancel);
 }
 
 bool SceneRenderer::sketch_input(float px, float py, int kind, std::string* err) {
@@ -984,6 +2718,14 @@ bool SceneRenderer::sketch_input(float px, float py, int kind, std::string* err)
     case 3: k = prim::StrokeEventKind::Cancel; break;
     default: return fail("sketch_input: 未知事件类型 " + std::to_string(kind));
   }
+
+  // 3D 检视态：画笔失效。
+  //
+  // 2D 画布视图在进入 3D 后会被隐藏，但 SurfaceView 仍在底下，触摸照样会
+  // 送到这里 —— 只靠 UI 层藏控件挡不住，必须在**喂进文档之前**落闸。
+  // 语义上这不是"错误"，所以返回 false 而不是 fail()：用户在 3D 里拖动
+  // 是想转视角，不该在状态栏上挂一行红字。
+  if (sketch_inspect_) return false;
 
   // 相机必须与本帧画面一致：render_frame 每帧会在录制前刷新一次，
   // 但**第一帧还没渲染就按下**时也要有可用相机，所以这里无条件再同步一次
@@ -1065,7 +2807,7 @@ bool SceneRenderer::begin_push_strokes(std::string* err) {
 }
 
 bool SceneRenderer::push_stroke(const float* points, std::size_t point_count,
-                                float width_ratio, std::string* err) {
+                                float width_ratio, const float rgba[4], std::string* err) {
   std::lock_guard<std::mutex> lk(mutex_);
   auto fail = [&](const std::string& m) {
     // 失败时把整批作废：半份文档比没有更糟 —— 画布上看得见、3D 里却少一笔，
@@ -1079,7 +2821,7 @@ bool SceneRenderer::push_stroke(const float* points, std::size_t point_count,
   if (!sketch_) return fail("push_stroke: 涂鸦会话未建立");
   if (points == nullptr || point_count < 2) return fail("push_stroke: 点数不足 2");
 
-  if (!sketch_->push_stroke(points, point_count, width_ratio, err)) {
+  if (!sketch_->push_stroke(points, point_count, width_ratio, rgba, err)) {
     return fail(err && !err->empty() ? *err : "push_stroke: 折线被拒绝");
   }
   last_error_.clear();

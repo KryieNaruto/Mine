@@ -83,6 +83,10 @@ struct ThumbnailConfig {
   // 固定视角的方位角/仰角(度)。不读时钟 —— 缩略图必须逐字节可复现。
   float yaw_degrees = 24.f;
   float pitch_degrees = 18.f;
+  // 缩略图离屏目标的采样数(1 = 关闭)。
+  // 必须与 SceneResources 那条管线一致:管线与 render pass 的采样数逐项比对,
+  // 不一致时 vkCmdDraw 被静默丢弃(缩略图全空)。
+  std::uint32_t samples = 1;
 };
 
 // 场景渲染配置(左列表选中模型的预览大图)。
@@ -103,6 +107,13 @@ struct SceneRenderConfig {
   std::uint8_t clear_rgb[3] = {16, 18, 22};
   // 天空盒是否参与(由 SkySetup 成功与否决定)
   bool draw_sky = false;
+  // 场景离屏目标的采样数(1 = 关闭)。
+  //
+  // **必须与 SceneResources 里那条实例化管线的 samples 一致** —— 管线的
+  // attachment.samples 与 render pass 的附件采样数逐项比对,不一致时 vkCmdDraw
+  // 会被静默丢弃(画面全空且验证层一句话不报)。两者都由同一个 want 值派发,
+  // 见 ui_cli/main.cpp 里的装配段。
+  std::uint32_t samples = 1;
 };
 
 // ------------------------------------------------------------------ 场景资源

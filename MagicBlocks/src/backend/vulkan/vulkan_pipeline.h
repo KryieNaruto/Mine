@@ -12,6 +12,16 @@
 //     ICommandList::bind_sampled_texture 写入并 vkCmdBindDescriptorSets。
 //     **不做** bindless / 纹理数组 / 多集。sampled_texture_slots == 0 的管线
 //     不建 pool/set,资源占用与历史完全一致。
+//   - **命名槽位表(descriptorSlots,加法扩展)**:PipelineDesc::descriptorSlots 非空
+//     时,改为按表建那**同样一个** set=0:每个 DescriptorSlot 一个 binding
+//     (descriptorCount 恒 1),descriptorType 一律 COMBINED_IMAGE_SAMPLER,
+//     stageFlags 取自槽位的 stage_mask。物理上 cube 与 2D 是同一种描述符类型,
+//     区别只在 VkImageView 的种类 + 采样器的 CUBE_COMPATIBLE 位,所以布局不需要
+//     为"是不是立方体贴图"分叉 —— 分叉只发生在写入(view 种类校验)这一侧。
+//     PBR/IBL 需要"天空盒 cube + 辐照度 cube + 预滤波 cube + BRDF LUT 2D"
+//     四个不同用途的槽,单 binding 纹理数组表达不了它们的采样器差异。
+//     descriptorSlots 与 sampled_texture_slots **同时非空 → InvalidArgument**:
+//     两套语义会把同一个 set 的 layout 说成两种样子,是调用方的 bug,不静默择一。
 //   - **polygonMode 恒 VK_POLYGON_MODE_FILL**:RasterState 里根本没有 polygon_mode
 //     字段,线框模式既不可表达也不可传进来(R2 明文不支持)。
 //   - **无几何/细分着色器**:ShaderStage 只有 Vertex/Fragment/Compute,创建时按
@@ -39,6 +49,15 @@
 #include "backend/vulkan/vulkan_target.h"
 
 namespace magicblocks::backend {
+
+// L1 VertexFormat → VkFormat。
+//
+// 公开的理由：UI overlay 那条管线是**手搓** VkGraphicsPipelineCreateInfo 的
+// （它不经过 VulkanGraphicsPipeline，为了能在同一个 render pass 里与场景合成），
+// 于是享受不到本文件里反射驱动的顶点输入构造。它照样要声明 uiOverlayVS 的
+// Location 0/1 索引载体，格式必须与这里**同一份映射**——两处各抄一份 switch，
+// 迟早分叉成"L1 管线对、overlay 管线错"这种只在一半路径上发作的畸形 bug。
+VkFormat to_vk_vertex_format(resources::VertexFormat f);
 
 using resources::CullMode;
 using resources::DepthState;
@@ -88,9 +107,17 @@ class VulkanPipeline final : public IPipeline {
   // ------------------------------------------------------------ IPipeline(R2)
   const PipelineDesc& desc() const override { return desc_; }
   bool is_compute() const override { return desc_.compute; }
-  // R4 / P0:sampled_texture_slots == 0 → 0;> 0 → 1(本轮不做多集,恒不超过 1)。
+  // R4 / P0:sampleset 恒不超过 1(本轮不做多集)。
+  // 只有"声明了槽位且已经建出布局"才是 1;声明了但尚未 init 是 0。
   u32 descriptor_set_count() const override { return set_layouts_ ? 1u : 0u; }
   u32 sampled_texture_slots() const override { return desc_.sampled_texture_slots; }
+  // 槽位总数:旧模型 = sampled_texture_slots;命名槽位表 = 表里声明的槽位数。
+  // 基类已有同一份默认实现,这里显式覆写只是为了让"本实现到底走哪条规则"
+  // 在头文件里一眼可见(判定逻辑与基类逐字一致)。
+  u32 declared_texture_slots() const override {
+    return desc_.descriptorSlots.empty() ? desc_.sampled_texture_slots
+                                         : static_cast<u32>(desc_.descriptorSlots.size());
+  }
   // 实际生效的 push constant 字节数(validate() 失败时保持 0)。
   u32 push_constant_bytes() const override { return push_constant_bytes_; }
   u64 hash() const override { return hash_; }
@@ -109,6 +136,15 @@ class VulkanPipeline final : public IPipeline {
   const DepthState& effective_depth_state() const { return effective_depth_; }
   // R4 的结构性证据:管线布局创建时用的 stage 位。
   u32 push_constant_stage_mask() const { return push_stage_mask_; }
+  // 管线的顶点绑定数（来自 desc().vertexLayout.bindings）。
+  //
+  // 供设备层回放 draw 时判断"这条管线是否需要 binding 0 有缓冲"：
+  // 规则 I 之后 gl_VertexIndex/gl_InstanceIndex 是真正的顶点属性，Vulkan 要求
+  // 入口引用到的 binding 必须有绑定（VUID-vkCmdDraw-None-04007）。为 0 表示这条
+  // 管线不吃顶点输入（例如纯计算式全屏绘制的老形态），无需补绑。
+  u32 vertex_binding_count() const {
+    return static_cast<u32>(desc_.vertexLayout.bindings.size());
+  }
 
   // ------------------------------------------------------------ P0 描述符集(X1)
   // 设备态且 sampled_texture_slots > 0 时非空;否则全是 VK_NULL_HANDLE。
@@ -121,12 +157,32 @@ class VulkanPipeline final : public IPipeline {
   // 注意:VkDescriptorSet 的写入**不要求**命令缓冲处于录制态,但本后端统一由
   // VulkanCommandList 在提交前调用,保证"一帧内最后一次绑定生效"。
   //
+  // 两种描述符模型共用这一个函数:
+  //   - 旧模型(X1,sampled_texture_slots > 0):`slot` 是**数组下标**,
+  //     dstBinding 恒为 0,dstArrayElement = slot;
+  //   - 新模型(descriptorSlots 非空):`slot` 是**binding 号**,
+  //     dstBinding = slot,dstArrayElement 恒为 0(每个 binding 的
+  //     descriptorCount 都是 1)。
+  // 两种映射的唯一真相是 descriptor_slots_ 是否为空。
+  //
   // cube_compatible(V1 立方体贴图):view 是 VIEW_TYPE_CUBE 时,描述符里的采样器
   // 必须带 VK_SAMPLER_CREATE_FLAG_CUBE_COMPATIBLE_BIT,否则是校验层 ERROR、
   // 采样行为未定义。采样器对象由调用方提供(见 backend::cube_sampler_for),
   // 这里只做"带了该位"的事后校验 —— 不静默替换成一个调用方没要的对象。
+  // 同理,新模型下还会校验"绑的东西和布局里声明的 DescriptorKind 一致"
+  // (把 samplerCube 绑到 Texture2D 槽 → InvalidArgument,而不是让驱动采样出垃圾)。
   device::Status write_sampled_texture(u32 slot, VkImageView view, VkSampler sampler,
                                        bool cube_compatible = false);
+
+  // 该 binding 声明的资源种类。
+  //
+  // 两种模型都有答案，不是"旧模型一律 nullptr"：
+  //   - 新模型：直接查 desc_.descriptorSlots 里声明的那个；
+  //   - 旧模型：按 sampled_texture_slots 合成 N 个 Texture2D 槽（见下方
+  //     descriptor_slots_ 成员上的说明）。旧模型同样要能被转述成
+  //     DescriptorKind —— vulkan_command.cpp 的旧模型路径也走这个函数。
+  // 真正返回 nullptr 的只有"该 binding 既没声明也不在合成范围内"。
+  const resources::DescriptorSlot* descriptor_slot(u32 binding) const;
 
   // 校验 PipelineDesc。单测可直接调以拿到具体错误码与 message:
   //   stages 空 → InvalidArgument;图形管线缺 Vertex/Fragment → InvalidArgument;
@@ -154,6 +210,8 @@ class VulkanPipeline final : public IPipeline {
 
   u32 push_constant_bytes_ = 0;
   u32 push_stage_mask_ = 0;
+  // 注意：这里曾经有 warn_push_mask_fallback_。它只服务于那条已被删除的
+  // "V|F 退回"分支（见 vulkan_pipeline.cpp 里 init() 的说明），分支没了就不再需要。
   u64 hash_ = 0;
   DepthState effective_depth_{};
 
@@ -166,6 +224,11 @@ class VulkanPipeline final : public IPipeline {
   VkDescriptorSetLayout set_layouts_ = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet desc_set_ = VK_NULL_HANDLE;
+  // 生效的描述符槽位表(两份来源互斥,见 create_descriptor_objects):
+  //   - desc_.descriptorSlots 非空 → 原样拷一份到这里;
+  //   - 否则按 sampled_texture_slots 合成 N 个 Texture2D 槽(binding=i, stage=VF)。
+  // 空 = 本管线不声明任何描述符(不建 set)。
+  std::vector<resources::DescriptorSlot> descriptor_slots_;
   // 建描述符集的对象(顺序与销毁相反)。
   device::Status create_descriptor_objects();
 

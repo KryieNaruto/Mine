@@ -61,9 +61,78 @@ resources::IPipelineFactory* resolve_vulkan_pipeline_factory(device::IRenderDevi
 
 }  // namespace
 
+// ---- 规则 I：兜底索引缓冲 ----
+//
+// 内容 0,1,2,…。gl_VertexIndex 在 Slang 里是 Location 0 的 uint 顶点属性，
+// Vulkan 要求「vertex 入口引用到的 binding 必须有绑定」(VUID-vkCmdDraw-None-04007)。
+// 那些"只靠序号程序化出图"的绘制（全屏三角形 3 个顶点、4x4 自检网格 6 个顶点、
+// 网格覆盖层最多 36 个）自己没有几何数据，由设备替它们补绑这块缓冲。
+//
+// 数量取 64：覆盖本项目所有序号驱动绘制的上限，超出属于该绘制自己的 bug，
+// 后端不动态扩容去掩盖它。
+bool VulkanRenderDevice::ensure_fallback_index_buffer() {
+  if (fallback_index_vb_ != VK_NULL_HANDLE) return true;
+  if (ctx_.device == VK_NULL_HANDLE) return false;
+  // L1:G4「全仓零裸分配」—— 这块缓冲的 VkDeviceMemory **也**必须从分页分配器要专用页。
+  // 不许出现 vkAllocateMemory / vkMapMemory（那会让内存路径变成两条，
+  // 页淘汰与在飞帧统计都会漏掉它）。device_local=false 拿到 HOST_VISIBLE|COHERENT
+  // 且**常驻映射**的页，写一次常量数据即可。
+  if (ctx_.allocator == nullptr) return false;
 
-VulkanRenderDevice::~VulkanRenderDevice() {
-  // 【白名单第 1 处 / 全仓仅剩 2 处 vkDeviceWaitIdle 之一】设备析构。
+  constexpr std::uint32_t kCount = 64;
+  std::uint32_t indices[kCount];
+  for (std::uint32_t i = 0; i < kCount; ++i) indices[i] = i;
+
+  VkBufferCreateInfo bci{};
+  bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bci.size = sizeof(indices);
+  bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  if (vkCreateBuffer(ctx_.device, &bci, nullptr, &fallback_index_vb_) != VK_SUCCESS) {
+    fallback_index_vb_ = VK_NULL_HANDLE;
+    return false;
+  }
+  VkMemoryRequirements req{};
+  vkGetBufferMemoryRequirements(ctx_.device, fallback_index_vb_, &req);
+
+  VulkanPagingAllocator::ImagePageRequest page_req;
+  page_req.size = req.size;
+  page_req.alignment = req.alignment;
+  page_req.memory_type_bits = req.memoryTypeBits;
+  page_req.device_local = false;
+  auto page = ctx_.allocator->allocate_image_page(page_req);
+  if (!page.ok()) {
+    destroy_fallback_index_buffer();
+    return false;
+  }
+  fallback_index_page_ = page.value().page_id;
+  Status bind = ctx_.allocator->bind_buffer_page(
+      fallback_index_page_, reinterpret_cast<std::uintptr_t>(fallback_index_vb_));
+  if (!bind.ok()) {
+    destroy_fallback_index_buffer();
+    return false;
+  }
+  void* mapped = ctx_.allocator->image_page_mapped_ptr(fallback_index_page_);
+  if (mapped == nullptr) {
+    destroy_fallback_index_buffer();
+    return false;
+  }
+  std::memcpy(mapped, indices, sizeof(indices));
+  return true;
+}
+
+void VulkanRenderDevice::destroy_fallback_index_buffer() {
+  if (fallback_index_vb_ != VK_NULL_HANDLE) {
+    vkDestroyBuffer(ctx_.device, fallback_index_vb_, nullptr);
+    fallback_index_vb_ = VK_NULL_HANDLE;
+  }
+  if (fallback_index_page_ != kNoFallbackPage && ctx_.allocator != nullptr) {
+    ctx_.allocator->release_image_page(fallback_index_page_);
+  }
+  fallback_index_page_ = kNoFallbackPage;
+}
+
+VulkanRenderDevice::~VulkanRenderDevice() {  // 【白名单第 1 处 / 全仓仅剩 2 处 vkDeviceWaitIdle 之一】设备析构。
   //
   // 为什么这里必须保留 device 级全停,而不能像渲染路径那样改成槽位 fence:
   // 紧随其后的操作是 vkDestroyCommandPool / vmaDestroyAllocator / vkDestroyDevice,
@@ -94,6 +163,9 @@ VulkanRenderDevice::~VulkanRenderDevice() {
     sync_core_.reset();
   }
   if (ctx_.cmd_pool) vkDestroyCommandPool(ctx_.device, ctx_.cmd_pool, nullptr);
+  // 规则 I 的兜底索引缓冲必须在 VkDevice 之前销毁（上面已 vkDeviceWaitIdle，
+  // 保证没有在飞的帧还在读它）。
+  destroy_fallback_index_buffer();
   // 摘掉分配器上的反向引用:它在 allocator_.reset() 之后就不存在了,
   // 而活着的资源(调用方还持有的 unique_ptr)析构时会经它回头找本设备。
   // 设备先死的情况下那些资源只会看到 nullptr(见 forget_* 的说明)。
@@ -239,6 +311,75 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
       supported_feats.shaderStorageImageWriteWithoutFormat;
   feats.independentBlend = supported_feats.independentBlend;
   feats.fillModeNonSolid = supported_feats.fillModeNonSolid;
+  // depthBounds 必须在这里显式启用 —— 管线状态会用到它。
+  //
+  // vulkan_pipeline.cpp 的 P12 用「depthBoundsTest 上下界钉在同一个值」来表达
+  // `depthConstWrite`（"整片写恒定深度"，depthTest=OFF + depthWrite=ON 时的
+  // 内面显示语义）。那是**管线状态**的一半，另一半是**设备特性**：
+  // 特性没开而状态置 VK_TRUE，vkCreateGraphicsPipelines 直接非法：
+  //   VUID-VkPipelineDepthStencilStateCreateInfo-depthBoundsTestEnable-00598
+  //   "depthBoundsTestEnable is VK_TRUE, but depthBounds feature was not enabled"
+  //
+  // 历史：这里曾只启用上面 4 项，depthBounds 被漏掉。症状是
+  // `Pipeline.DepthStateDefaultsAndConstWrite` **PASSED**、每条建管线留一条 ERROR
+  // —— 又一处"绿了但脏了"。断言只查了 VkPipelineDepthStencilStateCreateInfo 的
+  // 字段值，查不出设备根本没开这个能力。
+  //
+  // 与上面四项同口径：**先查询再启用**，物理设备不支持就保持关闭。
+  // 不支持时管线那边仍会置 VK_TRUE（那是 desc 的语义要求），这时验证层会报错 ——
+  // 这是正确的 fail-loud：要么设备支持，要么调用方别用 depthConstWrite，
+  // 不做"静默降级成普通深度测试"（D8）。
+  feats.depthBounds = supported_feats.depthBounds;
+
+  // ---- Vulkan 1.1 的 shaderDrawParameters ----
+  //
+  // 为什么必须要它：Slang 编译出的**顶点着色器**一律带
+  //   OpCapability DrawParameters
+  // （只要用到 SV_VertexID / SV_InstanceID 就带；实测最小 VS 也带）。
+  // 这个是 Vulkan **1.1 核心**能力，但核心能力在 1.1 上**默认关闭**，必须在
+  // VkPhysicalDeviceVulkan11Features::shaderDrawParameters 里显式打开。
+  //
+  // 不打开会怎样（本轮实测，代价很大）：校验层每次创建 shader module 都报
+  //   VUID-VkShaderModuleCreateInfo-pCode-08740: SPIR-V Capability DrawParameters
+  //   was declared, but ... shaderDrawParameters ... is required
+  // 而且 SwiftShader 会**静默把这个模块当成不可用**（其 SpirvShader 只警告
+  // "UNSUPPORTED: Unsupported capability 4427"），于是天空盒顶点着色器不产生
+  // 任何覆盖 —— 画面整帧纯清屏色，没有任何其它报错。
+  //
+  // 这里用 Vulkan11Features（核心结构，不需要 VK_KHR_shader_draw_parameters 扩展），
+  // 并且**先查询再启用**：物理设备不支持就不启用，行为与改动前一致。
+  VkPhysicalDeviceVulkan11Features supported11{};
+  supported11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+  VkPhysicalDeviceFeatures2 query2{};
+  query2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  query2.pNext = &supported11;
+  vkGetPhysicalDeviceFeatures2(chosen, &query2);
+
+  VkPhysicalDeviceVulkan11Features feats11{};
+  feats11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+  feats11.shaderDrawParameters = supported11.shaderDrawParameters;
+  // 临时诊断：确认查询到的值（验证完即删）
+  {
+    VkPhysicalDeviceProperties dp{};
+    vkGetPhysicalDeviceProperties(chosen, &dp);
+    std::fprintf(stderr,
+                 "[diag] api=%u.%u.%u query2.sType=%d pNext=%d supported11.sType=%d "
+                 "drawParams=%d structSize=%d expect=49\n",
+                 VK_VERSION_MAJOR(dp.apiVersion), VK_VERSION_MINOR(dp.apiVersion),
+                 VK_VERSION_PATCH(dp.apiVersion), static_cast<int>(query2.sType),
+                 static_cast<int>(query2.pNext != nullptr), static_cast<int>(supported11.sType),
+                 static_cast<int>(supported11.shaderDrawParameters),
+                 static_cast<int>(sizeof(VkPhysicalDeviceVulkan11Features)));
+    // 再用 KHR 扩展结构问一次（SwiftShader 可能只对扩展结构置位）
+    VkPhysicalDeviceShaderDrawParametersFeatures khr{};
+    khr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+    VkPhysicalDeviceFeatures2 q3{};
+    q3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    q3.pNext = &khr;
+    vkGetPhysicalDeviceFeatures2(chosen, &q3);
+    std::fprintf(stderr, "[diag] khr sType=%d shaderDrawParameters=%d\n",
+                 static_cast<int>(khr.sType), static_cast<int>(khr.shaderDrawParameters));
+  }
 
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -247,6 +388,7 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   dci.enabledExtensionCount = static_cast<std::uint32_t>(dev_exts.size());
   dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
   dci.pEnabledFeatures = &feats;
+  dci.pNext = &feats11;
   r = vkCreateDevice(chosen, &dci, nullptr, &ctx_.device);
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateDevice", r));
 
@@ -354,11 +496,13 @@ Result<std::unique_ptr<ISwapchain>> VulkanRenderDevice::create_swapchain(const N
 }
 
 Result<std::unique_ptr<ISwapchain>> VulkanRenderDevice::create_swapchain_with_msaa(
-    const NativeSurface& surface, Extent2D extent, std::uint32_t msaa_samples) {
+    const NativeSurface& surface, Extent2D extent, std::uint32_t msaa_samples,
+    bool with_depth) {
   if (!logical_ready_) return Status::InitFailed("设备未初始化");
   auto sc = std::make_unique<VulkanSwapchain>(ctx_, surface);
-  // 顺序不能反：采样数决定 init() 里要建几张什么规格的 MS 图。
+  // 顺序不能反：采样数决定 init() 里要建几张什么规格的 MS 图与深度图。
   sc->set_requested_msaa(msaa_samples);
+  sc->set_requested_depth(with_depth);
   Status s = sc->init(extent);
   if (!s.ok()) return s;
   return std::unique_ptr<ISwapchain>(std::move(sc));
@@ -634,17 +778,56 @@ Result<std::unique_ptr<resources::IPipeline>> VulkanRenderDevice::create_pipelin
   // 天空盒真正的失败点是"管线不是本设备的 VulkanPipeline"——见 sky.cpp 的
   // 设备归属问题。这里只是一次正确的去隐患,不是那个 bug 的修复。
   AttachmentShape shape;
-  shape.color_format = device::Format::RGBA8_UNORM;
+  // 颜色格式**由调用方在 desc.attachment 里指定**，不能在这里写死 RGBA8。
+  //
+  // 为什么必须消费 desc.attachment.color_format（2026-11-14 实测）：
+  //   `PipelineDesc::attachment.color_format` 早就存在，但这里一直无条件
+  //   覆盖成 RGBA8_UNORM —— 字段被声明、被哈希、却**没有任何人消费**。
+  //   后果是给交换链建管线时（交换链在多数 Windows 驱动上是 BGRA8_UNORM），
+  //   管线的 render pass 与交换链的 render pass 颜色格式不一致，验证层每次
+  //   vkCmdDraw 都报 VUID-vkCmdDraw-renderPass-02684：
+  //     "pAttachments[0].format (VK_FORMAT_B8G8R8A8_UNORM) !=
+  //      pAttachments[0].format (VK_FORMAT_R8G8B8A8_UNORM)"
+  //   这类错误**不会让任何一个断言失败**（画面照样出，只是红蓝通道互换），
+  //   于是 MsaaPixel.Swapchain_* 三条用例长期"PASSED + 每帧 ERROR"的假绿。
+  //
+  // 保留 RGBA8_UNORM 作为**默认值**（与 OffscreenTarget 的默认 TargetDesc.format
+  // 同源），只有在调用方显式指定了合法格式时才采用它。
+  shape.color_format = (desc.attachment.color_format == device::Format::Unknown)
+                           ? device::Format::RGBA8_UNORM
+                           : desc.attachment.color_format;
   // 显式输出一次:这条派生规则是"静默失效"的高发区(MSAA/深度都曾经死在这里)。
+  //
+  // ★ 除了枚举值,还要打**枚举名 + 换算出来的 VkFormat**。
+  //   只打数值 `color_format=1` 时,人很容易读成 VK_FORMAT_* = 1
+  //   (那是 R4G4_UNORM_PACK8,一个 1 字节的 4 位格式) —— 于是把"枚举传错"
+  //   误判成"格式表坏了",查错方向整个跑偏。枚举值 1 其实是
+  //   device::Format::BGRA8_UNORM。两个取值空间混在一行里,必须分开打印。
+  const char* fmt_name = "?";
+  switch (shape.color_format) {
+    case device::Format::Unknown: fmt_name = "Unknown"; break;
+    case device::Format::RGBA8_UNORM: fmt_name = "RGBA8_UNORM"; break;
+    case device::Format::BGRA8_UNORM: fmt_name = "BGRA8_UNORM"; break;
+    case device::Format::R8_UNORM: fmt_name = "R8_UNORM"; break;
+    case device::Format::D16_UNORM: fmt_name = "D16_UNORM"; break;
+    case device::Format::D24_UNORM_S8_UINT: fmt_name = "D24_UNORM_S8_UINT"; break;
+    case device::Format::D32_SFLOAT: fmt_name = "D32_SFLOAT"; break;
+  }
   std::fprintf(stderr,
-               "[pipeline] create_pipeline 派生形状: color_format=%u has_depth=%d samples=%u\n",
-               static_cast<unsigned>(shape.color_format),
+               "[pipeline] create_pipeline 派生形状: color_format=%u(%s -> VkFormat %d) "
+               "has_depth=%d samples=%u\n",
+               static_cast<unsigned>(shape.color_format), fmt_name,
+               static_cast<int>(vk_format_of(shape.color_format)),
                (desc.depth.depthTest || desc.depth.depthWrite || desc.depth.depthConstWrite) ? 1 : 0,
                static_cast<unsigned>(desc.samples == 0 ? 1u : desc.samples));
   shape.has_depth = desc.samples > 0 && (desc.depth.depthTest || desc.depth.depthWrite ||
                                          desc.depth.depthConstWrite);
   shape.depth_format = device::Format::D16_UNORM;  // 与 OffscreenTarget 建图格式一致
-  shape.samples = desc.samples == 0 ? 1u : desc.samples;
+  // samples 同 color_format：调用方在 desc.attachment.samples 里声明了就用它，
+  // 否则回落到 desc.samples。两个字段表达同一件事时必须同源，不能让其中一个
+  // 被无声覆盖 —— 那正是"MSAA 看起来开了、实际没开"这类问题的温床。
+  shape.samples = (desc.attachment.samples != 0) ? desc.attachment.samples
+                                                : (desc.samples == 0 ? 1u : desc.samples);
   shape.from_swapchain = false;  // 公共面不建交换链管线,见 create_pipeline_for_shape
 
   // 能力纪律(t6 硬约束):按形状派生的每一个字段都必须自洽,不自洽就明确报错。
@@ -820,8 +1003,14 @@ Status VulkanRenderDevice::submit_command_list(resources::ICommandList& list) {
   // 【提交不再同步阻塞】submit_device_frame 返回时 GPU 可能还在跑:
   //   - present 侧由 render_finished 信号量守(vulkan_swapchain.cpp);
   //   - 需要像素的调用方读回时由 readback_rgba8() 自己定向等(见 vulkan_target.cpp)。
-  Status s = sync_core_ ? submit_device_frame(ctx_, *cmd, &stats, sync_core_.get())
-                        : Status::InitFailed("submit_command_list: 缺少同步核心(设备未初始化?)");
+  // 规则 I：设备持有的常驻兜底索引缓冲随提交一起传下去。它用来给"只靠
+  // gl_VertexIndex 程序化出图"的绘制补绑 binding 0（那些调用方自己没有顶点数据）。
+  // 惰性创建：只有真的遇到"管线要 binding 0 但没绑"时才分配，纯软件态/无此类绘制时零开销。
+  VkBuffer fallback_vb = VK_NULL_HANDLE;
+  if (ensure_fallback_index_buffer()) fallback_vb = fallback_index_vb_;
+  Status s =
+      sync_core_ ? submit_device_frame(ctx_, *cmd, &stats, sync_core_.get(), fallback_vb)
+                 : Status::InitFailed("submit_command_list: 缺少同步核心(设备未初始化?)");
   // ---- 在飞帧防护:把本批提交实际引用的内存页标成"在途" ----
   //
   // 提交成功之后,这批命令绑定的页(顶点/索引/Uniform)在被 GPU 读完之前

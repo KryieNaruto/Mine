@@ -1,0 +1,206 @@
+﻿// 由 MagicBlocks/tools/mb_glsl2slang 自动生成，请勿手改。
+//
+// 模块：pbr.slang
+// 渲染风格：移动端 PBR（与 scene 共用 MeshVert/InstAttr 契约）
+//
+// 一个 .slang = 一条渲染风格管线：本文件里同时包含该管线的 VS 与 FS 入口点，
+// 用 [shader("vertex")] / [shader("fragment")] 区分。这样 VS 输出与 FS 输入
+// 的 Varying 契约在同一编译单元内，编译器能直接查匹配。
+//
+// 转换规则见 tools/mb_glsl2slang.cpp 的文件头（规则 M / A / S / B / P / E / G / I / L / V）。
+// **只做语法翻译，不改算式**：矩阵乘法按规则 M′ 原样映射成 mul()（不交换参数），内建函数只改名不换参。
+
+#include "common/types.slang"
+
+
+struct pbrSceneVSMBVertexOutput {
+    float4 position : SV_Position;
+    [[vk::location(0)]] float3 vNormal;
+    [[vk::location(1)]] float3 vWorldPos;
+    [[vk::location(2)]] float4 vColor;
+    [[vk::location(3)]] float2 vUv;
+    [[vk::location(4)]] nointerpolation float vRoughness;
+    [[vk::location(5)]] nointerpolation float vMetallic;
+    [[vk::location(6)]] float3 vEmissive;
+    [[vk::location(7)]] float3 vTangent;
+    [[vk::location(8)]] float3 vBitangent;
+    [[vk::location(9)]] nointerpolation float4 vBaseColor;
+};
+
+struct pbrSceneVSPushConstants {
+    float4x4 view_proj;
+    float4 viewport;
+    float4 misc;
+    float4 lighting;
+};
+[[vk::push_constant]] ConstantBuffer<pbrSceneVSPushConstants> pbrSceneVSpc;
+
+float3 orthonormal_tangent(float3 n) {
+    float3 a = abs(n);
+    float3 helper;
+    if (a.x <= a.y && a.x <= a.z)     {
+        helper = float3(1.0, 0.0, 0.0);
+    }
+    else 
+        if (a.y <= a.z)         {
+            helper = float3(0.0, 1.0, 0.0);
+        }
+        else         {
+            helper = float3(0.0, 0.0, 1.0);
+        }
+    float3 t = cross(helper, n);
+    float len = length(t);
+    if (len < 1e-5)     {
+        return float3(1.0, 0.0, 0.0);
+    }
+    return t / len;
+}
+
+// ---- 入口：GLSL 的 main() → Slang 的 [shader("vertex")] pbrSceneVS（源 pbr_scene.vert）
+[shader("vertex")]
+pbrSceneVSMBVertexOutput pbrSceneVS(MeshVert v, InstAttr i) {
+    pbrSceneVSMBVertexOutput output;
+    float4x4 model = float4x4(i.inModel0, i.inModel1, i.inModel2, i.inModel3);
+    float4 world = mul(model, float4(v.inPosition, 1.0));
+    output.vWorldPos = world.xyz;
+    float3 n = normalize(v.inNormal);
+    if (length(v.inNormal) < 1e-8) 
+        n = float3(0.0, 0.0, 1.0);
+    output.vNormal = n;
+    float3 t = orthonormal_tangent(n);
+    output.vTangent = t;
+    output.vBitangent = cross(n, t);
+    output.vColor = v.inColor * i.inBaseColor;
+    output.vBaseColor = i.inBaseColor;
+    output.vUv = v.inUv;
+    output.vRoughness = i.inMaterial.w;
+    output.vMetallic = i.inMaterial2.x;
+    output.vEmissive = i.inMaterial.xyz;
+    output.position = mul(pbrSceneVSpc.view_proj, world);
+    return output;
+}
+
+struct pbrSceneFSMBFragmentInput {
+    [[vk::location(0)]] float3 vNormal;
+    [[vk::location(1)]] float3 vWorldPos;
+    [[vk::location(2)]] float4 vColor;
+    [[vk::location(3)]] float2 vUv;
+    [[vk::location(4)]] nointerpolation float vRoughness;
+    [[vk::location(5)]] nointerpolation float vMetallic;
+    [[vk::location(6)]] float3 vEmissive;
+    [[vk::location(7)]] float3 vTangent;
+    [[vk::location(8)]] float3 vBitangent;
+    [[vk::location(9)]] nointerpolation float4 vBaseColor;
+};
+
+struct pbrSceneFSMBFragmentOutput {
+    [[vk::location(0)]] float4 outColor : SV_Target0;
+};
+
+struct pbrSceneFSPushConstants {
+    float4x4 view_proj;
+    float4 viewport;
+    float4 misc;
+    float4 lighting;
+};
+[[vk::push_constant]] ConstantBuffer<pbrSceneFSPushConstants> pbrSceneFSpc;
+
+[[vk::binding(0, 0)]] SamplerCube pbrSceneFSuIrradiance;
+
+[[vk::binding(1, 0)]] SamplerCube pbrSceneFSuPrefiltered[5];
+
+[[vk::binding(6, 0)]] Sampler2D pbrSceneFSuBrdfLut;
+
+static float pbrSceneFSkPi = 3.14159265359;
+static float pbrSceneFSkDielectricF0 = 0.04;
+static float pbrSceneFSkEncodeGamma = 1.0 / 2.2;
+static float3 pbrSceneFSkLightDir = normalize(float3(0.45, 0.85, 0.30));
+static float3 pbrSceneFSkLightColor = float3(1.0, 0.96, 0.90);
+
+float3 fresnel_schlick(float cos_theta, float3 f0) {
+    float f = 1.0 - cos_theta;
+    float f2 = f * f;
+    float f5 = f2 * f2 * f;
+    return f0 + (float3(1.0) - f0) * f5;
+}
+
+float distribution_ggx(float3 n, float3 h, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float ndoth = max(dot(n, h), 0.0);
+    float ndoth2 = ndoth * ndoth;
+    float denom = ndoth2 * (a2 - 1.0) + 1.0;
+    return a2 / max(pbrSceneFSkPi * denom * denom, 1e-7);
+}
+
+float geometry_schlick_ggx(float ndotv, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    return ndotv / (ndotv * (1.0 - k) + k);
+}
+
+float geometry_smith(float3 n, float3 v, float3 l, float roughness) {
+    float ndotv = max(dot(n, v), 0.0);
+    float ndotl = max(dot(n, l), 0.0);
+    return geometry_schlick_ggx(ndotv, roughness) * geometry_schlick_ggx(ndotl, roughness);
+}
+
+float3 env_diffuse(float3 n) {
+    return pbrSceneFSuIrradiance.Sample(n).rgb;
+}
+
+float3 prefiltered_at(float3 r, float roughness) {
+    int levels = 5;
+    float select = clamp(roughness, 0.0, 1.0) * float(levels - 1);
+    int lo = int(floor(select));
+    int hi = min(lo + 1, levels - 1);
+    float f = select - float(lo);
+    float3 a = pbrSceneFSuPrefiltered[lo].SampleLevel(r, 0.0).rgb;
+    float3 b = pbrSceneFSuPrefiltered[hi].SampleLevel(r, 0.0).rgb;
+    return lerp(a, b, f);
+}
+
+float3 env_specular(float3 n, float3 v, float roughness, float3 f0) {
+    float3 r = reflect(-v, n);
+    float ndotv = max(dot(n, v), 0.0);
+    float3 prefiltered = prefiltered_at(r, roughness);
+    float2 ab = pbrSceneFSuBrdfLut.SampleLevel(float2(ndotv, roughness), 0.0).rg;
+    return prefiltered * (f0 * ab.x + float3(ab.y));
+}
+
+float3 albedo_from_vertex_color(float3 material_base) {
+    return material_base;
+}
+
+// ---- 入口：GLSL 的 main() → Slang 的 [shader("fragment")] pbrSceneFS（源 pbr_scene.frag）
+[shader("fragment")]
+pbrSceneFSMBFragmentOutput pbrSceneFS(pbrSceneFSMBFragmentInput input) {
+    pbrSceneFSMBFragmentOutput output;
+    float3 n = normalize(input.vNormal);
+    float3 v = normalize(pbrSceneFSpc.misc.xyz - input.vWorldPos);
+    float roughness = clamp(input.vRoughness, 0.04, 1.0);
+    float metallic = clamp(input.vMetallic, 0.0, 1.0);
+    float3 albedo = albedo_from_vertex_color(input.vBaseColor.rgb);
+    float3 f0 = lerp(float3(pbrSceneFSkDielectricF0), albedo, metallic);
+    float3 diffuse_color = albedo * (1.0 - metallic);
+    float3 l = pbrSceneFSkLightDir;
+    float3 h = normalize(v + l);
+    float ndotl = max(dot(n, l), 0.0);
+    float ndotv = max(dot(n, v), 0.0);
+    float3 direct = float3(0.0);
+    if (ndotl > 0.0)     {
+        float d = distribution_ggx(n, h, roughness);
+        float g = geometry_smith(n, v, l, roughness);
+        float3 f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+        float3 spec = (d * g * f) / max(4.0 * ndotv * ndotl, 1e-5);
+        float3 kd = float3(1.0) - f;
+        direct = (kd * diffuse_color / pbrSceneFSkPi + spec) * pbrSceneFSkLightColor * ndotl * max(pbrSceneFSpc.lighting.y, 0.0);
+    }
+    float3 ambient = max(pbrSceneFSpc.lighting.x, 0.0) * (env_diffuse(n) * diffuse_color + env_specular(n, v, roughness, f0));
+    float3 emissive = input.vEmissive;
+    float3 color = direct + ambient + emissive;
+    color *= pbrSceneFSpc.misc.w;
+    color = clamp(color, float3(0.0), float3(64.0));
+    output.outColor = float4(color * input.vColor.a, input.vColor.a);
+    return output;
+}

@@ -1,0 +1,53 @@
+Running main() from D:\workspace\myspace\Mine\third_party\_src\clipper2-Clipper2_2.0.1\CPP\Tests\googletest\googletest\src\gtest_main.cc
+Note: Google Test filter = SyncModel.UiAndSdkChannelsStayIndependent
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from SyncModel
+[ RUN      ] SyncModel.UiAndSdkChannelsStayIndependent
+[diag] api=1.3.0 query2.sType=1000059000 pNext=1 supported11.sType=49 drawParams=0 structSize=64 expect=49
+[diag] khr sType=1000063000 shaderDrawParameters=0
+[pipeline] create_pipeline 派生形状: color_format=1 has_depth=0 samples=1
+[DIAG-B] entry=fullscreenVS bytes=2168 words=542 fnv=3525a71d02b1326d magic=07230203 last=00010038
+[DIAG-B]   head: 07230203 00010300 00280000 00000058 00000000 00020011 00000001 0003000e
+[DIAG-B]   tail: 0003003e 00000004 00000057 0003003e 00000005 0000003a 000100fd 00010038
+[DIAG-C] #1
+[DIAG-C] sType=16 codeSize=2168 pCode=00007FF739F01528 stage=0 devicesz=8
+[DIAG-C] #1 -> r=0 mod=0000110000000011
+[DIAG-B] entry=fullscreenFS bytes=1004 words=251 fnv=d1cb5e204a1c8a56 magic=07230203 last=00010038
+[DIAG-B]   head: 07230203 00010300 00280000 00000026 00000000 00020011 00000001 0003000e
+[DIAG-B]   tail: 00000002 00000025 000200f9 0000001a 000200f8 0000001a 000100fd 00010038
+[DIAG-C] #2
+[DIAG-C] sType=16 codeSize=1004 pCode=00007FF739F01DA0 stage=1 devicesz=8
+[DIAG-C] #2 -> r=0 mod=0000120000000012
+[DIAG-E] ui.make_module words=474 code=00007FF739F0D2E0 first=07230203 last=00010038
+[DIAG-E]   dumped 474 words to runtime_uiov.bin
+[DIAG-E] -> r=0 m=00002E000000002E
+[DIAG-E] ui.make_module words=99 code=00007FF739F0DA48 first=07230203 last=00010038
+[DIAG-E]   dumped 99 words to runtime_uiov.bin
+[DIAG-E] -> r=0 m=00002F000000002F
+[DIAG-UI] vs=1896B words=474 NonWritable=1 first=0x07230203 last=0x00010038
+E:\workspace\myspace\Mine\MagicBlocks\tests\magicblocks_l1_test.cpp(1909): error: Expected: (sdk_lu[0]) >= (200u), actual: '\0' vs 200
+SDK 通道左上角必须是实例 0 的纯红;若不是,要么通道序错,要么目标被污染(采样点 2,2 读到 R=0 G=0 B=0)
+
+E:\workspace\myspace\Mine\MagicBlocks\tests\magicblocks_l1_test.cpp(1925): error: Value of: sdk_is_red && ui_is_green
+  Actual: false
+Expected: true
+SDK 通道目标被 UI 通道污染了(双通道不独立)
+
+[DIAG-E] ui.make_module words=474 code=00007FF739F0D2E0 first=07230203 last=00010038
+[DIAG-E]   dumped 474 words to runtime_uiov.bin
+[DIAG-E] -> r=0 m=00003D000000003D
+[DIAG-E] ui.make_module words=99 code=00007FF739F0DA48 first=07230203 last=00010038
+[DIAG-E]   dumped 99 words to runtime_uiov.bin
+[DIAG-E] -> r=0 m=00003E000000003E
+[DIAG-UI] vs=1896B words=474 NonWritable=1 first=0x07230203 last=0x00010038
+[  FAILED  ] SyncModel.UiAndSdkChannelsStayIndependent (260 ms)
+[----------] 1 test from SyncModel (260 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (261 ms total)
+[  PASSED  ] 0 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] SyncModel.UiAndSdkChannelsStayIndependent
+
+ 1 FAILED TEST

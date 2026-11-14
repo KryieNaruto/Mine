@@ -60,7 +60,8 @@ static_assert(alignof(Vertex) == 4, "Vertex 保持 4 字节对齐,避免 std::ve
 
 // L3 标准顶点布局 —— 必须与 shader_library 里 kStandardPbr 的管线一致。
 //
-// location 分配（跳号是移动端驱动的性能陷阱，spec L1 已明确禁止）：
+// location 分配（0..3 是 l3SceneVS 顶点流的反射产物，不是 L1 规则；
+// L1 只要求 location 不重复，跨流允许跳号 —— 实例流就在 8..14）：
 //   0 = position(float3)  1 = normal(float3)  2 = color(ubyte4norm)  3 = uv(float2)
 //
 // binding 1 留给 **实例属性**（step rate = instance），

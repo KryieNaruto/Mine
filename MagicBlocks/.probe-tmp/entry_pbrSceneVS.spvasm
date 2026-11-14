@@ -1,0 +1,207 @@
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %pbrSceneVS "pbrSceneVS" %gl_Position %entryPointParam_pbrSceneVS_vNormal %entryPointParam_pbrSceneVS_vWorldPos %entryPointParam_pbrSceneVS_vColor %entryPointParam_pbrSceneVS_vUv %entryPointParam_pbrSceneVS_vRoughness %entryPointParam_pbrSceneVS_vMetallic %entryPointParam_pbrSceneVS_vEmissive %entryPointParam_pbrSceneVS_vTangent %entryPointParam_pbrSceneVS_vBitangent %entryPointParam_pbrSceneVS_vBaseColor %v_inPosition %v_inNormal %v_inColor %v_inUv %i_inModel0 %i_inModel1 %i_inModel2 %i_inModel3 %i_inBaseColor %i_inMaterial %i_inMaterial2
+               OpSource Slang 1
+               OpName %i_inModel0 "i.inModel0"
+               OpName %i_inModel1 "i.inModel1"
+               OpName %i_inModel2 "i.inModel2"
+               OpName %i_inModel3 "i.inModel3"
+               OpName %model "model"
+               OpName %v_inPosition "v.inPosition"
+               OpName %v_inNormal "v.inNormal"
+               OpName %v_inColor "v.inColor"
+               OpName %i_inBaseColor "i.inBaseColor"
+               OpName %v_inUv "v.inUv"
+               OpName %i_inMaterial "i.inMaterial"
+               OpName %i_inMaterial2 "i.inMaterial2"
+               OpName %pbrSceneVSPushConstants_std430 "pbrSceneVSPushConstants_std430"
+               OpMemberName %pbrSceneVSPushConstants_std430 0 "view_proj"
+               OpMemberName %pbrSceneVSPushConstants_std430 1 "viewport"
+               OpMemberName %pbrSceneVSPushConstants_std430 2 "misc"
+               OpMemberName %pbrSceneVSPushConstants_std430 3 "lighting"
+               OpName %pbrSceneVSpc "pbrSceneVSpc"
+               OpName %entryPointParam_pbrSceneVS_vNormal "entryPointParam_pbrSceneVS.vNormal"
+               OpName %entryPointParam_pbrSceneVS_vWorldPos "entryPointParam_pbrSceneVS.vWorldPos"
+               OpName %entryPointParam_pbrSceneVS_vColor "entryPointParam_pbrSceneVS.vColor"
+               OpName %entryPointParam_pbrSceneVS_vUv "entryPointParam_pbrSceneVS.vUv"
+               OpName %entryPointParam_pbrSceneVS_vRoughness "entryPointParam_pbrSceneVS.vRoughness"
+               OpName %entryPointParam_pbrSceneVS_vMetallic "entryPointParam_pbrSceneVS.vMetallic"
+               OpName %entryPointParam_pbrSceneVS_vEmissive "entryPointParam_pbrSceneVS.vEmissive"
+               OpName %entryPointParam_pbrSceneVS_vTangent "entryPointParam_pbrSceneVS.vTangent"
+               OpName %entryPointParam_pbrSceneVS_vBitangent "entryPointParam_pbrSceneVS.vBitangent"
+               OpName %entryPointParam_pbrSceneVS_vBaseColor "entryPointParam_pbrSceneVS.vBaseColor"
+               OpName %pbrSceneVS "pbrSceneVS"
+               OpDecorate %i_inModel0 Location 8
+               OpDecorate %i_inModel1 Location 9
+               OpDecorate %i_inModel2 Location 10
+               OpDecorate %i_inModel3 Location 11
+               OpDecorate %v_inPosition Location 0
+               OpDecorate %v_inNormal Location 1
+               OpDecorate %v_inColor Location 2
+               OpDecorate %i_inBaseColor Location 12
+               OpDecorate %v_inUv Location 3
+               OpDecorate %i_inMaterial Location 13
+               OpDecorate %i_inMaterial2 Location 14
+               OpDecorate %pbrSceneVSPushConstants_std430 Block
+               OpMemberDecorate %pbrSceneVSPushConstants_std430 0 Offset 0
+               OpMemberDecorate %pbrSceneVSPushConstants_std430 0 ColMajor
+               OpMemberDecorate %pbrSceneVSPushConstants_std430 0 MatrixStride 16
+               OpMemberDecorate %pbrSceneVSPushConstants_std430 1 Offset 64
+               OpMemberDecorate %pbrSceneVSPushConstants_std430 2 Offset 80
+               OpMemberDecorate %pbrSceneVSPushConstants_std430 3 Offset 96
+               OpDecorate %gl_Position BuiltIn Position
+               OpDecorate %entryPointParam_pbrSceneVS_vNormal Location 0
+               OpDecorate %entryPointParam_pbrSceneVS_vWorldPos Location 1
+               OpDecorate %entryPointParam_pbrSceneVS_vColor Location 2
+               OpDecorate %entryPointParam_pbrSceneVS_vUv Location 3
+               OpDecorate %entryPointParam_pbrSceneVS_vRoughness Location 4
+               OpDecorate %entryPointParam_pbrSceneVS_vRoughness Flat
+               OpDecorate %entryPointParam_pbrSceneVS_vMetallic Location 5
+               OpDecorate %entryPointParam_pbrSceneVS_vMetallic Flat
+               OpDecorate %entryPointParam_pbrSceneVS_vEmissive Location 6
+               OpDecorate %entryPointParam_pbrSceneVS_vTangent Location 7
+               OpDecorate %entryPointParam_pbrSceneVS_vBitangent Location 8
+               OpDecorate %entryPointParam_pbrSceneVS_vBaseColor Location 9
+               OpDecorate %entryPointParam_pbrSceneVS_vBaseColor Flat
+       %void = OpTypeVoid
+         %29 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %v3float = OpTypeVector %float 3
+    %v2float = OpTypeVector %float 2
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+%mat4v4float = OpTypeMatrix %v4float 4
+%_ptr_Input_v3float = OpTypePointer Input %v3float
+    %float_1 = OpConstant %float 1
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+%float_9_99999994en09 = OpConstant %float 9.99999994e-09
+    %float_0 = OpConstant %float 0
+         %42 = OpConstantComposite %v3float %float_0 %float_0 %float_1
+      %false = OpConstantFalse %bool
+         %44 = OpConstantComposite %v3float %float_1 %float_0 %float_0
+         %45 = OpConstantComposite %v3float %float_0 %float_1 %float_0
+         %46 = OpConstantComposite %v3float %float_0 %float_0 %float_1
+%float_9_99999975en06 = OpConstant %float 9.99999975e-06
+         %48 = OpConstantComposite %v3float %float_1 %float_0 %float_0
+%_ptr_Input_v2float = OpTypePointer Input %v2float
+      %int_0 = OpConstant %int 0
+%pbrSceneVSPushConstants_std430 = OpTypeStruct %mat4v4float %v4float %v4float %v4float
+%_ptr_PushConstant_pbrSceneVSPushConstants_std430 = OpTypePointer PushConstant %pbrSceneVSPushConstants_std430
+%_ptr_PushConstant_mat4v4float = OpTypePointer PushConstant %mat4v4float
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%_ptr_Output_v3float = OpTypePointer Output %v3float
+%_ptr_Output_v2float = OpTypePointer Output %v2float
+%_ptr_Output_float = OpTypePointer Output %float
+ %i_inModel0 = OpVariable %_ptr_Input_v4float Input
+ %i_inModel1 = OpVariable %_ptr_Input_v4float Input
+ %i_inModel2 = OpVariable %_ptr_Input_v4float Input
+ %i_inModel3 = OpVariable %_ptr_Input_v4float Input
+%v_inPosition = OpVariable %_ptr_Input_v3float Input
+ %v_inNormal = OpVariable %_ptr_Input_v3float Input
+  %v_inColor = OpVariable %_ptr_Input_v4float Input
+%i_inBaseColor = OpVariable %_ptr_Input_v4float Input
+     %v_inUv = OpVariable %_ptr_Input_v2float Input
+%i_inMaterial = OpVariable %_ptr_Input_v4float Input
+%i_inMaterial2 = OpVariable %_ptr_Input_v4float Input
+%pbrSceneVSpc = OpVariable %_ptr_PushConstant_pbrSceneVSPushConstants_std430 PushConstant
+%gl_Position = OpVariable %_ptr_Output_v4float Output
+%entryPointParam_pbrSceneVS_vNormal = OpVariable %_ptr_Output_v3float Output
+%entryPointParam_pbrSceneVS_vWorldPos = OpVariable %_ptr_Output_v3float Output
+%entryPointParam_pbrSceneVS_vColor = OpVariable %_ptr_Output_v4float Output
+%entryPointParam_pbrSceneVS_vUv = OpVariable %_ptr_Output_v2float Output
+%entryPointParam_pbrSceneVS_vRoughness = OpVariable %_ptr_Output_float Output
+%entryPointParam_pbrSceneVS_vMetallic = OpVariable %_ptr_Output_float Output
+%entryPointParam_pbrSceneVS_vEmissive = OpVariable %_ptr_Output_v3float Output
+%entryPointParam_pbrSceneVS_vTangent = OpVariable %_ptr_Output_v3float Output
+%entryPointParam_pbrSceneVS_vBitangent = OpVariable %_ptr_Output_v3float Output
+%entryPointParam_pbrSceneVS_vBaseColor = OpVariable %_ptr_Output_v4float Output
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+     %v3bool = OpTypeVector %bool 3
+ %pbrSceneVS = OpFunction %void None %29
+         %60 = OpLabel
+         %61 = OpLoad %v4float %i_inModel0
+         %62 = OpLoad %v4float %i_inModel1
+         %63 = OpLoad %v4float %i_inModel2
+         %64 = OpLoad %v4float %i_inModel3
+      %model = OpCompositeConstruct %mat4v4float %61 %62 %63 %64
+         %65 = OpLoad %v3float %v_inPosition
+         %66 = OpCompositeConstruct %v4float %65 %float_1
+         %67 = OpMatrixTimesVector %v4float %model %66
+         %68 = OpVectorShuffle %v3float %67 %67 0 1 2
+         %69 = OpLoad %v3float %v_inNormal
+         %70 = OpExtInst %v3float %1 Normalize %69
+         %71 = OpExtInst %float %1 Length %69
+         %72 = OpFOrdLessThan %bool %71 %float_9_99999994en09
+         %73 = OpCompositeConstruct %v3bool %72 %72 %72
+         %74 = OpSelect %v3float %73 %42 %70
+               OpSelectionMerge %75 None
+               OpSwitch %uint_0 %76
+         %76 = OpLabel
+         %77 = OpExtInst %v3float %1 FAbs %74
+         %78 = OpCompositeExtract %float %77 0
+         %79 = OpCompositeExtract %float %77 1
+         %80 = OpFOrdLessThanEqual %bool %78 %79
+               OpSelectionMerge %81 None
+               OpBranchConditional %80 %82 %83
+         %82 = OpLabel
+         %84 = OpCompositeExtract %float %77 2
+         %85 = OpFOrdLessThanEqual %bool %78 %84
+               OpBranch %81
+         %83 = OpLabel
+               OpBranch %81
+         %81 = OpLabel
+         %86 = OpPhi %bool %85 %82 %false %83
+               OpSelectionMerge %87 None
+               OpBranchConditional %86 %88 %89
+         %88 = OpLabel
+               OpBranch %87
+         %89 = OpLabel
+         %90 = OpCompositeExtract %float %77 2
+         %91 = OpFOrdLessThanEqual %bool %79 %90
+         %92 = OpCompositeConstruct %v3bool %91 %91 %91
+         %93 = OpSelect %v3float %92 %45 %46
+               OpBranch %87
+         %87 = OpLabel
+         %94 = OpPhi %v3float %44 %88 %93 %89
+         %95 = OpExtInst %v3float %1 Cross %94 %74
+         %96 = OpExtInst %float %1 Length %95
+         %97 = OpFOrdLessThan %bool %96 %float_9_99999975en06
+               OpSelectionMerge %98 None
+               OpBranchConditional %97 %99 %98
+         %99 = OpLabel
+               OpBranch %75
+         %98 = OpLabel
+        %100 = OpCompositeConstruct %v3float %96 %96 %96
+        %101 = OpFDiv %v3float %95 %100
+               OpBranch %75
+         %75 = OpLabel
+        %102 = OpPhi %v3float %48 %99 %101 %98
+        %103 = OpExtInst %v3float %1 Cross %74 %102
+        %104 = OpLoad %v4float %v_inColor
+        %105 = OpLoad %v4float %i_inBaseColor
+        %106 = OpFMul %v4float %104 %105
+        %107 = OpLoad %v2float %v_inUv
+        %108 = OpLoad %v4float %i_inMaterial
+        %109 = OpCompositeExtract %float %108 3
+        %110 = OpLoad %v4float %i_inMaterial2
+        %111 = OpCompositeExtract %float %110 0
+        %112 = OpVectorShuffle %v3float %108 %108 0 1 2
+        %113 = OpAccessChain %_ptr_PushConstant_mat4v4float %pbrSceneVSpc %int_0
+        %114 = OpLoad %mat4v4float %113
+        %115 = OpMatrixTimesVector %v4float %114 %67
+               OpStore %gl_Position %115
+               OpStore %entryPointParam_pbrSceneVS_vNormal %74
+               OpStore %entryPointParam_pbrSceneVS_vWorldPos %68
+               OpStore %entryPointParam_pbrSceneVS_vColor %106
+               OpStore %entryPointParam_pbrSceneVS_vUv %107
+               OpStore %entryPointParam_pbrSceneVS_vRoughness %109
+               OpStore %entryPointParam_pbrSceneVS_vMetallic %111
+               OpStore %entryPointParam_pbrSceneVS_vEmissive %112
+               OpStore %entryPointParam_pbrSceneVS_vTangent %102
+               OpStore %entryPointParam_pbrSceneVS_vBitangent %103
+               OpStore %entryPointParam_pbrSceneVS_vBaseColor %105
+               OpReturn
+               OpFunctionEnd

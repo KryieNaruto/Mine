@@ -1,0 +1,29 @@
+{
+  "_comment": "24 个 GLSL 入口 → Slang 模块入口的映射。给 check_semantic_equiv.py 用。",
+  "entries": [
+    {"glsl": "l3_scene.vert",            "module": "scene.slang",   "entry": "l3SceneVS",           "stage": "vertex"},
+    {"glsl": "l3_scene.frag",            "module": "scene.slang",   "entry": "l3SceneFS",           "stage": "fragment"},
+    {"glsl": "l3_scene_textured.vert",   "module": "scene.slang",   "entry": "l3SceneTexturedVS",   "stage": "vertex"},
+    {"glsl": "l3_scene_textured.frag",   "module": "scene.slang",   "entry": "l3SceneTexturedFS",   "stage": "fragment"},
+    {"glsl": "pbr_scene.vert",           "module": "pbr.slang",     "entry": "pbrSceneVS",          "stage": "vertex"},
+    {"glsl": "pbr_scene.frag",           "module": "pbr.slang",     "entry": "pbrSceneFS",          "stage": "fragment"},
+    {"glsl": "sky.vert",                 "module": "sky.slang",     "entry": "skyVS",               "stage": "vertex"},
+    {"glsl": "sky.frag",                 "module": "sky.slang",     "entry": "skyFS",               "stage": "fragment"},
+    {"glsl": "ui_overlay.vert",          "module": "overlay.slang", "entry": "uiOverlayVS",         "stage": "vertex"},
+    {"glsl": "ui_overlay.frag",          "module": "overlay.slang", "entry": "uiOverlayFS",         "stage": "fragment"},
+    {"glsl": "overlay2d.vert",           "module": "overlay.slang", "entry": "overlay2dVS",         "stage": "vertex"},
+    {"glsl": "overlay2d.frag",           "module": "overlay.slang", "entry": "overlay2dFS",         "stage": "fragment"},
+    {"glsl": "stroke_ribbon.vert",       "module": "overlay.slang", "entry": "strokeRibbonVS",      "stage": "vertex"},
+    {"glsl": "stroke_ribbon.frag",       "module": "overlay.slang", "entry": "strokeRibbonFS",      "stage": "fragment"},
+    {"glsl": "fullscreen.vert",          "module": "screen.slang",  "entry": "fullscreenVS",        "stage": "vertex"},
+    {"glsl": "fullscreen.frag",          "module": "screen.slang",  "entry": "fullscreenFS",        "stage": "fragment"},
+    {"glsl": "l2_scene.vert",            "module": "screen.slang",  "entry": "l2SceneVS",           "stage": "vertex"},
+    {"glsl": "l2_scene.frag",            "module": "screen.slang",  "entry": "l2SceneFS",           "stage": "fragment"},
+    {"glsl": "cube.vert",                "module": "debug.slang",   "entry": "cubeVS",              "stage": "vertex"},
+    {"glsl": "cube.frag",                "module": "debug.slang",   "entry": "cubeFS",              "stage": "fragment"},
+    {"glsl": "pixel_regression.vert",    "module": "debug.slang",   "entry": "pixelRegressionVS",   "stage": "vertex"},
+    {"glsl": "pixel_regression.frag",    "module": "debug.slang",   "entry": "pixelRegressionFS",   "stage": "fragment"},
+    {"glsl": "solid.vert",               "module": "debug.slang",   "entry": "solidVS",             "stage": "vertex"},
+    {"glsl": "solid.frag",               "module": "debug.slang",   "entry": "solidFS",             "stage": "fragment"}
+  ]
+}

@@ -1,0 +1,256 @@
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %pbrSceneFS "pbrSceneFS" %entryPointParam_pbrSceneFS_outColor %input_vNormal %input_vWorldPos %input_vColor %input_vRoughness %input_vMetallic %input_vEmissive %input_vBaseColor
+               OpExecutionMode %pbrSceneFS OriginUpperLeft
+               OpSource Slang 1
+               OpName %input_vNormal "input.vNormal"
+               OpName %pbrSceneFSPushConstants_std430 "pbrSceneFSPushConstants_std430"
+               OpMemberName %pbrSceneFSPushConstants_std430 0 "view_proj"
+               OpMemberName %pbrSceneFSPushConstants_std430 1 "viewport"
+               OpMemberName %pbrSceneFSPushConstants_std430 2 "misc"
+               OpMemberName %pbrSceneFSPushConstants_std430 3 "lighting"
+               OpName %pbrSceneFSpc "pbrSceneFSpc"
+               OpName %input_vWorldPos "input.vWorldPos"
+               OpName %input_vRoughness "input.vRoughness"
+               OpName %input_vMetallic "input.vMetallic"
+               OpName %input_vBaseColor "input.vBaseColor"
+               OpName %diffuse_color "diffuse_color"
+               OpName %spec "spec"
+               OpName %kd "kd"
+               OpName %pbrSceneFSuIrradiance "pbrSceneFSuIrradiance"
+               OpName %pbrSceneFSuPrefiltered "pbrSceneFSuPrefiltered"
+               OpName %pbrSceneFSuBrdfLut "pbrSceneFSuBrdfLut"
+               OpName %ambient "ambient"
+               OpName %input_vEmissive "input.vEmissive"
+               OpName %color "color"
+               OpName %color_0 "color"
+               OpName %input_vColor "input.vColor"
+               OpName %entryPointParam_pbrSceneFS_outColor "entryPointParam_pbrSceneFS.outColor"
+               OpName %pbrSceneFS "pbrSceneFS"
+               OpDecorate %input_vNormal Location 0
+               OpDecorate %pbrSceneFSPushConstants_std430 Block
+               OpMemberDecorate %pbrSceneFSPushConstants_std430 0 Offset 0
+               OpMemberDecorate %pbrSceneFSPushConstants_std430 0 ColMajor
+               OpMemberDecorate %pbrSceneFSPushConstants_std430 0 MatrixStride 16
+               OpMemberDecorate %pbrSceneFSPushConstants_std430 1 Offset 64
+               OpMemberDecorate %pbrSceneFSPushConstants_std430 2 Offset 80
+               OpMemberDecorate %pbrSceneFSPushConstants_std430 3 Offset 96
+               OpDecorate %input_vWorldPos Location 1
+               OpDecorate %input_vRoughness Location 4
+               OpDecorate %input_vRoughness Flat
+               OpDecorate %input_vMetallic Location 5
+               OpDecorate %input_vMetallic Flat
+               OpDecorate %input_vBaseColor Location 9
+               OpDecorate %input_vBaseColor Flat
+               OpDecorate %pbrSceneFSuIrradiance Binding 0
+               OpDecorate %pbrSceneFSuIrradiance DescriptorSet 0
+               OpDecorate %pbrSceneFSuPrefiltered Binding 1
+               OpDecorate %pbrSceneFSuPrefiltered DescriptorSet 0
+               OpDecorate %pbrSceneFSuBrdfLut Binding 6
+               OpDecorate %pbrSceneFSuBrdfLut DescriptorSet 0
+               OpDecorate %input_vEmissive Location 6
+               OpDecorate %input_vColor Location 2
+               OpDecorate %entryPointParam_pbrSceneFS_outColor Location 0
+       %void = OpTypeVoid
+         %23 = OpTypeFunction %void
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %v3float = OpTypeVector %float 3
+%float_0_0399999991 = OpConstant %float 0.0399999991
+%float_0_449999988 = OpConstant %float 0.449999988
+%float_0_850000024 = OpConstant %float 0.850000024
+%float_0_300000012 = OpConstant %float 0.300000012
+         %31 = OpConstantComposite %v3float %float_0_449999988 %float_0_850000024 %float_0_300000012
+%float_3_14159274 = OpConstant %float 3.14159274
+    %float_1 = OpConstant %float 1
+%float_0_959999979 = OpConstant %float 0.959999979
+%float_0_899999976 = OpConstant %float 0.899999976
+         %36 = OpConstantComposite %v3float %float_1 %float_0_959999979 %float_0_899999976
+%_ptr_Input_v3float = OpTypePointer Input %v3float
+%mat4v4float = OpTypeMatrix %v4float 4
+%pbrSceneFSPushConstants_std430 = OpTypeStruct %mat4v4float %v4float %v4float %v4float
+%_ptr_PushConstant_pbrSceneFSPushConstants_std430 = OpTypePointer PushConstant %pbrSceneFSPushConstants_std430
+        %int = OpTypeInt 32 1
+      %int_2 = OpConstant %int 2
+%_ptr_PushConstant_v4float = OpTypePointer PushConstant %v4float
+%_ptr_Input_float = OpTypePointer Input %float
+    %float_0 = OpConstant %float 0
+%_ptr_Input_v4float = OpTypePointer Input %v4float
+       %bool = OpTypeBool
+%float_1_00000001en07 = OpConstant %float 1.00000001e-07
+         %48 = OpConstantComposite %v3float %float_1 %float_1 %float_1
+    %float_4 = OpConstant %float 4
+%float_9_99999975en06 = OpConstant %float 9.99999975e-06
+         %51 = OpConstantComposite %v3float %float_1 %float_1 %float_1
+      %int_3 = OpConstant %int 3
+         %53 = OpConstantComposite %v3float %float_0 %float_0 %float_0
+         %54 = OpTypeImage %float Cube 2 0 0 1 Unknown
+         %55 = OpTypeSampledImage %54
+%_ptr_UniformConstant_55 = OpTypePointer UniformConstant %55
+      %int_1 = OpConstant %int 1
+      %int_4 = OpConstant %int 4
+      %int_5 = OpConstant %int 5
+%_arr_55_int_5 = OpTypeArray %55 %int_5
+%_ptr_UniformConstant__arr_55_int_5 = OpTypePointer UniformConstant %_arr_55_int_5
+    %v2float = OpTypeVector %float 2
+         %63 = OpTypeImage %float 2D 2 0 0 1 Unknown
+         %64 = OpTypeSampledImage %63
+%_ptr_UniformConstant_64 = OpTypePointer UniformConstant %64
+   %float_64 = OpConstant %float 64
+         %67 = OpConstantComposite %v3float %float_64 %float_64 %float_64
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%input_vNormal = OpVariable %_ptr_Input_v3float Input
+%pbrSceneFSpc = OpVariable %_ptr_PushConstant_pbrSceneFSPushConstants_std430 PushConstant
+%input_vWorldPos = OpVariable %_ptr_Input_v3float Input
+%input_vRoughness = OpVariable %_ptr_Input_float Input
+%input_vMetallic = OpVariable %_ptr_Input_float Input
+%input_vBaseColor = OpVariable %_ptr_Input_v4float Input
+%pbrSceneFSuIrradiance = OpVariable %_ptr_UniformConstant_55 UniformConstant
+%pbrSceneFSuPrefiltered = OpVariable %_ptr_UniformConstant__arr_55_int_5 UniformConstant
+%pbrSceneFSuBrdfLut = OpVariable %_ptr_UniformConstant_64 UniformConstant
+%input_vEmissive = OpVariable %_ptr_Input_v3float Input
+%input_vColor = OpVariable %_ptr_Input_v4float Input
+%entryPointParam_pbrSceneFS_outColor = OpVariable %_ptr_Output_v4float Output
+         %69 = OpConstantComposite %v3float %float_0_0399999991 %float_0_0399999991 %float_0_0399999991
+%float_0_125 = OpConstant %float 0.125
+%float_0_318309873 = OpConstant %float 0.318309873
+         %72 = OpConstantComposite %v3float %float_0_318309873 %float_0_318309873 %float_0_318309873
+ %pbrSceneFS = OpFunction %void None %23
+         %73 = OpLabel
+         %74 = OpExtInst %v3float %1 Normalize %31
+         %75 = OpLoad %v3float %input_vNormal
+         %76 = OpExtInst %v3float %1 Normalize %75
+         %77 = OpAccessChain %_ptr_PushConstant_v4float %pbrSceneFSpc %int_2
+         %78 = OpLoad %v4float %77
+         %79 = OpVectorShuffle %v3float %78 %78 0 1 2
+         %80 = OpLoad %v3float %input_vWorldPos
+         %81 = OpFSub %v3float %79 %80
+         %82 = OpExtInst %v3float %1 Normalize %81
+         %83 = OpLoad %float %input_vRoughness
+         %84 = OpExtInst %float %1 FClamp %83 %float_0_0399999991 %float_1
+         %85 = OpLoad %float %input_vMetallic
+         %86 = OpExtInst %float %1 FClamp %85 %float_0 %float_1
+         %87 = OpLoad %v4float %input_vBaseColor
+         %88 = OpVectorShuffle %v3float %87 %87 0 1 2
+         %89 = OpCompositeConstruct %v3float %86 %86 %86
+         %90 = OpExtInst %v3float %1 FMix %69 %88 %89
+         %91 = OpFSub %float %float_1 %86
+%diffuse_color = OpVectorTimesScalar %v3float %88 %91
+         %92 = OpFAdd %v3float %82 %74
+         %93 = OpExtInst %v3float %1 Normalize %92
+         %94 = OpDot %float %76 %74
+         %95 = OpExtInst %float %1 FMax %94 %float_0
+         %96 = OpDot %float %76 %82
+         %97 = OpExtInst %float %1 FMax %96 %float_0
+         %98 = OpFOrdGreaterThan %bool %95 %float_0
+               OpSelectionMerge %99 None
+               OpBranchConditional %98 %100 %101
+        %100 = OpLabel
+        %102 = OpFMul %float %84 %84
+        %103 = OpFMul %float %102 %102
+        %104 = OpDot %float %76 %93
+        %105 = OpExtInst %float %1 FMax %104 %float_0
+        %106 = OpFMul %float %105 %105
+        %107 = OpFSub %float %103 %float_1
+        %108 = OpFMul %float %106 %107
+        %109 = OpFAdd %float %108 %float_1
+        %110 = OpFMul %float %float_3_14159274 %109
+        %111 = OpFMul %float %110 %109
+        %112 = OpExtInst %float %1 FMax %111 %float_1_00000001en07
+        %113 = OpFDiv %float %103 %112
+        %114 = OpFAdd %float %84 %float_1
+        %115 = OpFMul %float %114 %114
+        %116 = OpFMul %float %115 %float_0_125
+        %117 = OpFSub %float %float_1 %116
+        %118 = OpFMul %float %97 %117
+        %119 = OpFAdd %float %118 %116
+        %120 = OpFDiv %float %97 %119
+        %121 = OpFMul %float %95 %117
+        %122 = OpFAdd %float %121 %116
+        %123 = OpFDiv %float %95 %122
+        %124 = OpFMul %float %120 %123
+        %125 = OpDot %float %93 %82
+        %126 = OpExtInst %float %1 FMax %125 %float_0
+        %127 = OpFSub %float %float_1 %126
+        %128 = OpFMul %float %127 %127
+        %129 = OpFMul %float %128 %128
+        %130 = OpFMul %float %129 %127
+        %131 = OpFSub %v3float %48 %90
+        %132 = OpVectorTimesScalar %v3float %131 %130
+        %133 = OpFAdd %v3float %90 %132
+        %134 = OpFMul %float %113 %124
+        %135 = OpVectorTimesScalar %v3float %133 %134
+        %136 = OpFMul %float %float_4 %97
+        %137 = OpFMul %float %136 %95
+        %138 = OpExtInst %float %1 FMax %137 %float_9_99999975en06
+        %139 = OpCompositeConstruct %v3float %138 %138 %138
+       %spec = OpFDiv %v3float %135 %139
+         %kd = OpFSub %v3float %51 %133
+        %140 = OpFMul %v3float %kd %diffuse_color
+        %141 = OpFMul %v3float %140 %72
+        %142 = OpFAdd %v3float %141 %spec
+        %143 = OpFMul %v3float %142 %36
+        %144 = OpVectorTimesScalar %v3float %143 %95
+        %145 = OpAccessChain %_ptr_PushConstant_v4float %pbrSceneFSpc %int_3
+        %146 = OpLoad %v4float %145
+        %147 = OpCompositeExtract %float %146 1
+        %148 = OpExtInst %float %1 FMax %147 %float_0
+        %149 = OpVectorTimesScalar %v3float %144 %148
+               OpBranch %99
+        %101 = OpLabel
+               OpBranch %99
+         %99 = OpLabel
+        %150 = OpPhi %v3float %149 %100 %53 %101
+        %151 = OpAccessChain %_ptr_PushConstant_v4float %pbrSceneFSpc %int_3
+        %152 = OpLoad %v4float %151
+        %153 = OpCompositeExtract %float %152 0
+        %154 = OpExtInst %float %1 FMax %153 %float_0
+        %155 = OpLoad %55 %pbrSceneFSuIrradiance
+        %156 = OpImageSampleImplicitLod %v4float %155 %76 None
+        %157 = OpVectorShuffle %v3float %156 %156 0 1 2
+        %158 = OpFMul %v3float %157 %diffuse_color
+        %159 = OpFNegate %v3float %82
+        %160 = OpExtInst %v3float %1 Reflect %159 %76
+        %161 = OpExtInst %float %1 FClamp %84 %float_0 %float_1
+        %162 = OpFMul %float %161 %float_4
+        %163 = OpExtInst %float %1 Floor %162
+        %164 = OpConvertFToS %int %163
+        %165 = OpIAdd %int %164 %int_1
+        %166 = OpExtInst %int %1 SMin %165 %int_4
+        %167 = OpConvertSToF %float %164
+        %168 = OpFSub %float %162 %167
+        %169 = OpAccessChain %_ptr_UniformConstant_55 %pbrSceneFSuPrefiltered %164
+        %170 = OpLoad %55 %169
+        %171 = OpImageSampleExplicitLod %v4float %170 %160 Lod %float_0
+        %172 = OpVectorShuffle %v3float %171 %171 0 1 2
+        %173 = OpAccessChain %_ptr_UniformConstant_55 %pbrSceneFSuPrefiltered %166
+        %174 = OpLoad %55 %173
+        %175 = OpImageSampleExplicitLod %v4float %174 %160 Lod %float_0
+        %176 = OpVectorShuffle %v3float %175 %175 0 1 2
+        %177 = OpCompositeConstruct %v3float %168 %168 %168
+        %178 = OpExtInst %v3float %1 FMix %172 %176 %177
+        %179 = OpCompositeConstruct %v2float %97 %84
+        %180 = OpLoad %64 %pbrSceneFSuBrdfLut
+        %181 = OpImageSampleExplicitLod %v4float %180 %179 Lod %float_0
+        %182 = OpCompositeExtract %float %181 0
+        %183 = OpVectorTimesScalar %v3float %90 %182
+        %184 = OpCompositeExtract %float %181 1
+        %185 = OpCompositeConstruct %v3float %184 %184 %184
+        %186 = OpFAdd %v3float %183 %185
+        %187 = OpFMul %v3float %178 %186
+        %188 = OpFAdd %v3float %158 %187
+    %ambient = OpVectorTimesScalar %v3float %188 %154
+        %189 = OpLoad %v3float %input_vEmissive
+        %190 = OpFAdd %v3float %150 %ambient
+      %color = OpFAdd %v3float %190 %189
+        %191 = OpCompositeExtract %float %78 3
+    %color_0 = OpVectorTimesScalar %v3float %color %191
+        %192 = OpExtInst %v3float %1 FClamp %color_0 %53 %67
+        %193 = OpLoad %v4float %input_vColor
+        %194 = OpCompositeExtract %float %193 3
+        %195 = OpVectorTimesScalar %v3float %192 %194
+        %196 = OpCompositeConstruct %v4float %195 %194
+               OpStore %entryPointParam_pbrSceneFS_outColor %196
+               OpReturn
+               OpFunctionEnd

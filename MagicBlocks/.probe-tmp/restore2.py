@@ -1,0 +1,53 @@
+# -*- coding: utf-8 -*-
+import io
+SRC=r"E:\workspace\myspace\Mine\MagicBlocks\src\backend\vulkan\vulkan_pipeline.cpp"
+FIX={
+855:'// ---------------------------------------------------------------- 图形管线',
+860:'  // 设备帧提交会优先复用本函数建的 pass(pass_compatible),两条路径排布不同',
+861:'  // 会得到两种行为(极难排查)。',
+871:'  //   - 曾经按 shape_.clear_color/clear_depth 选 LOAD,但深度附件的 initialLayout',
+875:'  //   - 另一个方向(用 clear 标志否决整条 pass 的复用)更糟:会让 L3 所有管线 pass',
+879:'  // `vulkan_device_frame.cpp::create_pass()` 按**本次 begin_pass 的实际形状**',
+880:'  // 新建一张 pass 来表达。这是唯一自洽的分工。',
+889:'  //     but is in GENERAL",帧被丢掉,用户看到黑屏/残帧)',
+890:'  // 以前这里恒写 GENERAL —— 只要交换链路径复用管线自带 pass,present 就必坏。',
+912:'  // 不会降采样成单采样图像,读回拿到的是未定义内容。位置固定在最后,',
+913:'  // 终态与单采样时的颜色附件一致(finalLayout=GENERAL),读回路径不用分支。',
+920:'    atts[resolve_index].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // resolve 会整体覆盖',
+924:'    // resolve 的目标是单采样那张图:离屏用 GENERAL(读回契约),',
+925:'    // 交换链为 PRESENT_SRC_KHR(否则 present 报 E-01430 丢帧)。',
+946:'  // **整片区域保持清屏色、一像素都不写**,并且完全不报错 —— 上层只会拿到一张',
+950:'  // 设备帧提交会优先复用**管线自带的 render pass**(见 BeginPass 回放分支),',
+957:'  // 直接被判成不兼容 —— 画面静默变空。所以这里**必须逐步对齐 create_pass**:',
+958:'  // 入口依赖(EXTERNAL→) + 出口依赖(0→EXTERNAL)。',
+962:'  // 入口:srcStage 从 TOP_OF_PIPE 起,上游可能是 TRANSFER 或别的 pass 的颜色写。',
+970:'    // 与 create_pass 同口径:深度清屏/深度写的可见性。',
+975:'  // 出口:pass 末尾的写(含 MSAA resolve)对后续 TRANSFER_READ / present 可见。',
+999:'  if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateRenderPass(管线)", r));',
+1025:'    // 这里曾经写死 "main"：GLSL 时代每个 .spv 只有一个 "main"，等价；',
+1028:'    // （entry point not found），驱动侧则可能直接崩溃 —— 症状是"渲染坏了",',
+1032:'    // 从反射表拿到过（拿不到就是 nullptr，下面 fail-loud），这里再查一遍',
+1033:'    // 只会引入第二处真相。',
+1036:'          "PipelineDesc: 有 shader 阶段没有入口名（entry_point 为空）——"',
+1037:'          "用 make_shader_module(symbol) 从反射表取，不要手写");',
+1075:'  // ---- 视口/裁剪:动态状态,命令列表里的 set_viewport / set_scissor 全靠它 ----',
+1081:'  VkViewport vp{0.f, 0.f, 0.f, 0.f, 0.f, 1.f};  // 动态,创建时值无意义,但指针必须有效',
+1090:'  // ---- 光栅(R2:polygonMode 恒 FILL;只有剔除 / 正面向 / 深度偏移) ----',
+1095:'  rs.polygonMode = VK_POLYGON_MODE_FILL;  // → 不支持线框(R2 明文)',
+1110:'  // ---- 深度/模板(P12:全字段) ----',
+1118:'  // 于是"通过深度测试的片元"只有深度恰为该值的那一片,结果是整片写同一个深度值',
+1119:'  // (P12:depthTest=OFF + depthWrite=ON 时"永远显示内面")。',
+1147:'  // ---- 管线布局(R4 默认只建 push constant range;P0 起按需带 1 个描述符集) ----',
+1154:'  // 为空时下面三行保持历史行为(setLayoutCount=0/pSetLayouts=nullptr),',
+1158:'  // `VkPipelineDepthStencilStateCreateInfo ds`(P12 的深度/模板状态),',
+1159:'  // 两者同名会整体编译失败(C2371 重定义)。改的是名字,不是语义。',
+1204:'// ---------------------------------------------------------------- 计算管线',
+1220:'  // 计算管线同样能声明采样纹理槽（判据同图形管线：descriptor_slots_ 非空）。',
+1247:'  // 同图形管线：pName 取模块自带入口名，不写死 "main"（见上面那段注释）。',
+1251:'        "PipelineDesc: 计算管线阶段没有入口名（entry_point 为空）——"',
+1252:'        "用 make_shader_module(symbol) 从反射表取，不要手写");',
+}
+lines=io.open(SRC,"rb").read().decode("utf-8").split("\n")
+for n,v in FIX.items(): lines[n-1]=v
+io.open(SRC,"wb").write("\n".join(lines).encode("utf-8"))
+print("REPLACED",len(FIX))

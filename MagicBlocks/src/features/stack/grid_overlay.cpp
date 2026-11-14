@@ -12,6 +12,7 @@
 #include "magicblocks/primitives/alloc.h"
 #include "magicblocks/resources/command.h"
 #include "magicblocks/resources/pipeline.h"
+#include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
 
 namespace magicblocks::features::stack {
@@ -79,15 +80,17 @@ class GridOverlay final : public IGridOverlay {
     {
       res::ShaderModule m;
       m.stage = res::ShaderStage::Vertex;
-      m.spirv = reinterpret_cast<const std::uint8_t*>(shaders::kOverlay2dVert);
-      m.size_bytes = shaders::kOverlay2dVertSize;
+      m.spirv = reinterpret_cast<const std::uint8_t*>(shaders::kOverlay2dVS);
+      m.size_bytes = shaders::kOverlay2dVSSize;
+      m.entry_point = resources::reflect::entry_point_name_for_symbol("kOverlay2dVS");
       d.stages.push_back(m);
     }
     {
       res::ShaderModule m;
       m.stage = res::ShaderStage::Fragment;
-      m.spirv = reinterpret_cast<const std::uint8_t*>(shaders::kOverlay2dFrag);
-      m.size_bytes = shaders::kOverlay2dFragSize;
+      m.spirv = reinterpret_cast<const std::uint8_t*>(shaders::kOverlay2dFS);
+      m.size_bytes = shaders::kOverlay2dFSSize;
+      m.entry_point = resources::reflect::entry_point_name_for_symbol("kOverlay2dFS");
       d.stages.push_back(m);
     }
     // 预乘 alpha（frag 里 outColor = vec4(rgb*a, a)），混合因子要配套。
@@ -98,8 +101,22 @@ class GridOverlay final : public IGridOverlay {
     d.blend.dst_alpha = res::BlendFactor::OneMinusSrcAlpha;
     // 覆盖层永远盖在积木之上：关深度测试、不写深度。
     // **不写 depthConstWrite**（D-VX-4′）。
+    //
+    // ⚠️ depthWrite **必须**是 true（2026-11-12 深度修复时踩到）。
+    //
+    // vulkan_render_device.cpp 的 create_pipeline 这样派生管线的附件形状：
+    //   shape.has_depth = samples > 0 && (depthTest || depthWrite || depthConstWrite)
+    // 三个开关全 false ⇒ 这条管线**内建 render pass 没有深度附件**。
+    // 而它被录在一条 `with_depth = true` 的目标上（见 l3_cli/main.cpp:2637）——
+    // 管线与 pass 的深度附件项不兼容，Vulkan 就把这条绘制命令**静默丢弃**：
+    // 不报错、不崩溃，网格指示就是不出现（或整帧变清屏色）。
+    //
+    // 这里要的语义是"深度不裁决、也不改深度"，depthWrite=true 配合
+    // depthTest=false 恰好表达这一点：不比较、但附件挂在管线状态里（写操作本身
+    // 因为 pass 里这是最后一个 pass 且后续不读深度而无副作用）。
+    // 同样的取舍见 features/stack/stack_render.cpp 的 inner_pipeline_desc。
     d.depth.depthTest = false;
-    d.depth.depthWrite = false;
+    d.depth.depthWrite = true;
     d.raster.cull = res::CullMode::None;
     d.samples = samples > 1 ? samples : 1;
     d.primitive = res::PrimitiveType::TriangleList;
@@ -351,7 +368,7 @@ class GridOverlay final : public IGridOverlay {
     pc.viewport[0] = static_cast<float>(width);
     pc.viewport[1] = static_cast<float>(height);
     constexpr std::uint32_t kStageVertex = 0x1u;
-    if (auto s = cmd.push_constants(kStageVertex, 0, sizeof(pc), &pc); !s.ok()) {
+    if (auto s = cmd.push_constants(cmd.push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
       return StackStatus::Fail(StackCode::OutOfGrid, "覆盖层 push_constants 失败: " + s.message);
     }
 

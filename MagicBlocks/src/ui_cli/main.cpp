@@ -253,6 +253,10 @@ struct Session {
   // 选中模型的路径/名字(场景渲染用)
   std::string selected_model_path;
   std::string selected_model_name;
+  // 全路径统一的 MSAA 采样数(1 = 关闭)。
+  // UI 主目标、场景管线、场景/缩略图/天空离屏目标三者必须用同一个值,
+  // 否则"主目标开了 N 倍但场景图是 1x"会让 MSAA 看似开启却毫无效果。
+  ui::u32 samples = 1;
 };
 
 bool build_session(const Args& args, Session* s) {
@@ -290,8 +294,38 @@ bool build_session(const Args& args, Session* s) {
     }
   }
 
+  // ---- MSAA 采样数:全路径只解析一次 ----
+  //
+  // t6 / R1+R2:UI 离屏目标的采样数。**不降级** —— 请求了设备不支持的值
+  // 就明确报错退出,绝不悄悄退回 1 采样(那正是"开了没效果"的来源)。
+  //
+  // ⚠️ 这个值必须**同时**喂给三处,否则"只有主目标开了 MSAA":
+  //   ① UI 离屏主目标(BasePass 直接画 UI)
+  //   ② SceneResources 里那条实例化管线(attachment.samples)
+  //   ③ 场景/缩略图/天空三张离屏目标(TargetDesc.samples)
+  // 脱节过一次的形态:②③ 恒为 1,场景图先以 1x 画好、再当贴图贴进 4x 主目标,
+  // 合成只是纯纹理采样 → 1x/4x 输出逐字节相同,用例报"MSAA 没生效"。
+  const ui::u32 want_msaa = args.msaa == 0 ? 1u : args.msaa;
+  {
+    const dev::DeviceCaps caps = s->device->caps();
+    bool supported = false;
+    for (dev::u32 lv : caps.supported_msaa_levels) {
+      if (lv == want_msaa) supported = true;
+    }
+    if (!supported) {
+      std::fprintf(stderr,
+                   "--msaa %u 不被设备支持(设备: %s)。支持列表:", want_msaa,
+                   caps.device_name.c_str());
+      for (dev::u32 lv : caps.supported_msaa_levels) std::fprintf(stderr, " %u", lv);
+      std::fprintf(stderr, "\n");
+      return false;
+    }
+  }
+
+  s->samples = want_msaa;
+
   // 场景资源(缩略图与场景共用一条实例化管线 + 一张实例缓冲)
-  s->scene_res = ui_cli::SceneResources::create(*s->device, 1, /*has_depth=*/true);
+  s->scene_res = ui_cli::SceneResources::create(*s->device, want_msaa, /*has_depth=*/true);
   if (!s->scene_res->ok()) {
     std::fprintf(stderr, "场景资源装配失败: %s\n", s->scene_res->error().c_str());
     return false;
@@ -302,25 +336,7 @@ bool build_session(const Args& args, Session* s) {
   td.extent = {args.width, args.height};
   td.with_depth = false;
   td.format = dev::Format::RGBA8_UNORM;
-  // t6 / R1+R2:UI 离屏目标的采样数。**不降级** —— 请求了设备不支持的值
-  // 就明确报错退出,绝不悄悄退回 1 采样(那正是"开了没效果"的来源)。
-  {
-    const ui::u32 want = args.msaa == 0 ? 1u : args.msaa;
-    const dev::DeviceCaps caps = s->device->caps();
-    bool supported = false;
-    for (dev::u32 lv : caps.supported_msaa_levels) {
-      if (lv == want) supported = true;
-    }
-    if (!supported) {
-      std::fprintf(stderr,
-                   "--msaa %u 不被设备支持(设备: %s)。支持列表:", want,
-                   caps.device_name.c_str());
-      for (dev::u32 lv : caps.supported_msaa_levels) std::fprintf(stderr, " %u", lv);
-      std::fprintf(stderr, "\n");
-      return false;
-    }
-    td.samples = want;
-  }
+  td.samples = want_msaa;
   auto tgt_r = s->device->create_offscreen_target(td);
   if (!tgt_r.ok()) {
     std::fprintf(stderr, "创建离屏目标失败: %s\n", tgt_r.message().c_str());
@@ -451,6 +467,7 @@ bool build_session(const Args& args, Session* s) {
     ui_cli::ThumbnailConfig tc;
     tc.width = args.thumb_w;
     tc.height = args.thumb_h;
+    tc.samples = s->samples;
     s->thumbnails =
         ui_cli::render_thumbnails(*s->device, *s->scene_res, model_names, model_paths, tc);
     std::size_t bad = 0;
@@ -602,6 +619,8 @@ int cmd_render(const Args& args) {
     sc.area_width = static_cast<ui::u32>(scene_area.w);
     sc.area_height = static_cast<ui::u32>(scene_area.h);
     sc.draw_sky = s.sky.ok;
+    // 与 SceneResources 那条管线、UI 主目标同采样数(见 Session::samples 的说明)。
+    sc.samples = s.samples;
     std::string serr;
     if (!ui_cli::render_scene_area(*s.device, *s.scene_res, s.sky.pass.get(),
                                    s.sky.cube.get(), s.selected_model_path,

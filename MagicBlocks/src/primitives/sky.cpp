@@ -18,6 +18,7 @@
 #include <string>
 
 #include "core/image_io.h"
+#include "magicblocks/resources/shader_reflection.h"
 #include "magicblocks_shaders.h"
 
 namespace magicblocks::primitives {
@@ -26,13 +27,14 @@ namespace {
 
 namespace shaders = magicblocks::shaders;
 
-constexpr u32 kStageVertex = 0x1u;    // 与 VkShaderStageFlagBits 同值(与 renderer 同口径)
 constexpr u32 kStageFragment = 0x10u;
 
-// push constant 只有一个 mat4(逆投影 × 视图旋转的逆)。
+// push constant 只有一个 mat4(逆投影 × 视图旋转的逆),且只属于 fragment 阶段:
+// 规则 I 之后 skyVS 用顶点属性拿序号,产物里没有 push 块(见 record() 的说明)。
 constexpr u32 kPushConstantBytes = 64;
 
-// 全屏三角形的顶点数(顶点由 gl_VertexIndex 生成,不需要顶点缓冲)。
+// 全屏三角形的顶点数。名字里的"全屏三角形"不是修辞:三个顶点由
+// `uint gl_VertexIndex` 索引那条 0,1,2 的 uint32 缓冲生成。
 constexpr u32 kFullscreenTriangleVertices = 3;
 
 // 天空盒的采样方式:Filter Linear / wrap ClampToEdge(sky.h 的明文要求)。
@@ -59,29 +61,40 @@ bool shape_equal(const SkyTargetShape& a, const SkyTargetShape& b) {
   return a.color_format == b.color_format && a.has_depth == b.has_depth && a.samples == b.samples;
 }
 
-// 顶点布局:全屏三角形**没有自己的顶点缓冲**。
+// 顶点布局:全屏三角形没有几何数据,但**必须**喂一个 uint 索引流。
 //
-// 这里用 12 字节 = 一个 float3:它是引擎里最小、也是所有 shader 模板都在用的
-// 顶点属性格式(fullscreen.vert / l3_scene.vert 的 location 0)。虽然本通道的
-// shader 完全不读任何 location(顶点坐标由 gl_VertexIndex 生成),但 layout 仍要
-// 声明一个合法的占位流:
-//   - L1 的 PipelineDesc 校验要求 stride > 0(为"每个顶点流都真读一段数据"设的护栏),
-//     而且属性必须落在 stride 内、binding 必须存在;
-//   - 不去放宽那条护栏 —— 为了一个全屏三角形放松校验,会让真正的布局错误也溜进来。
-// 调用方只需绑一块 12 字节全零的顶点缓冲即可(内容永不参与计算)。
-constexpr u32 kPlaceholderVertexStride = 12;
+// 规则 I 的结论（改过一次载体,这里记全过程）：
+//   GLSL 的 gl_VertexIndex 在 Slang 里有三条候选载体,只有第三条能用。
+//   1. `SV_VertexID` —— 语法最自然,但 Slang 会额外发
+//      `OpCapability DrawParameters`。SwiftShader 直接拒收
+//      ("Unsupported capability 4427"),Android 模拟器整条管线建不起来。
+//   2. push constant —— 编译能过、布局自洽,但语义上装不下:push 是**逐 draw**
+//      的,而顶点序号是**逐顶点**的。一条 draw 塞一个值,三个顶点拿到同一个序号,
+//      全屏三角形退化成零面积 → 画面一片空白。这正是"构建期断言只能拦布局算错,
+//      拦不住载体装不下"。
+//   3. 注入顶点属性 `uint gl_VertexIndex : VERTEXID` —— 唯一同时满足
+//      "capability 干净"与"逐顶点取值"的载体。产物里它就是
+//      Location 0、VK_FORMAT_R32_UINT,于是引擎必须绑一条 **uint32 索引流**。
+//
+// 所以这里不是"占位",是真数据:内容必须是 0,1,2 —— 索引值决定全屏三角形的顶点。
+// stride 4、格式 UInt、3 个元素。之前那块 12 字节全零 float3 占位缓冲喂进去,
+// shader 会把每个顶点都读成 0 号,B 和 C 顶点塌到 A 上。
+constexpr u32 kIndexVertexStride = 4;
 
 resources::VertexLayout fullscreen_triangle_layout() {
   resources::VertexLayout layout;
   resources::VertexInputBinding b;
   b.binding = 0;
-  b.stride = kPlaceholderVertexStride;
+  b.stride = kIndexVertexStride;
   b.instanced = false;
   layout.bindings.push_back(b);
+  // 只有 skyVS 用 gl_VertexIndex,没有 gl_InstanceIndex(它没有实例化概念),
+  // 所以这里是单属性。格式必须原样 R32_UINT:换成归一化或 float 会让 shader
+  // 读到错误的索引值,而验证层只会报 Input 类型不匹配,不会告诉你是哪一步错的。
   resources::VertexAttribute a;
   a.location = 0;
   a.binding = 0;
-  a.format = resources::VertexFormat::Float3;
+  a.format = resources::VertexFormat::UInt;
   a.offset = 0;
   layout.attributes.push_back(a);
   return layout;
@@ -332,26 +345,78 @@ class SkyPass final : public ISkyPass {
     {
       resources::ShaderModule m;
       m.stage = resources::ShaderStage::Vertex;
-      m.spirv = reinterpret_cast<const std::uint8_t*>(shaders::kSkyVert);
-      m.size_bytes = shaders::kSkyVertSize;
+      m.spirv = reinterpret_cast<const std::uint8_t*>(shaders::kSkyVS);
+      m.size_bytes = shaders::kSkyVSSize;
+      m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kSkyVS");
       pd.stages.push_back(m);
     }
     {
       resources::ShaderModule m;
       m.stage = resources::ShaderStage::Fragment;
-      m.spirv = reinterpret_cast<const std::uint8_t*>(shaders::kSkyFrag);
-      m.size_bytes = shaders::kSkyFragSize;
+      m.spirv = reinterpret_cast<const std::uint8_t*>(shaders::kSkyFS);
+      m.size_bytes = shaders::kSkyFSSize;
+      m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kSkyFS");
       pd.stages.push_back(m);
     }
     // 天空不是"半透明的背景":整体覆盖,不混合。
     pd.blend.enabled = false;
-    // **不写深度、不做深度测试**:场景任意几何都覆盖天空。
-    pd.depth.depthTest = false;
+    // **不写深度**:天空永远不遮挡之后的几何,所以绝不能留下深度值。
     pd.depth.depthWrite = false;
+    // **要不要做深度测试,取决于这条 pass 有没有深度附件**,不能写死。
+    //
+    // 这里曾经写死 depthTest = false,理由是"天空整体覆盖,不需要测试"。那条理由
+    // 只在**无深度**的 pass 里成立;而 SceneRenderer 的交换链是带深度附件的
+    // (swapchain_has_depth_ 为真时每张图都有 D16 深度图),后端在
+    // submit_device_frame 里做管线/pass 兼容性检查时会要求:
+    //   管线带深度附件 ⇒ 必须启用深度测试
+    // 于是天空盒管线被拒绝绑定:
+    //   提交命令列表失败(pbr): submit_device_frame: 第 N 条命令 (bind_pipeline):
+    //     管线不带深度测试,但当前 pass 有深度附件
+    // 症状是"一选天空盒画面就整帧提交失败、fps 变 --",而日志里那句话和天空盒
+    // 看起来毫无关系。天空盒是**第一个**被绑定的管线,所以首当其冲。
+    //
+    // 语义上"测试但从不写入"是正确的:天空在所有几何**之前**画,此时深度缓冲
+    // 全是清好的远值,测试必然通过(天空完整覆盖);而 depthWrite=false 保证它
+    // 不会把深度写脏、挡住后面真正要画的模型。
+    pd.depth.depthTest = desc.target_shape.has_depth;
+    pd.depth.depthWrite = false;
+    // 测试函数用 LessOrEqual,与 PBR/立方体管线同口径(避免清值恰好等于远平面时
+    // 被 Less 判掉,导致天空在深度清成 1.0 的像素上完全不出现)。
+    pd.depth.depthOp = resources::CompareOp::LessOrEqual;
     // 全屏三角形在 Vulkan 的 +y 朝下 NDC 里是顺时针,剔除关掉以免依赖朝向。
     pd.raster.cull = resources::CullMode::None;
     pd.primitive = resources::PrimitiveType::TriangleList;
     pd.samples = desc.target_shape.samples;
+    // 【关键】管线必须在**与目标 pass 相同的附件形状**下创建。
+    //
+    // depthTest/depthWrite 只控制"测试和写不写",不决定**管线有没有深度附件**;
+    // 决定这件事的是 pd.attachment.has_depth。少了这一句,天空盒管线被建在
+    // "无深度"的默认形状上,而被录进一条**带深度附件**的 pass 里 ——
+    // submit_device_frame 的兼容性检查会直接拒绝:
+    //   "管线不带深度附件,但当前 pass 有深度附件"
+    // 症状是"选了天空盒整个画面停住不刷新"(每帧提交都失败),但日志里看不出
+    // 和天空盒有关。上面 samples 单独赋值也是同一个坑的另一半:形状的每一项
+    // 都要原样透传,不能只挑一个字段。
+    pd.attachment.color_format = desc.target_shape.color_format;
+    pd.attachment.has_depth = desc.target_shape.has_depth;
+    pd.attachment.samples = desc.target_shape.samples;
+    // 深度格式不在 SkyTargetShape 里(天空盒不关心深度**比较**,只关心附件在不在),
+    // 用 PipelineDesc::attachment 的默认 D16_UNORM —— 与 SceneRenderer 建交换链
+    // 深度图用的格式一致。
+    // push constant:现在**只有 fragment 阶段**需要。
+    //
+    //   fragment +0 64B  inv_proj_rot
+    //   vertex      ——  完全不用
+    //
+    // 历史（两次都栽在"以为 VS 要推点什么"）：
+    //   · GLSL 时代 VS 读 gl_VertexIndex 内建,不碰推送常量,这里一句
+    //     `push_constants(VS|FS, 0, 64, inv_proj_rot.m)` 把矩阵推到偏移 0 也没事。
+    //   · 迁到 Slang 后规则 I 一度让 VS 读推送常量里的 vertexIndex,于是那 4 字节
+    //     读到的是矩阵第一行的低 32 位;而且 push 逐 draw 只有一个值,拓扑上就错。
+    //   · 现在规则 I 的载体改成了顶点属性,VS 的产物里**一个 push 块都没有**,
+    //     所以范围只声明 fragment。若仍声明 VS|FS 两段而只推 fragment,验证层会报
+    //     "offset (0), size (64) which is missing stageFlags from the overlapping
+    //      VkPushConstantRange"。
     pd.push_constant_bytes = kPushConstantBytes;
     pd.sampled_texture_slots = 1;  // slot 0 = 立方体贴图
     // 按目标形状建管线(pass 的深度附件存在性是形状的一部分,见 sky.h 的说明)。
@@ -359,15 +424,18 @@ class SkyPass final : public ISkyPass {
     if (!p.ok()) return p.status();
     pipeline_ = std::move(p.value());
 
-    // 占位顶点缓冲(12 字节全零):layout 需要一块"存在且够长"的绑定。
-    // 它的内容永远不被读取(shader 只用 gl_VertexIndex),所以只需一次性上传。
+    // 索引顶点缓冲:内容必须是 0,1,2。
+    //
+    // 这不是填充物 —— 规则 I 把 gl_VertexIndex 喂成了顶点属性,这三个值就是
+    // 全屏三角形三个顶点的序号。写全零(旧版本)会让 B/C 顶点塌到 A 上,
+    // 三角形零面积、天空一片空白,而且验证层不会报任何错。
     if (!placeholder_vertex_buffer_) {
       resources::BufferDesc vbd;
-      vbd.size = kPlaceholderVertexStride;
+      vbd.size = kIndexVertexStride * kFullscreenTriangleVertices;
       vbd.usage = resources::BufferUsage::Vertex;
       auto vb = device_.create_buffer(vbd);
       if (!vb.ok()) return vb.status();
-      const std::uint8_t zeros[kPlaceholderVertexStride] = {};
+      const std::uint32_t indices[kFullscreenTriangleVertices] = {0u, 1u, 2u};
       // L1 分页分配器的硬契约:upload() 走 Staging 桶,而 allocate() **不会**
       // 自己触发 VMA —— 调用方必须先 reserve_pages 预取整页。漏了这一步,
       // upload 会返回 "当前页无空位 —— 请先 reserve_pages() 预取整页",
@@ -380,7 +448,7 @@ class SkyPass final : public ISkyPass {
         const Status rs = alloc->reserve_pages(resources::MemoryKind::Staging, 1);
         if (!rs.ok()) return rs;
       }
-      const Status us = vb.value()->upload(zeros, sizeof(zeros));
+      const Status us = vb.value()->upload(indices, sizeof(indices));
       if (!us.ok()) return us;
       vb.value()->flush_pending();
       placeholder_vertex_buffer_ = std::move(vb.value());
@@ -438,12 +506,18 @@ class SkyPass final : public ISkyPass {
     if (!s.ok()) return s;
     ++st.texture_binds;
 
-    s = cmd.push_constants(kStageVertex | kStageFragment, 0, kPushConstantBytes, inv_proj_rot.m);
+    // push constant 只给 fragment 推 64 字节 inv_proj_rot，VS 一个字节都不推。
+    //
+    // 规则 I 的载体是顶点属性（见 fullscreen_triangle_layout），所以 skyVS 的产物里
+    // 没有 push 块。这里若还往 vertex 推 4 字节，验证层会因为管线的
+    // VkPushConstantRange 只声明了 FRAGMENT_BIT 而报
+    // "stageFlags (VK_SHADER_STAGE_VERTEX_BIT) 不属于任何已声明的范围"。
+    s = cmd.push_constants(kStageFragment, 0, kPushConstantBytes, inv_proj_rot.m);
     if (!s.ok()) return s;
     ++st.push_constant_sets;
 
-    // 全屏三角形的顶点由 gl_VertexIndex 生成,但仍要绑一块合法的顶点流
-    // (见 fullscreen_triangle_layout 的说明)。内容永不参与计算。
+    // 顶点序号是**真数据**，必须绑那条 0,1,2 的 uint32 流：
+    // gl_VertexIndex 现在就是这个属性（见 fullscreen_triangle_layout）。
     if (placeholder_vertex_buffer_ != nullptr) {
       s = cmd.bind_vertex_buffer(placeholder_vertex_buffer_->id(), 0, 0);
       if (!s.ok()) return s;

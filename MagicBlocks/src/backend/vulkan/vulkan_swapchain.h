@@ -44,6 +44,8 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
     return current_index_ < images_.size() ? images_[current_index_] : VK_NULL_HANDLE;
   }
   std::uint32_t current_index() const { return current_index_; }
+  // ISwapchain:见基类注释(跳过整屏 clear 时按图记内容)。
+  std::uint32_t current_image_key() const override { return current_index_; }
   std::uint64_t current_image_value() const override {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(current_image()));
   }
@@ -69,6 +71,23 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
   //
   // 必须在 init() 之前调用 set_requested_msaa()：采样数决定 MS 图怎么建。
   void set_requested_msaa(std::uint32_t n) { requested_msaa_ = n == 0 ? 1u : n; }
+
+  // ---- 深度附件 ----
+  //
+  // 交换链图像自己**不能**带深度：VkSwapchainCreateInfoKHR 没有深度附件这一项，
+  // 交换链图永远是纯颜色。所以"上屏也能做深度测试"只能走和 MSAA 同一条思路：
+  // 给**每张**交换链图另建一张共享的深度图（尺寸/M 采样数都跟交换链对齐），
+  // pass 挂上它、管线打开 depthTest/depthWrite。
+  //
+  // 为什么必须每张一份，而不是共用一张：和 MS 图完全同因 —— N 张图轮转出帧时，
+  // 共用一张深度缓冲会让下一帧的 clear 抹掉上一帧还在飞的那个 pass 的深度。
+  //
+  // 必须在 init() 之前调用。默认关闭：历史路径（只画立方体/模型，无遮挡需求）
+  // 的 pass 形状逐字节不变，golden 不受影响。
+  void set_requested_depth(bool on) { requested_depth_ = on; }
+  bool requested_depth() const { return requested_depth_; }
+  // 深度图是否真的建出来了（关掉或建失败 → false，pass 必须按无深度走）。
+  bool has_depth() const { return !depth_images_.empty(); }
   std::uint32_t requested_msaa() const { return requested_msaa_; }
   // 实际生效的采样数。设备不支持或建 MS 图失败时**静默退回 1**，
   // 绝不因为 MSAA 不可用而挡住上屏。
@@ -86,6 +105,13 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
   std::uint64_t msaa_image_value(std::size_t i) const {
     if (i >= msaa_images_.size()) return 0;
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(msaa_images_[i]));
+  }
+  // 深度图张数：必须等于交换链图张数（每张图一份，理由见 set_requested_depth）。
+  std::size_t depth_image_count() const { return depth_images_.size(); }
+  // 越界返回 0（0 不是合法的 VkImage 句柄值）。
+  std::uint64_t depth_image_value(std::size_t i) const {
+    if (i >= depth_images_.size()) return 0;
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depth_images_[i]));
   }
   // 任意两张 MS 图句柄相同即返回 false。
   bool msaa_images_are_distinct() const {
@@ -107,11 +133,32 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
     }
     return true;
   }
+  // 深度图的同一组事实：任意两张相同即 false；页号重复或未分配即 false。
+  bool depth_images_are_distinct() const {
+    for (std::size_t i = 0; i < depth_images_.size(); ++i) {
+      if (depth_images_[i] == VK_NULL_HANDLE) return false;
+      for (std::size_t j = i + 1; j < depth_images_.size(); ++j) {
+        if (depth_images_[i] == depth_images_[j]) return false;
+      }
+    }
+    return true;
+  }
+  bool depth_pages_are_distinct() const {
+    for (std::size_t i = 0; i < depth_pages_.size(); ++i) {
+      if (depth_pages_[i] == 0xFFFFFFFFu) return false;
+      for (std::size_t j = i + 1; j < depth_pages_.size(); ++j) {
+        if (depth_pages_[i] == depth_pages_[j]) return false;
+      }
+    }
+    return true;
+  }
 
 
   // 上屏三件事(见 device/swapchain.h)
   device::ISwapchain::ImageResult acquire_next_image() override;
   device::ISwapchain::ImageStatus present_current() override;
+  // 把已 acquire、但本帧没提交命令的图还给显示端（不等 render_finished）。
+  device::ISwapchain::ImageStatus present_without_submit() override;
 
   // ---- 帧环探针(给测试用;G3:backend 之外不许出现 Vk* 类型)----
   // 最近一次 acquire 是否走了设备的 N 槽同步核心,用的哪个槽,N 是多少。
@@ -180,6 +227,13 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
   std::vector<VkImage> msaa_images_;
   std::vector<std::uint32_t> msaa_pages_;
   void destroy_msaa_images();
+
+  // 深度图：每张交换链图一张（与 MS 图同一条"每图一份"的规矩）。
+  // 归分页分配器所有，这里持句柄 + 页号，销毁时成对释放。
+  bool requested_depth_ = false;
+  std::vector<VkImage> depth_images_;
+  std::vector<std::uint32_t> depth_pages_;
+  void destroy_depth_images();
 };
 
 }  // namespace magicblocks::backend

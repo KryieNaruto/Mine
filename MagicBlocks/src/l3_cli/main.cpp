@@ -30,6 +30,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <fstream>
+#include <utility>
 
 #include "backend/vulkan/vulkan_target.h"
 #include "core/image_io.h"
@@ -38,6 +40,7 @@
 #include "magicblocks/primitives/camera.h"
 #include "magicblocks/primitives/material.h"
 #include "magicblocks/primitives/mesh_factory.h"
+#include "magicblocks/primitives/mesh_loader.h"
 #include "magicblocks/primitives/gizmo.h"
 #include "magicblocks/primitives/overlay2d.h"
 #include "magicblocks/primitives/painter.h"
@@ -49,6 +52,11 @@
 #include "magicblocks/resources/buffer.h"
 #include "magicblocks/resources/command.h"
 #include "magicblocks/resources/pipeline.h"
+// entry_point_name_for_symbol 在这里声明：管线创建要传 SPIR-V 的 OpEntryPoint 名，
+// 多入口模块之后不再是 "main"，必须按内嵌符号名反查。此前靠 pipeline.h 间接
+// 引入，include 顺序一变就断 —— 显式包含，不依赖传递性。
+#include "magicblocks/resources/shader_reflection.h"
+#include "magicblocks/resources/shader_reflection.h"
 #include "magicblocks/features/stack/block_brush.h"
 #include "magicblocks/features/stack/block_set.h"
 #include "magicblocks/features/stack/color_mode.h"
@@ -59,6 +67,12 @@
 #include "magicblocks/features/stack/stack_types.h"
 #include "magicblocks/features/sketch/sketch_document.h"
 #include "magicblocks/features/sketch/sketch_pipeline.h"
+#include "magicblocks/features/blocks/block_types.h"
+#include "magicblocks/features/blocks/block_document.h"
+#include "magicblocks/features/blocks/block_meshes.h"
+#include "magicblocks/features/blocks/block_placement.h"
+#include "magicblocks/features/blocks/block_render.h"
+#include "magicblocks/features/blocks/block_session.h"
 #include "magicblocks_shaders.h"
 
 namespace dev = magicblocks::device;
@@ -66,6 +80,7 @@ namespace res = magicblocks::resources;
 namespace mbp = magicblocks::primitives;
 namespace featsketch = magicblocks::features::sketch;
 namespace mbst = magicblocks::features::stack;
+namespace mbl = magicblocks::features::blocks;
 
 namespace {
 
@@ -105,6 +120,18 @@ struct Args {
   // 缺省 **开**：需求原文点名要有网格指示，缺省关掉等于需求没落地。
   // 关掉只为一件事：让"开/关两张图必须不同"的像素用例有对照图。
   bool grid_overlay = true;
+  // ---- F-BL（魔法积木）blocks 子命令的新增参数（design §9.3）----
+  // 只影响出图内容，不改变"blocks 是 L3 实例化演示"这个既有身份。
+  // 空串 = 未指定，用该参数的文档缺省值。
+  std::string block_shape;         // cube|brick|cylinder|sphere|prism|trapezoid
+  std::string block_palette;       // "r,g,b"，缺省用按块轮换的调色
+  std::string block_obj;           // 导入 OBJ 的路径（Imported 外形）
+  float cam_yaw = -1.0f;           // <0 = 未指定，用 seed 派生的缺省视角
+  float cam_pitch = -1.0f;         // <0 = 未指定
+  int grid_cells = 16;             // 网格边长（格数），必须 > 0
+  bool grid_cells_given = false;
+  // ---- blocks-sim（F-BL 主验收入口，design §9.3）----
+  std::string script;              // --script <intents.txt>
 };
 
 void print_usage() {
@@ -112,6 +139,19 @@ void print_usage() {
       "用法:\n"
       "  magicblocks-l3-cli paint  --width 640 --height 400 --strokes 3 --output paint.png\n"
       "  magicblocks-l3-cli blocks --width 640 --height 400 --blocks 12 --output blocks.png\n"
+      "                            [--shape cube|brick|cylinder|sphere|prism|trapezoid]\n"
+      "                            [--palette r,g,b] [--obj model.obj]\n"
+      "                            [--cam-yaw DEG] [--cam-pitch DEG] [--grid-cells N]\n"
+      "          blocks 仍是 L3 实例化合批演示；上面这些只改变出图内容，\n"
+      "          F-BL 的编辑/交互验收走 blocks-sim（见下）。\n"
+      "  magicblocks-l3-cli blocks-sim --width 640 --height 400 --script sim.txt\n"
+      "                            --output sim_final.png\n"
+      "          把意图脚本喂给真正的 BlockSession：逐步打印 doc_hash，最后出图。\n"
+      "          脚本行：tap X Y | set-shape <名> | set-color R G B | drag-begin X Y\n"
+      "                  drag-move X Y | drag-end | delete | undo | redo\n"
+      "                  expect blocks N | expect selected ID |\n"
+      "                  expect doc_hash <16hex> | expect state <idle|selected|...>\n"
+      "          任一条 expect 不符 → 退出码 1 且**不写 PNG**。\n"
       "  magicblocks-l3-cli gizmo  --width 640 --height 400 --output gizmo.png\n"
       "  magicblocks-l3-cli sketch --width 640 --height 400 --strokes 3\n"
       "                            [--sketch-pattern 0|1|2] [--merge] --output sketch.png\n"
@@ -136,6 +176,39 @@ bool take_value(int argc, char** argv, int* i, const char* flag, std::string* ou
   }
   *out = argv[++*i];
   return true;
+}
+
+// 严格浮点解析：整串必须被消费掉，否则算失败。
+// 与 std::atof 的区别是后者遇到垃圾字符会返回 0 且不报错 —— 那是"静默降级"，
+// 会让 `--cam-yaw 9O` 这类手滑变成"yaw=0"，图看着正常但根本不是要的角度。
+bool parse_float_strict(const std::string& s, float* out) {
+  if (s.empty()) return false;
+  try {
+    std::size_t used = 0;
+    const float f = std::stof(s, &used);
+    if (used != s.size()) return false;
+    if (!(f > -1e30f && f < 1e30f)) return false;  // 排除 nan/inf
+    *out = f;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+// 严格整型解析：同上，整串必须被消费掉。
+// atoi("8x") == 8、atoi("abc") == 0，都是静默降级。
+bool parse_int_strict(const std::string& s, int* out) {
+  if (s.empty()) return false;
+  try {
+    std::size_t used = 0;
+    const long v = std::stol(s, &used);
+    if (used != s.size()) return false;
+    if (v < INT32_MIN || v > INT32_MAX) return false;
+    *out = static_cast<int>(v);
+    return true;
+  } catch (...) {
+    return false;
+  }
 }
 
 int parse_args(int argc, char** argv, Args* out) {
@@ -227,6 +300,103 @@ int parse_args(int argc, char** argv, Args* out) {
     } else if (a == "--seed") {
       if (!take_value(argc, argv, &i, "--seed", &v)) return -2;
       out->seed = static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10));
+    } else if (a == "--shape") {
+      // 取值只接受 BlockShape 的六个内置名。**不**接受别名/大小写混写：
+      // 拼错时明确报错比"悄悄退回 cube"有用得多（D8）。
+      if (!take_value(argc, argv, &i, "--shape", &v)) return -2;
+      bool known = false;
+      // 遍历到 kBlockShapeCount（含 Imported）：imported 也是合法取值，
+      // 只是它额外要求 --obj。早期写成 "i < Imported" 会把 imported 判成非法。
+      for (std::size_t k = 0; k < mbl::kBlockShapeCount; ++k) {
+        if (v == mbl::block_shape_name(static_cast<mbl::BlockShape>(k))) known = true;
+      }
+      if (!known) {
+        std::fprintf(stderr,
+                     "--shape 取值必须是"
+                     " cube|brick|cylinder|sphere|prism|trapezoid|imported, 实际: %s\n",
+                     v.c_str());
+        return -2;
+      }
+      out->block_shape = v;
+    } else if (a == "--palette") {
+      if (!take_value(argc, argv, &i, "--palette", &v)) return -2;
+      // 形如 "0.9,0.3,0.2"：三个 0..1 的分量。解析失败/越界都明确报错。
+      float rgb[3] = {0.0f, 0.0f, 0.0f};
+      int n = 0;
+      std::size_t pos = 0;
+      try {
+        while (n < 3) {
+          const std::size_t comma = v.find(',', pos);
+          const std::string part = v.substr(pos, comma == std::string::npos ? std::string::npos
+                                                                           : comma - pos);
+          if (part.empty()) return -2;
+          std::size_t used = 0;
+          const float f = std::stof(part, &used);
+          if (used != part.size()) return -2;
+          rgb[n++] = f;
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+      } catch (...) {
+        std::fprintf(stderr, "--palette 解析失败(期望 r,g,b): %s\n", v.c_str());
+        return -2;
+      }
+      if (n != 3) {
+        std::fprintf(stderr, "--palette 必须是三个分量 r,g,b, 实际: %s\n", v.c_str());
+        return -2;
+      }
+      for (int k = 0; k < 3; ++k) {
+        if (!(rgb[k] >= 0.0f && rgb[k] <= 1.0f)) {
+          std::fprintf(stderr, "--palette 分量必须在 [0,1] 内, 实际: %s\n", v.c_str());
+          return -2;
+        }
+      }
+      out->block_palette = v;
+    } else if (a == "--obj") {
+      if (!take_value(argc, argv, &i, "--obj", &v)) return -2;
+      if (v.empty()) {
+        std::fprintf(stderr, "--obj 需要一个 OBJ 文件路径\n");
+        return -2;
+      }
+      out->block_obj = v;
+    } else if (a == "--cam-yaw") {
+      if (!take_value(argc, argv, &i, "--cam-yaw", &v)) return -2;
+      // 用 stof 而不是 atof：atof("abc") 返回 0，会把拼错的参数悄悄变成
+      // "yaw=0 度"，画面看着正常但视角根本不是用户要的（D8 禁止静默降级）。
+      if (!parse_float_strict(v, &out->cam_yaw)) {
+        std::fprintf(stderr, "--cam-yaw 不是有效数字, 实际: %s\n", v.c_str());
+        return -2;
+      }
+    } else if (a == "--cam-pitch") {
+      if (!take_value(argc, argv, &i, "--cam-pitch", &v)) return -2;
+      if (!parse_float_strict(v, &out->cam_pitch)) {
+        std::fprintf(stderr, "--cam-pitch 不是有效数字, 实际: %s\n", v.c_str());
+        return -2;
+      }
+      // 俯仰限制在 (-90, 90)：到 ±90 时 look-at 的 up 与视线共线，
+      // 基向量退化，整幅图会变成噪声而不是报错。
+      if (!(out->cam_pitch > -89.9f && out->cam_pitch < 89.9f)) {
+        std::fprintf(stderr, "--cam-pitch 必须在 (-90, 90) 度内, 实际: %s\n", v.c_str());
+        return -2;
+      }
+    } else if (a == "--grid-cells") {
+      if (!take_value(argc, argv, &i, "--grid-cells", &v)) return -2;
+      if (!parse_int_strict(v, &out->grid_cells)) {
+        std::fprintf(stderr, "--grid-cells 不是有效整数, 实际: %s\n", v.c_str());
+        return -2;
+      }
+      out->grid_cells_given = true;
+      if (out->grid_cells <= 0) {
+        std::fprintf(stderr, "--grid-cells 必须 > 0, 实际: %s\n", v.c_str());
+        return -2;
+      }
+    } else if (a == "--script") {
+      if (!take_value(argc, argv, &i, "--script", &v)) return -2;
+      if (v.empty()) {
+        std::fprintf(stderr, "--script 需要一个脚本文件路径\n");
+        return -2;
+      }
+      out->script = v;
     } else if (a == "-h" || a == "--help") {
       return -1;
     } else {
@@ -295,16 +465,18 @@ res::PipelineDesc stroke_pipeline_desc(int msaa = 1) {
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kStroke_ribbonVert);
-    m.size_bytes = magicblocks::shaders::kStroke_ribbonVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kStrokeRibbonVS);
+    m.size_bytes = magicblocks::shaders::kStrokeRibbonVSSize;
+    m.entry_point = res::reflect::entry_point_name_for_symbol("kStrokeRibbonVS");
     d.stages.push_back(m);
   }
   {
     // ShaderModule 带默认成员初始化器 → 不是聚合体,不能用 {a,b,c} 花括号构造。
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kStroke_ribbonFrag);
-    m.size_bytes = magicblocks::shaders::kStroke_ribbonFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kStrokeRibbonFS);
+    m.size_bytes = magicblocks::shaders::kStrokeRibbonFSSize;
+    m.entry_point = res::reflect::entry_point_name_for_symbol("kStrokeRibbonFS");
     d.stages.push_back(m);
   }
 
@@ -320,82 +492,67 @@ res::PipelineDesc stroke_pipeline_desc(int msaa = 1) {
   d.samples = static_cast<res::u32>(msaa > 1 ? msaa : 1);
   d.primitive = res::PrimitiveType::TriangleList;
   // push constant：viewport_size(8) + pad(8) = 16
-  d.push_constant_bytes = 16;
+  // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
+  //
+  // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
+  // skyVS / fullscreenVS / l3SceneFS / overlay2dFS / strokeRibbonFS 等一批入口的
+  // push 块同时归零或变小。写死的 8 / 16 / 128 不会编译报错，校验层也不报
+  // （它只查范围是否越界，不查语义），只会在画面上静默错值。
+  // 反射拿不到就 fail-loud：那说明烘焙产物与源码不同步，不能猜个默认值继续跑。
+  {
+    auto push = res::reflect::max_push_constant_bytes(d.stages.data(),
+                                                     static_cast<res::u32>(d.stages.size()));
+    if (!push.ok()) {
+      std::fprintf(stderr, "[MB] 反射算不出 push constant 尺寸: %s\n",
+                   push.status().message.c_str());
+      std::abort();
+    }
+    d.push_constant_bytes = push.value();
+  }
   return d;
 }
 
 // 实例化 3D 图元的管线：深度测试开、背面剔除、预乘 alpha。
+//
+// 顶点布局**全部来自反射契约**，不再手写 location。
+//
+// 历史（2026-11-14）：这里曾手敲 `attr(4..10, ...)`，数字照 .slang 源码抄。
+// slangc 对多参数 vertex entry point 按"参数累积基址 + 源码声明值"分配 location，
+// `l3SceneVS(MeshVert v, InstAttr i /*声明 4..10*/)` 的实例参数实际落在 **8..14**。
+// 引擎挂在 4..10、驱动按 8..14 取 → 实例矩阵读到邻位垃圾 → 空图且零报错。
+//
+// 原来为实例偏移写的 kOffModel/kOffBaseColor/kOffEmissive 也一并删除：
+// 反射给出的 offset 就是 InstanceAttribs 的真实偏移（0/16/32/48/64/80/96），
+// 再留一份手写副本等于又造一个会漂移的第二真值 —— 那正是本次事故的成因。
 res::PipelineDesc scene_pipeline_desc(int msaa = 1) {
   res::PipelineDesc d;
-
-  // binding 0：每顶点（与 mesh.h 的 Vertex 一致，stride 48）
   {
-    res::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::Vertex);
-    vb.instanced = false;
-    d.vertexLayout.bindings.push_back(vb);
+    const res::reflect::EntryKey vs_key{"scene", "l3SceneVS", "vertex"};
+    auto layout = res::reflect::make_vertex_layout(vs_key);
+    if (!layout.ok()) {
+      // fail-loud：布局拿不到就无法建管线，退回手写值等于把错位请回来。
+      std::fprintf(stderr,
+                   "[MB][l3_cli] 反射产出顶点布局失败（入口 scene/l3SceneVS/vertex）: %s\n",
+                   layout.status().message.c_str());
+      std::abort();
+    }
+    d.vertexLayout = layout.value();
   }
-  // binding 1：每实例（与 batch.h 的 InstanceAttribs 一致）
-  {
-    res::VertexInputBinding vb;
-    vb.binding = 1;
-    vb.stride = sizeof(mbp::InstanceAttribs);
-    vb.instanced = true;
-    d.vertexLayout.bindings.push_back(vb);
-  }
-
-  auto attr = [&d](std::uint32_t loc, std::uint32_t b, res::VertexFormat f, std::uint32_t off) {
-    res::VertexAttribute a;
-    a.location = loc;
-    a.binding = b;
-    a.format = f;
-    a.offset = off;
-    d.vertexLayout.attributes.push_back(a);
-  };
-
-  // 顶点属性
-  attr(0, 0, res::VertexFormat::Float3, 0);   // position
-  attr(1, 0, res::VertexFormat::Float3, 16);  // normal
-  attr(2, 0, res::VertexFormat::UByte4Norm, 32);  // color
-  attr(3, 0, res::VertexFormat::Float2, 36);  // uv
-
-  // 实例属性。偏移必须与 batch.h 的 InstanceAttribs 逐字节对齐：
-  //   model[16]     @0   (64 B)
-  //   base_color[4] @64  (16 B)
-  //   emissive[3]   @80  (12 B)
-  //   roughness     @92  (4 B)
-  //   metallic      @96  (4 B)
-  //   _pad[3]       @100 (12 B)  → 总 112 B
-  // 写成常量而不是猜，是因为下面这些偏移一旦错位，后果是"颜色/金属度悄悄
-  // 取自别的字段"，画面看着像能看、实际全错 —— 比直接崩还难查。
-  constexpr std::uint32_t kOffModel = 0;
-  constexpr std::uint32_t kOffBaseColor = 64;
-  constexpr std::uint32_t kOffEmissive = 80;
-
-  attr(4, 1, res::VertexFormat::Float4, kOffModel + 0);
-  attr(5, 1, res::VertexFormat::Float4, kOffModel + 16);
-  attr(6, 1, res::VertexFormat::Float4, kOffModel + 32);
-  attr(7, 1, res::VertexFormat::Float4, kOffModel + 48);
-  attr(8, 1, res::VertexFormat::Float4, kOffBaseColor);      // base_color
-  attr(9, 1, res::VertexFormat::Float4, kOffEmissive);       // emissive.xyz + roughness
-  // location 10 只需要 metallic 一个 float，但顶点属性不能是 Float1；
-  // 用 Float4 会越过 stride 尾部（112-96=16 刚好够），这里改成 Float4 读
-  // metallic + _pad[0..2] —— 合法且不越界。
-  attr(10, 1, res::VertexFormat::Float4, 96);                // metallic + _pad
 
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneVert);
-    m.size_bytes = magicblocks::shaders::kL3_sceneVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneVS);
+    m.size_bytes = magicblocks::shaders::kL3SceneVSSize;
+    m.entry_point = res::reflect::entry_point_name_for_symbol("kL3SceneVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3_sceneFrag);
-    m.size_bytes = magicblocks::shaders::kL3_sceneFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneFS);
+    m.size_bytes = magicblocks::shaders::kL3SceneFSSize;
+    m.entry_point = res::reflect::entry_point_name_for_symbol("kL3SceneFS");
     d.stages.push_back(m);
   }
 
@@ -411,7 +568,23 @@ res::PipelineDesc scene_pipeline_desc(int msaa = 1) {
   d.samples = static_cast<res::u32>(msaa > 1 ? msaa : 1);
   d.primitive = res::PrimitiveType::TriangleList;
   // push constant：view_proj(64) + normal_matrix(64) = 128（移动端上限）
-  d.push_constant_bytes = 128;
+  // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
+  //
+  // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
+  // skyVS / fullscreenVS / l3SceneFS / overlay2dFS / strokeRibbonFS 等一批入口的
+  // push 块同时归零或变小。写死的 8 / 16 / 128 不会编译报错，校验层也不报
+  // （它只查范围是否越界，不查语义），只会在画面上静默错值。
+  // 反射拿不到就 fail-loud：那说明烘焙产物与源码不同步，不能猜个默认值继续跑。
+  {
+    auto push = res::reflect::max_push_constant_bytes(d.stages.data(),
+                                                     static_cast<res::u32>(d.stages.size()));
+    if (!push.ok()) {
+      std::fprintf(stderr, "[MB] 反射算不出 push constant 尺寸: %s\n",
+                   push.status().message.c_str());
+      std::abort();
+    }
+    d.push_constant_bytes = push.value();
+  }
   return d;
 }
 
@@ -670,7 +843,7 @@ int cmd_paint(const Args& args) {
   pc.pad[1] = 0.0f;
   constexpr dev::u32 kStageVertex = 0x1u;
   constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(kStageVertex | kStageFragment, 0, sizeof(pc), &pc); !s.ok()) {
+  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
     std::fprintf(stderr, "push_constants 失败: %s\n", s.message.c_str());
     return 1;
   }
@@ -756,6 +929,72 @@ int cmd_blocks(const Args& args) {
     return 2;
   }
 
+  // ---- F-BL 新增参数的语义化校验（design §9.3）----
+  // --shape：已在 parse_args 里验过名字；这里把名字映射回枚举。
+  // 缺省（未指定）用 Cube，与既有 blocks 演示完全一致 —— 老命令行的图逐字节不变。
+  mbl::BlockShape shape = mbl::BlockShape::Cube;
+  if (!args.block_shape.empty()) {
+    bool matched = false;
+    for (std::uint8_t k = 0; k < static_cast<std::uint8_t>(mbl::kBlockShapeCount); ++k) {
+      const auto s = static_cast<mbl::BlockShape>(k);
+      if (args.block_shape == mbl::block_shape_name(s)) {
+        shape = s;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      // parse_args 已经拦过一次；这里兜住"以后加了新名字但没同步"的情况。
+      std::fprintf(stderr, "内部错误: --shape 未映射到任何 BlockShape: %s\n",
+                   args.block_shape.c_str());
+      return 2;
+    }
+  }
+  // Imported 外形必须配 --obj：外形数据只能来自文件，没有内建默认，
+  // 悄悄退回 cube 就是静默降级（D8）。
+  if (shape == mbl::BlockShape::Imported && args.block_obj.empty()) {
+    std::fprintf(stderr, "--shape imported 必须同时给 --obj <path>\n");
+    return 2;
+  }
+  if (shape != mbl::BlockShape::Imported && !args.block_obj.empty()) {
+    std::fprintf(stderr, "--obj 只在 --shape imported 时有意义, 当前 shape=%s\n",
+                 mbl::block_shape_name(shape));
+    return 2;
+  }
+  // --grid-cells 目前**尚未生效**：blocks 是 L3 实例化演示，不出网格指示线；
+  // 带网格的编辑视口由 blocks-sim 提供（design §9.3 把它列在该入口）。
+  // 接受却悄悄忽略它 = 用户以为网格边长改了、实际没改（D8）。
+  if (args.grid_cells_given) {
+    std::fprintf(stderr,
+                 "--grid-cells 在 blocks 子命令上尚未实现；"
+                 "带网格指示的编辑视口请用 blocks-sim\n");
+    return 2;
+  }
+
+  // --palette：指定时所有块用同一个颜色（看单色出图用），
+  // 未指定时保留按块轮换的四色调（既有行为）。
+  bool palette_given = false;
+  float solo_rgb[3] = {0.0f, 0.0f, 0.0f};
+  if (!args.block_palette.empty()) {
+    // parse_args 已经把 "r,g,b" 验过一遍；这里再解析一次拿到数值。
+    int n = 0;
+    std::size_t pos = 0;
+    while (n < 3) {
+      const std::size_t comma = args.block_palette.find(',', pos);
+      const std::string part =
+          args.block_palette.substr(pos, comma == std::string::npos ? std::string::npos
+                                                                    : comma - pos);
+      solo_rgb[n++] = std::stof(part);
+      if (comma == std::string::npos) break;
+      pos = comma + 1;
+    }
+    if (n != 3) {
+      std::fprintf(stderr, "内部错误: --palette 分量数不是 3\n");
+      return 2;
+    }
+    palette_given = true;
+  }
+
   auto dev_r = dev::create_render_device(software_desc());
   if (!dev_r.ok()) {
     std::fprintf(stderr, "创建设备失败(code=%d): %s\n", static_cast<int>(dev_r.status().code),
@@ -790,15 +1029,61 @@ int cmd_blocks(const Args& args) {
   const int w = args.width;
   const int h = args.height;
 
-  // ---- 1) 网格：所有积木共用一个单位立方体 ----
+  // ---- 1) 网格：所有积木共用一个单位网格 ----
+  //
+  // 缺省是单位立方体（既有行为）。(F-BL) --shape 换成对应的单位图元：
+  // 全部是"中心在原点、外接尺寸 = 1"的单位体，所以下面的摆放代码
+  // （按格心平移到 cell center）对任何形状都成立，不需要逐形状改位置。
   auto factory = mbp::create_mesh_factory();
   if (!factory) {
     std::fprintf(stderr, "创建网格工厂失败\n");
     return 1;
   }
-  const mbp::MeshData cube_data = factory->cube();
+  mbp::MeshData cube_data;
+  switch (shape) {
+    case mbl::BlockShape::Cube:
+    case mbl::BlockShape::Brick:
+      // Brick 用立方体网格 + 实例缩放：与 BlockMeshSet 的规范化一致
+      // （block_meshes.cpp 把 Brick 归到 Cube 的网格上，靠变换表达扁长）。
+      cube_data = factory->cube();
+      break;
+    case mbl::BlockShape::Cylinder:
+      cube_data = factory->cylinder_unit();
+      break;
+    case mbl::BlockShape::Sphere:
+      cube_data = factory->sphere_unit();
+      break;
+    case mbl::BlockShape::Prism:
+      cube_data = factory->prism_unit();
+      break;
+    case mbl::BlockShape::Trapezoid:
+      cube_data = factory->trapezoid(0.5f, 0.25f, 1.0f, 4);
+      break;
+    case mbl::BlockShape::Imported: {
+      auto loader = mbp::create_mesh_loader();
+      if (!loader) {
+        std::fprintf(stderr, "创建 OBJ 加载器失败\n");
+        return 1;
+      }
+      mbp::MeshLoadResult lr = loader->load_obj_file(args.block_obj);
+      if (!lr.ok()) {
+        // 加载失败必须报错退出，不能退回 cube（D8）。
+        std::fprintf(stderr, "加载 OBJ 失败(%s): %s\n", args.block_obj.c_str(),
+                     lr.message.c_str());
+        return 1;
+      }
+      cube_data = std::move(lr.data);
+      break;
+    }
+    default:
+      // 含 kBlockShapeCount（std::size_t 而非 enum 成员，不能直接当 case 标签）；
+      // 以后往 BlockShape 里加新形状而这里没同步时，会明确报错而不是画错东西。
+      std::fprintf(stderr, "内部错误: 未处理的 BlockShape=%d\n", static_cast<int>(shape));
+      return 2;
+  }
   if (cube_data.vertices.empty() || cube_data.indices.empty()) {
-    std::fprintf(stderr, "立方体网格为空\n");
+    // 图元参数非法时工厂返回空网格（见 mesh_factory.h 的约定）。
+    std::fprintf(stderr, "%s 网格为空\n", mbl::block_shape_name(shape));
     return 1;
   }
 
@@ -855,17 +1140,53 @@ int cmd_blocks(const Args& args) {
   }
 
   {
-    const float yaw = static_cast<float>(args.seed % 360u) * 0.01745329f;
-    mbp::CameraPose pose;
-    pose.position[0] = 6.0f * std::sin(yaw);
-    pose.position[1] = 4.0f;
-    pose.position[2] = 6.0f * std::cos(yaw);
-    pose.target[0] = 0.0f;
-    pose.target[1] = 0.0f;
-    pose.target[2] = 0.0f;
-    if (auto s = camera->set_pose(pose); !s.ok()) {
-      std::fprintf(stderr, "设置相机位姿失败: %s\n", s.message.c_str());
-      return 1;
+    // 视角：缺省由 --seed 派生（既有行为，保证老 golden 不变）。
+    // --cam-yaw / --cam-pitch 可分别覆盖。
+    //
+    // 缺省路径必须与既有 `(6sin yaw, 4, 6cos yaw)` **逐 float 相等**，
+    // 否则老 golden 全部失效。两个坑都是实测踩出来的：
+    //  1) 不能换成"球面坐标 + 圆整半径 7.211f"：y 会变成 4.163 而非 4.0，
+    //     相机抬高 0.16，图面偏 4325 个像素；
+    //  2) yaw 也不能升级成 double：double 的 sin 与 float 的 sin 末位不同，
+    //     x 差 1 个 ulp，PNG 就不再逐字节相等。
+    // 所以缺省分支逐字符沿用旧表达式，只在用户显式给了俯仰时才走球面坐标。
+    if (args.cam_pitch < 0.0f) {
+      // 未指定俯仰：**逐字符沿用**既有表达式（float 的 yaw 与 float 的 sin/cos），
+      // 连 yaw 的精度都不升级 —— double 的 sin 与 float 的 sin 末位不同，
+      // x 会差 1 个 ulp，PNG 就不再逐字节相等。
+      const float yaw_f = (args.cam_yaw >= 0.0f)
+                              ? args.cam_yaw * 0.01745329f
+                              : static_cast<float>(args.seed % 360u) * 0.01745329f;
+      mbp::CameraPose pose;
+      pose.position[0] = 6.0f * std::sin(yaw_f);
+      pose.position[1] = 4.0f;
+      pose.position[2] = 6.0f * std::cos(yaw_f);
+      pose.target[0] = 0.0f;
+      pose.target[1] = 0.0f;
+      pose.target[2] = 0.0f;
+      if (auto s = camera->set_pose(pose); !s.ok()) {
+        std::fprintf(stderr, "设置相机位姿失败: %s\n", s.message.c_str());
+        return 1;
+      }
+    } else {
+      // 指定了俯仰：走球面坐标，半径取精确值 sqrt(6²+4²)，
+      // 使 pitch = atan2(4,6) 时与上面的缺省位姿数值一致。
+      constexpr double kExactRadius = 7.211102550927978;  // sqrt(52)
+      const double pitch = static_cast<double>(args.cam_pitch) * 0.017453292519943295;
+      const double yaw_d = (args.cam_yaw >= 0.0f)
+                               ? static_cast<double>(args.cam_yaw) * 0.017453292519943295
+                               : static_cast<double>(args.seed % 360u) * 0.017453292519943295;
+      mbp::CameraPose pose;
+      pose.position[0] = static_cast<float>(kExactRadius * std::cos(pitch) * std::sin(yaw_d));
+      pose.position[1] = static_cast<float>(kExactRadius * std::sin(pitch));
+      pose.position[2] = static_cast<float>(kExactRadius * std::cos(pitch) * std::cos(yaw_d));
+      pose.target[0] = 0.0f;
+      pose.target[1] = 0.0f;
+      pose.target[2] = 0.0f;
+      if (auto s = camera->set_pose(pose); !s.ok()) {
+        std::fprintf(stderr, "设置相机位姿失败: %s\n", s.message.c_str());
+        return 1;
+      }
     }
   }
 
@@ -893,6 +1214,15 @@ int cmd_blocks(const Args& args) {
                                          {0.25f, 0.78f, 0.36f},
                                          {0.26f, 0.45f, 0.92f},
                                          {0.95f, 0.78f, 0.20f}};
+  // --palette 指定时四个槽都用同一个颜色：出单色图便于比对"几何对不对"，
+  // 不被配色差异干扰。未指定则保持四色轮换（既有行为）。
+  if (palette_given) {
+    for (int k = 0; k < kPaletteCount; ++k) {
+      palette_rgb[k][0] = solo_rgb[0];
+      palette_rgb[k][1] = solo_rgb[1];
+      palette_rgb[k][2] = solo_rgb[2];
+    }
+  }
   for (int k = 0; k < kPaletteCount; ++k) {
     mbp::MaterialDesc md;
     md.params.base_color[0] = palette_rgb[k][0];
@@ -966,9 +1296,22 @@ int cmd_blocks(const Args& args) {
     tf->translation[0] = kRingRadius * std::cos(angle);
     tf->translation[1] = static_cast<float>(layer) * 1.35f;
     tf->translation[2] = kRingRadius * std::sin(angle);
-    tf->scale[0] = 1.0f;
-    tf->scale[1] = 1.0f;
-    tf->scale[2] = 1.0f;
+    // 形状缩放：缺省 1:1:1（既有行为）。
+    // Brick 是"扁长方体"—— 它和 Cube 共用同一个立方体网格，差别**只能**靠
+    // 非均匀缩放表达（见 block_meshes.cpp 的规范化说明）。
+    float sx = 1.0f, sy = 1.0f, sz = 1.0f;
+    if (shape == mbl::BlockShape::Brick) {
+      sx = 1.0f;
+      sy = 0.5f;
+      sz = 1.0f;
+    }
+    // 非立方体图元（圆柱/球/棱柱/棱台/导入）用同一套环塔摆法会互相穿插：
+    // 它们是外接于单位盒的，环半径 1.05 相对立方体会留缝，相对球则刚好相切。
+    // 这里不为形状重排列布 —— 出图只用来肉眼确认"形状对了"，
+    // 真正的 F-BL 摆放/吸附验收走 blocks-sim。
+    tf->scale[0] = sx;
+    tf->scale[1] = sy;
+    tf->scale[2] = sz;
 
     mr->mesh = kCubeMeshId;
     mat->material = palette[i % kPaletteCount];
@@ -1107,7 +1450,7 @@ int cmd_blocks(const Args& args) {
   pc.normal_matrix[15] = 1.0f;
   constexpr dev::u32 kStageVertex = 0x1u;
   constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(kStageVertex | kStageFragment, 0, sizeof(pc), &pc); !s.ok()) {
+  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
     std::fprintf(stderr, "push_constants 失败: %s\n", s.message.c_str());
     return 1;
   }
@@ -1205,15 +1548,17 @@ res::PipelineDesc overlay_pipeline_desc(int msaa = 1) {
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dVert);
-    m.size_bytes = magicblocks::shaders::kOverlay2dVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dVS);
+    m.size_bytes = magicblocks::shaders::kOverlay2dVSSize;
+    m.entry_point = res::reflect::entry_point_name_for_symbol("kOverlay2dVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dFrag);
-    m.size_bytes = magicblocks::shaders::kOverlay2dFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dFS);
+    m.size_bytes = magicblocks::shaders::kOverlay2dFSSize;
+    m.entry_point = res::reflect::entry_point_name_for_symbol("kOverlay2dFS");
     d.stages.push_back(m);
   }
 
@@ -1230,7 +1575,23 @@ res::PipelineDesc overlay_pipeline_desc(int msaa = 1) {
   d.samples = static_cast<res::u32>(msaa > 1 ? msaa : 1);
   d.primitive = res::PrimitiveType::TriangleList;
   // push constant：只有 viewport_size (float2) = 8 字节
-  d.push_constant_bytes = 8;
+  // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
+  //
+  // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
+  // skyVS / fullscreenVS / l3SceneFS / overlay2dFS / strokeRibbonFS 等一批入口的
+  // push 块同时归零或变小。写死的 8 / 16 / 128 不会编译报错，校验层也不报
+  // （它只查范围是否越界，不查语义），只会在画面上静默错值。
+  // 反射拿不到就 fail-loud：那说明烘焙产物与源码不同步，不能猜个默认值继续跑。
+  {
+    auto push = res::reflect::max_push_constant_bytes(d.stages.data(),
+                                                     static_cast<res::u32>(d.stages.size()));
+    if (!push.ok()) {
+      std::fprintf(stderr, "[MB] 反射算不出 push constant 尺寸: %s\n",
+                   push.status().message.c_str());
+      std::abort();
+    }
+    d.push_constant_bytes = push.value();
+  }
   return d;
 }
 
@@ -1649,7 +2010,7 @@ int cmd_gizmo(const Args& args) {
     pc.normal_matrix[5] = 1.0f;
     pc.normal_matrix[10] = 1.0f;
     pc.normal_matrix[15] = 1.0f;
-    if (!cmd->push_constants(kStageVertex | kStageFragment, 0, sizeof(pc), &pc).ok()) {
+    if (!cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc).ok()) {
       std::fprintf(stderr, "push_constants(scene) 失败\n");
       return 1;
     }
@@ -1674,7 +2035,7 @@ int cmd_gizmo(const Args& args) {
   }
   {
     float vp_size[2] = {static_cast<float>(w), static_cast<float>(h)};
-    if (!cmd->push_constants(kStageVertex | kStageFragment, 0, sizeof(vp_size), vp_size).ok()) {
+    if (!cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(vp_size), vp_size).ok()) {
       std::fprintf(stderr, "push_constants(overlay) 失败\n");
       return 1;
     }
@@ -2069,7 +2430,7 @@ int cmd_sketch(const Args& args) {
   pc.normal_matrix[15] = 1.0f;
   constexpr dev::u32 kStageVertex = 0x1u;
   constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(kStageVertex | kStageFragment, 0, sizeof(pc), &pc); !s.ok()) {
+  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
     std::fprintf(stderr, "push_constants 失败: %s\n", s.message.c_str());
     return 1;
   }
@@ -2713,6 +3074,444 @@ int cmd_stack(const Args& args) {
   return 0;
 }
 
+// ---------------------------------------------------------------- blocks-sim
+
+// F-BL 主验收入口（design §9.3）：把一段**意图脚本**喂给真正的 BlockSession，
+// 逐步输出 doc_hash，最后出一张图。
+//
+// 为什么这个入口比 `blocks` 重要：
+//   `blocks` 只是"摆一排方块出图"，它证明了合批/材质/深度都对；
+//   但它**不证明交互**。而"点一下多一块、再点一次在上面叠、点空地落在屏幕
+//   射线的命中处"这些是 F-BL 的全部用户价值 —— 只有真跑状态机才能验。
+//
+// 脚本就是"用户操作"的文本表示，且**不读时钟、不读鼠标**：
+// 同一份脚本从空文档重跑，必须得到同一个 doc_hash 与逐字节相同的 PNG
+// （design §9.2 的"复现"判据）。
+//
+// 脚本语法（一行一个意图，# 起注释；`--` 后也是注释）：
+//   tap <px> <py>              # 选中 / 落块 / 叠放（Q-BL-10 语义）
+//   set-shape <cube|brick|cylinder|sphere|prism|trapezoid>
+//   set-color <r> <g> <b>      # 分量 0..1
+//   drag-begin <px> <py>       # 拖拽起手（gizmo 未接时必然进 DragFailed）
+//   drag-move <px> <py>
+//   drag-end
+//   delete                     # 删除选中
+//   undo / redo
+//   expect blocks <N>          # 断言块数
+//   expect selected <id>       # 断言选中块 id（0 = 未选中）
+//   expect doc_hash <16 hex>   # 断言文档指纹
+//   expect state <idle|selected|dragging|drag_failed>
+//
+// `expect` 让脚本**自带断言**：任一条不符即退出码非 0、且**不写 PNG**
+// （写出一张"看起来对"的图比不写更危险 —— 它会被当成通过）。
+
+namespace {
+
+std::string trim_copy(const std::string& s) {
+  std::size_t b = 0;
+  std::size_t e = s.size();
+  while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r')) ++b;
+  while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) --e;
+  return s.substr(b, e - b);
+}
+
+std::vector<std::string> split_ws(const std::string& s) {
+  std::vector<std::string> out;
+  std::size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    const std::size_t b = i;
+    while (i < s.size() && s[i] != ' ' && s[i] != '\t') ++i;
+    if (i > b) out.push_back(s.substr(b, i - b));
+  }
+  return out;
+}
+
+// 解析一行脚本。返回：0 = 成功，1 = 该行是空/注释（跳过），-1 = 语法错误。
+// 错误信息写进 `err`（带行号，由调用方拼）。
+struct ScriptLine {
+  enum class Op : std::uint8_t { Intent, Expect, Skip };
+  Op op = Op::Skip;
+  mbl::InputIntent intent;
+  // Expect 专用
+  std::string key;
+  std::string value;
+};
+
+bool parse_float_token(const std::string& t, float* out) {
+  return parse_float_strict(t, out);
+}
+
+int parse_script_line(const std::string& raw, ScriptLine* out, std::string* err) {
+  std::string s = raw;
+  const std::size_t hash = s.find('#');
+  if (hash != std::string::npos) s = s.substr(0, hash);
+  const std::size_t dashdash = s.find("--");
+  if (dashdash != std::string::npos) s = s.substr(0, dashdash);
+  s = trim_copy(s);
+  if (s.empty()) return 1;
+
+  const std::vector<std::string> tok = split_ws(s);
+  const std::string& cmd = tok[0];
+  using K = mbl::InputIntent::Kind;
+
+  auto need = [&](std::size_t n) {
+    if (tok.size() != n) {
+      *err = "参数个数不对: " + cmd;
+      return false;
+    }
+    return true;
+  };
+  auto f = [&](std::size_t idx, float* v) {
+    if (!parse_float_token(tok[idx], v)) {
+      *err = "不是有效数字: " + tok[idx];
+      return false;
+    }
+    return true;
+  };
+
+  if (cmd == "tap") {
+    if (!need(3)) return -1;
+    out->intent.kind = K::Tap;
+    if (!f(1, &out->intent.px) || !f(2, &out->intent.py)) return -1;
+    out->op = ScriptLine::Op::Intent;
+    return 0;
+  }
+  if (cmd == "drag-begin" || cmd == "drag-move") {
+    if (!need(3)) return -1;
+    out->intent.kind = (cmd == "drag-begin") ? K::DragBegin : K::DragMove;
+    if (!f(1, &out->intent.px) || !f(2, &out->intent.py)) return -1;
+    out->op = ScriptLine::Op::Intent;
+    return 0;
+  }
+  if (cmd == "drag-end") {
+    if (!need(1)) return -1;
+    out->intent.kind = K::DragEnd;
+    out->op = ScriptLine::Op::Intent;
+    return 0;
+  }
+  if (cmd == "delete") {
+    if (!need(1)) return -1;
+    out->intent.kind = K::DeleteSelected;
+    out->op = ScriptLine::Op::Intent;
+    return 0;
+  }
+  if (cmd == "undo" || cmd == "redo") {
+    if (!need(1)) return -1;
+    out->intent.kind = (cmd == "undo") ? K::Undo : K::Redo;
+    out->op = ScriptLine::Op::Intent;
+    return 0;
+  }
+  if (cmd == "set-shape") {
+    if (!need(2)) return -1;
+    bool known = false;
+    for (std::size_t k = 0; k < mbl::kBlockShapeCount; ++k) {
+      const auto sh = static_cast<mbl::BlockShape>(k);
+      if (tok[1] == mbl::block_shape_name(sh)) {
+        out->intent.shape = static_cast<std::uint8_t>(sh);
+        known = true;
+        break;
+      }
+    }
+    if (!known) {
+      *err = "未知外形: " + tok[1];
+      return -1;
+    }
+    out->intent.kind = K::SetShape;
+    out->op = ScriptLine::Op::Intent;
+    return 0;
+  }
+  if (cmd == "set-color") {
+    if (!need(4)) return -1;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (!f(1, &r) || !f(2, &g) || !f(3, &b)) return -1;
+    out->intent.kind = K::SetColor;
+    out->intent.color = {r, g, b, 1.0f};
+    out->op = ScriptLine::Op::Intent;
+    return 0;
+  }
+  if (cmd == "expect") {
+    if (!need(3)) return -1;
+    out->op = ScriptLine::Op::Expect;
+    out->key = tok[1];
+    out->value = tok[2];
+    return 0;
+  }
+
+  *err = "未知脚本指令: " + cmd;
+  return -1;
+}
+
+}  // namespace
+
+int cmd_blocks_sim(const Args& args) {
+  if (args.script.empty()) {
+    std::fprintf(stderr, "blocks-sim 需要 --script <intents.txt>\n");
+    return 2;
+  }
+  if (args.output.empty()) {
+    std::fprintf(stderr, "--output 必填\n");
+    return 2;
+  }
+
+  // ---- 读脚本（先整份读进来，语法错在开设备之前就报出来）----
+  std::vector<std::pair<int, ScriptLine>> program;  // (行号, 指令)
+  {
+    std::ifstream in(args.script);
+    if (!in) {
+      std::fprintf(stderr, "打不开脚本: %s\n", args.script.c_str());
+      return 2;
+    }
+    std::string line;
+    int lineno = 0;
+    bool bad = false;
+    while (std::getline(in, line)) {
+      ++lineno;
+      ScriptLine sl;
+      std::string err;
+      const int r = parse_script_line(line, &sl, &err);
+      if (r < 0) {
+        std::fprintf(stderr, "%s:%d: %s\n", args.script.c_str(), lineno, err.c_str());
+        bad = true;
+        continue;  // 继续读，好把所有语法错一次报全
+      }
+      if (r == 1) continue;  // 空行/注释
+      program.emplace_back(lineno, std::move(sl));
+    }
+    if (bad) return 2;
+  }
+
+  // ---- 文档 / 放置 / 相机 / 会话（全部与 `blocks` 同源）----
+  const int w = args.width;
+  const int h = args.height;
+
+  mbl::GridSpec grid;
+  grid.half_extent = 16;
+  mbl::BlockDocument doc(grid);
+  mbl::BlockPlacement placement(grid);
+
+  mbp::CameraDesc cd;
+  cd.kind = mbp::ProjectionKind::Perspective;
+  cd.fov_y_degrees = 50.0f;
+  cd.near_plane = 0.1f;
+  cd.far_plane = 200.0f;
+  cd.viewport.width = static_cast<mbp::u32>(w);
+  cd.viewport.height = static_cast<mbp::u32>(h);
+  auto camera_owned = mbp::create_camera();
+  if (!camera_owned) {
+    std::fprintf(stderr, "创建相机失败\n");
+    return 1;
+  }
+  if (auto s = camera_owned->set_desc(cd); !s.ok()) {
+    std::fprintf(stderr, "设置相机失败: %s\n", s.message.c_str());
+    return 1;
+  }
+  {
+    // 斜俯视：能同时看到地面网格与积木的顶面和侧面，
+    // 这样"叠放"与"贴面落块"在图上肉眼可辨。
+    mbp::CameraPose pose;
+    pose.position = {4.2f, 5.6f, 6.4f};
+    pose.target = {0.0f, 0.5f, 0.0f};
+    if (auto s = camera_owned->set_pose(pose); !s.ok()) {
+      std::fprintf(stderr, "设置相机位姿失败: %s\n", s.message.c_str());
+      return 1;
+    }
+  }
+
+  mbl::BlockSession session(&doc, &placement, camera_owned.get());
+
+  // ---- 逐条回放 ----
+  std::printf("[blocks-sim] 脚本 %s：%zu 条指令\n", args.script.c_str(), program.size());
+  std::size_t intents = 0;
+  std::size_t expects = 0;
+  bool failed = false;
+  for (const auto& [lineno, sl] : program) {
+    if (sl.op == ScriptLine::Op::Expect) {
+      ++expects;
+      bool ok = false;
+      std::string actual;
+      if (sl.key == "blocks") {
+        int want = 0;
+        if (!parse_int_strict(sl.value, &want)) {
+          std::fprintf(stderr, "%s:%d: expect blocks 的值不是整数: %s\n", args.script.c_str(),
+                       lineno, sl.value.c_str());
+          failed = true;
+          continue;
+        }
+        ok = (static_cast<long long>(doc.block_count()) == want);
+        actual = std::to_string(doc.block_count());
+      } else if (sl.key == "selected") {
+        std::uint64_t want = 0;
+        {
+          std::size_t used = 0;
+          try {
+            want = std::stoull(sl.value, &used);
+          } catch (...) {
+            used = 0;
+          }
+          if (used != sl.value.size()) {
+            std::fprintf(stderr, "%s:%d: expect selected 的值不是整数: %s\n", args.script.c_str(),
+                         lineno, sl.value.c_str());
+            failed = true;
+            continue;
+          }
+        }
+        const std::uint64_t got = session.has_selection() ? session.selected().value : 0u;
+        ok = (got == want);
+        actual = std::to_string(got);
+      } else if (sl.key == "doc_hash") {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%016llx",
+                      static_cast<unsigned long long>(session.doc_hash()));
+        actual = buf;
+        ok = (actual == sl.value);
+      } else if (sl.key == "state") {
+        actual = mbl::session_state_name(session.state());
+        ok = (actual == sl.value);
+      } else {
+        std::fprintf(stderr, "%s:%d: 未知的 expect 键: %s\n", args.script.c_str(), lineno,
+                     sl.key.c_str());
+        failed = true;
+        continue;
+      }
+      if (!ok) {
+        std::fprintf(stderr, "%s:%d: expect %s %s 不符，实际 %s\n", args.script.c_str(), lineno,
+                     sl.key.c_str(), sl.value.c_str(), actual.c_str());
+        failed = true;
+      }
+      std::printf("[blocks-sim] %4d  expect %s %s -> %s\n", lineno, sl.key.c_str(),
+                  sl.value.c_str(), ok ? "ok" : "FAIL");
+      continue;
+    }
+
+    // 意图
+    ++intents;
+    const mbl::IntentOutcome oc = session.on_intent(sl.intent);
+    if (!oc.ok()) {
+      // 会话把失败原因说清楚了；脚本不该假装成功（D8）。
+      std::fprintf(stderr, "%s:%d: 意图 %s 失败: %s\n", args.script.c_str(), lineno,
+                   mbl::input_intent_kind_name(sl.intent.kind), oc.error.c_str());
+      failed = true;
+    }
+    std::printf("[blocks-sim] %4d  %-12s blocks=%zu sel=%llu hash=%016llx%s\n", lineno,
+                mbl::input_intent_kind_name(sl.intent.kind), doc.block_count(),
+                static_cast<unsigned long long>(session.has_selection() ? session.selected().value
+                                                                       : 0u),
+                static_cast<unsigned long long>(session.doc_hash()),
+                oc.ok() ? "" : "  <FAIL>");
+  }
+
+  if (failed) {
+    // 断言或意图失败 → **不写 PNG**。写一张"看起来对"的图比不写更危险。
+    std::fprintf(stderr, "[blocks-sim] 脚本断言失败：%zu 条意图 / %zu 条断言，未写图片\n",
+                 intents, expects);
+    return 1;
+  }
+
+  // ---- 出图（与 blocks 同一条渲染路径）----
+  auto dev_r = dev::create_render_device(software_desc());
+  if (!dev_r.ok()) {
+    std::fprintf(stderr, "创建设备失败(code=%d): %s\n", static_cast<int>(dev_r.status().code),
+                 dev_r.message().c_str());
+    return 1;
+  }
+  dev::IRenderDevice* device = dev_r.value().get();
+  {
+    res::IMemoryAllocator* alloc = device->memory_allocator();
+    for (res::MemoryKind kind :
+         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+      if (auto s = alloc->reserve_pages(kind, 4); !s.ok()) {
+        std::fprintf(stderr, "预取内存页失败: %s\n", s.message.c_str());
+        return 1;
+      }
+    }
+  }
+
+  dev::TargetDesc td;
+  td.kind = dev::TargetDesc::Kind::Offscreen;
+  td.extent = {static_cast<dev::u32>(w), static_cast<dev::u32>(h)};
+  td.with_depth = true;
+  if (!apply_msaa(*device, args.msaa, &td)) return 2;
+  auto tgt_r = device->create_offscreen_target(td);
+  if (!tgt_r.ok()) {
+    std::fprintf(stderr, "创建离屏目标失败: %s\n", tgt_r.message().c_str());
+    return 1;
+  }
+  dev::IRenderTarget* target = tgt_r.value().get();
+
+  mbl::BlockMeshSet meshes;
+  if (auto s = mbl::build_block_meshes(mbl::default_mesh_options(), &meshes); !s.ok()) {
+    std::fprintf(stderr, "构建积木网格失败: %s\n", s.message.c_str());
+    return 1;
+  }
+  auto renderer = mbl::create_block_renderer();
+  if (!renderer) {
+    std::fprintf(stderr, "创建积木渲染器失败\n");
+    return 1;
+  }
+  // 第三个参数是 **MSAA 采样数**，必须与离屏目标的 samples 一致 ——
+  // 传错(比如写死 2)会和目标不匹配，SwiftShader 直接拒绝该采样数，
+  // 表现是 fence 超时而不是一条清楚的报错。
+  if (auto s = renderer->create(device, &meshes, static_cast<std::uint32_t>(args.msaa));
+      !s.ok()) {
+    std::fprintf(stderr, "初始化积木渲染器失败: %s\n", s.message.c_str());
+    return 1;
+  }
+
+  mbl::BlockFrameDesc fd;
+  fd.doc = &doc;
+  const mbp::Mat4& vpm = camera_owned->view_proj_matrix();
+  std::memcpy(fd.view_proj, &vpm.m[0], sizeof(fd.view_proj));
+  fd.width = static_cast<std::uint32_t>(w);
+  fd.height = static_cast<std::uint32_t>(h);
+  // 网格指示缺省开（BL-7 需求原文点名"带网格指示"）。
+  fd.draw_grid_plane = true;
+  fd.selected = session.has_selection() ? session.selected() : mbl::BlockId{};
+
+  auto cmd_r = device->create_command_list();
+  if (!cmd_r.ok()) {
+    std::fprintf(stderr, "创建命令列表失败: %s\n", cmd_r.message().c_str());
+    return 1;
+  }
+  res::ICommandList* cmd = cmd_r.value().get();
+  if (auto s = renderer->record_frame(*cmd, target, fd); !s.ok()) {
+    std::fprintf(stderr, "录制失败: %s\n", s.message.c_str());
+    return 1;
+  }
+  if (auto s = device->submit_command_list(*cmd); !s.ok()) {
+    std::fprintf(stderr, "提交失败: %s\n", s.message.c_str());
+    return 1;
+  }
+  // 本帧统计在下面 st 处读取，**不要**在这里 reset ——
+  // 顺序反了就会打出 "draw 0"，那个数字看着像"什么都没画"，
+  // 实际只是读到了一个刚被清零的结构体（这个 bug 真出现过）。
+
+  std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4u, 0);
+  if (auto s = target->readback_rgba8(rgba.data(), rgba.size()); !s.ok()) {
+    std::fprintf(stderr, "读回失败: %s\n", s.message.c_str());
+    return 1;
+  }
+  magicblocks::ImageRgba8 img;
+  img.width = static_cast<std::uint32_t>(w);
+  img.height = static_cast<std::uint32_t>(h);
+  img.pixels = std::move(rgba);
+  std::string err;
+  if (!magicblocks::write_png_rgba8(args.output, img, &err)) {
+    std::fprintf(stderr, "写 PNG 失败: %s\n", err.c_str());
+    return 1;
+  }
+
+  const mbl::BlockRenderStats st = renderer->stats();
+  std::printf(
+      "[blocks-sim] 完成：块 %zu 选中 %llu | 状态 %s | draw %u 管线切换 %u | hash %016llx\n",
+      doc.block_count(),
+      static_cast<unsigned long long>(session.has_selection() ? session.selected().value : 0u),
+      mbl::session_state_name(session.state()), st.draw_calls, st.pipeline_binds,
+      static_cast<unsigned long long>(session.doc_hash()));
+  std::printf("[blocks-sim] 已写出 %s (%dx%d)\n", args.output.c_str(), w, h);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2729,6 +3528,7 @@ int main(int argc, char** argv) {
 
   if (args.cmd == "paint") return cmd_paint(args);
   if (args.cmd == "blocks") return cmd_blocks(args);
+  if (args.cmd == "blocks-sim") return cmd_blocks_sim(args);
   if (args.cmd == "gizmo") return cmd_gizmo(args);
   if (args.cmd == "sketch") return cmd_sketch(args);
   if (args.cmd == "stack") return cmd_stack(args);

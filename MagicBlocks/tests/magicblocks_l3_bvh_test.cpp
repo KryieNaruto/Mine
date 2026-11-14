@@ -25,6 +25,98 @@
 
 namespace mbp = magicblocks::primitives;
 
+// ------------------------------------------------------------------
+// GAP-P1 回归夹具:一个**真会算三角形法线**的窄相位。
+//
+// 为什么必须自带窄相位:`pick_scene` 的契约是"没有窄相位就没有法线",
+// 它绝不自己编一个。所以验证"真法线有没有被带出来"必须提供一个
+// 真会算的窄相位 —— 这样断言测的是 picker 的**传递**行为。
+//
+// 夹具几何:每个实体是一个轴对齐立方体(6 个面 = 12 个三角形),
+// 三角面固定为 (0,1,2)... 顺序,法线按顶点叉积算。
+namespace {
+
+struct TriMesh {
+  mbp::Vec3 v[8];
+  static constexpr std::uint32_t kIdx[36] = {
+      0, 2, 1, 0, 3, 2,  // -Z
+      4, 5, 6, 4, 6, 7,  // +Z
+      0, 1, 5, 0, 5, 4,  // -Y
+      3, 7, 6, 3, 6, 2,  // +Y
+      0, 4, 7, 0, 7, 3,  // -X
+      1, 2, 6, 1, 6, 5,  // +X
+  };
+};
+
+TriMesh cube_mesh(const mbp::Box& b) {
+  TriMesh m;
+  m.v[0] = {b.min.x, b.min.y, b.min.z};
+  m.v[1] = {b.max.x, b.min.y, b.min.z};
+  m.v[2] = {b.max.x, b.max.y, b.min.z};
+  m.v[3] = {b.min.x, b.max.y, b.min.z};
+  m.v[4] = {b.min.x, b.min.y, b.max.z};
+  m.v[5] = {b.max.x, b.min.y, b.max.z};
+  m.v[6] = {b.max.x, b.max.y, b.max.z};
+  m.v[7] = {b.min.x, b.max.y, b.max.z};
+  return m;
+}
+
+// 实体 → 网格。用固定大小的表,避免在回调里分配(回调是纯函数)。
+struct MeshTable {
+  static constexpr int kMax = 32;
+  TriMesh meshes[kMax];
+  int count = 0;
+};
+
+// 全局表:窄相位是函数指针,没有 user data 位,所以夹具状态走这个静态表。
+// 测试都是单线程跑的,不构成并发风险。
+MeshTable* g_table = nullptr;
+
+bool cube_narrow(std::uint32_t entity, const mbp::Ray& ray, mbp::PickNarrow* out) {
+  if (g_table == nullptr || out == nullptr) return false;
+  const int slot = static_cast<int>(entity % MeshTable::kMax);
+  const TriMesh& m = g_table->meshes[slot];
+
+  float best = 1e30f;
+  mbp::Vec3 best_n{};
+  std::uint32_t best_tri = mbp::kNoTriangle;
+
+  for (std::uint32_t t = 0; t < 12; ++t) {
+    const mbp::Vec3& a = m.v[TriMesh::kIdx[t * 3 + 0]];
+    const mbp::Vec3& b = m.v[TriMesh::kIdx[t * 3 + 1]];
+    const mbp::Vec3& c = m.v[TriMesh::kIdx[t * 3 + 2]];
+    const mbp::Vec3 e1 = b - a;
+    const mbp::Vec3 e2 = c - a;
+    const mbp::Vec3 p = mbp::cross(ray.direction, e2);
+    const float det = mbp::dot(e1, p);
+    if (std::fabs(det) < 1e-8f) continue;
+    const float inv = 1.0f / det;
+    const mbp::Vec3 tv = ray.origin - a;
+    const float u = mbp::dot(tv, p) * inv;
+    if (u < -1e-6f || u > 1.0f + 1e-6f) continue;
+    const mbp::Vec3 q = mbp::cross(tv, e1);
+    const float vv = mbp::dot(ray.direction, q) * inv;
+    if (vv < -1e-6f || u + vv > 1.0f + 1e-6f) continue;
+    const float tt = mbp::dot(e2, q) * inv;
+    if (tt < 0.0f || tt >= best) continue;
+    best = tt;
+    best_tri = t;
+    mbp::Vec3 n = mbp::cross(e1, e2);
+    best_n = mbp::normalize(n);
+    // 法线朝向射线来向,与 picker 的约定一致。
+    if (mbp::dot(best_n, ray.direction) > 0.0f) best_n = best_n * -1.0f;
+  }
+
+  if (best_tri == mbp::kNoTriangle) return false;
+  out->t = best;
+  out->normal = best_n;
+  out->triangle = best_tri;
+  out->has_normal = true;
+  return true;
+}
+
+}  // namespace
+
 namespace {
 
 constexpr int kWidth = 200;
@@ -327,3 +419,195 @@ TEST(PickerBvh, LargeSceneSweepIsStableAcrossRepeatedPicks) {
     }
   }
 }
+
+// ------------------------------------------------------------------
+// GAP-P1：`pick_scene` 曾经在两条路径里各硬编码一个 `normal = (0,0,1)`。
+//
+// 为什么这两条必须是**成对**的、而且断言字段逐一相同:
+//   - 只测 BVH 路径 → 8 个以内的小场景仍然拿到假法线(反而更难发现);
+//   - 只测线性路径 → 大场景的 BVH 漏改无人察觉;
+//   - 各自"看起来对" 不等于一致 —— 所以第二条的判据写成
+//     "与 `SceneHitReportsRealNormal` 逐字段相同",而不是各看各的。
+//
+// 这两条测试的存在意义是:F-BL 的"点击落到哪一格"完全依赖
+// `hit.normal` 决定往哪个方向找空位。法线错了,积木就往错的方向长,
+// 而且不崩不报错 —— 只表现为"用户觉得有点怪"。
+namespace {
+
+// 一次命中,把关心的字段都拎出来,便于两条用例逐字段比对。
+struct NormalProbe {
+  bool hit = false;
+  std::uint32_t entity = 0;
+  float distance = -1.0f;
+  mbp::Vec3 point{};
+  mbp::Vec3 normal{};
+  bool normal_known = false;
+  std::uint32_t triangle = mbp::kNoTriangle;
+};
+
+NormalProbe probe_with(mbp::IPicker& picker, const mbp::ICamera& cam, float px, float py) {
+  mbp::PickHit hit;
+  NormalProbe r;
+  if (!picker.pick_scene(cam, px, py, &hit, &cube_narrow)) return r;
+  r.hit = true;
+  r.entity = hit.entity;
+  r.distance = hit.distance;
+  r.point = hit.point;
+  r.normal = hit.normal;
+  r.normal_known = hit.normal_known;
+  r.triangle = hit.triangle;
+  return r;
+}
+
+// 一条从 +Y 竖直向下、从 +X 水平射入的射线,打到同一个立方体上。
+// 立方体固定放在原点,边长 2(半边长 1)。
+constexpr float kProbeHalf = 1.0f;
+
+}  // namespace
+
+TEST(PickerBvh, SceneHitReportsRealNormal) {
+  // 16 个 AABB → 超过 kBvhThreshold(8) → 走 pick_bvh。
+  // 16 个实体里只有 0 号是"真网格"(在原点),其余都摆在远处当陪衬,
+  // 免得它们抢走最近的命中。
+  Scene s;
+  MeshTable table;
+  for (int i = 0; i < 16; ++i) {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    if (i > 0) {
+      x = 6.0f + static_cast<float>(i) * 2.0f;  // 陪衬全部移到 +X 侧远处
+      y = 0.0f;
+      z = 0.0f;
+    }
+    const mbp::Box b = mbp::Box{mbp::Vec3{x - kProbeHalf, y - kProbeHalf, z - kProbeHalf},
+                                mbp::Vec3{x + kProbeHalf, y + kProbeHalf, z + kProbeHalf}, false};
+    s.boxes.push_back(b);
+    s.entities.push_back(static_cast<std::uint32_t>(i));
+    table.meshes[i % MeshTable::kMax] = cube_mesh(b);
+  }
+  table.count = 16;
+  g_table = &table;
+
+  auto p = picker_with(s);
+  auto cam = make_camera(14.0f, 160, 120);
+  ASSERT_GT(s.boxes.size(), 8u) << "必须跨过 BVH 阈值,否则测不到 BVH 路径";
+
+  // 1) 向下打立方体顶面 → 法线必须是 (0, 1, 0)。
+  //    屏幕正中心对着原点(相机 position (0,14,0)、target 原点)。
+  const NormalProbe top = probe_with(*p, *cam, 80.0f, 60.0f);
+  ASSERT_TRUE(top.hit) << "正中心应命中原点立方体;若未命中,场景布局需调整";
+  EXPECT_TRUE(top.normal_known) << "BVH 路径必须带出真法线,不能留占位值";
+  EXPECT_NEAR(top.normal.x, 0.0f, 1e-4f) << "顶面法线不该有 X 分量";
+  EXPECT_NEAR(top.normal.y, 1.0f, 1e-4f) << "顶面法线必须是 +Y —— 旧实现给的是 (0,0,1)";
+  EXPECT_NEAR(top.normal.z, 0.0f, 1e-4f) << "顶面法线不该有 Z 分量";
+  EXPECT_NE(top.triangle, mbp::kNoTriangle) << "窄相位命中了具体三角形,索引必须带出来";
+
+  // 2) 从 +X 水平打立方体的 X 面 → 法线必须是 (1, 0, 0)。
+  auto side_cam = mbp::create_camera();
+  {
+    mbp::CameraDesc d;
+    d.kind = mbp::ProjectionKind::Perspective;
+    d.fov_y_degrees = 50.0f;
+    d.near_plane = 0.1f;
+    d.far_plane = 200.0f;
+    d.viewport.width = 160;
+    d.viewport.height = 120;
+    ASSERT_TRUE(side_cam->set_desc(d).ok());
+    mbp::CameraPose pose;
+    pose.position = {14.0f, 0.0f, 0.0f};
+    pose.target = {0.0f, 0.0f, 0.0f};
+    pose.up = {0.0f, 1.0f, 0.0f};
+    ASSERT_TRUE(side_cam->set_pose(pose).ok());
+  }
+  const NormalProbe side = probe_with(*p, *side_cam, 80.0f, 60.0f);
+  ASSERT_TRUE(side.hit) << "+X 方向应命中原点立方体";
+  EXPECT_TRUE(side.normal_known);
+  EXPECT_NEAR(side.normal.x, 1.0f, 1e-4f) << "X 面法线必须是 +X";
+  EXPECT_NEAR(side.normal.y, 0.0f, 1e-4f);
+  EXPECT_NEAR(side.normal.z, 0.0f, 1e-4f);
+
+  g_table = nullptr;
+}
+
+TEST(PickerBvh, LinearPathReportsRealNormal) {
+  // 3 个 AABB → 线性扫描路径。判据是"与 SceneHitReportsRealNormal 逐字段相同"。
+  // 逐字段相同比"各自看起来对"强得多:任何一条路径漏改都会红。
+  Scene s;
+  MeshTable table;
+  for (int i = 0; i < 3; ++i) {
+    float x = 0.0f;
+    if (i > 0) x = 6.0f + static_cast<float>(i) * 2.0f;
+    const mbp::Box b = mbp::Box{mbp::Vec3{x - kProbeHalf, -kProbeHalf, -kProbeHalf},
+                                mbp::Vec3{x + kProbeHalf, kProbeHalf, kProbeHalf}, false};
+    s.boxes.push_back(b);
+    s.entities.push_back(static_cast<std::uint32_t>(i));
+    table.meshes[i % MeshTable::kMax] = cube_mesh(b);
+  }
+  table.count = 3;
+  g_table = &table;
+
+  auto p = picker_with(s);
+  ASSERT_LE(s.boxes.size(), 8u) << "必须走线性路径,否则与上一条用例重复";
+
+  auto cam = make_camera(14.0f, 160, 120);
+  const NormalProbe top = probe_with(*p, *cam, 80.0f, 60.0f);
+  ASSERT_TRUE(top.hit) << "正中心应命中原点立方体";
+
+  // 与 BVH 用例的顶面断言逐字段对齐。
+  EXPECT_TRUE(top.normal_known);
+  EXPECT_NEAR(top.normal.x, 0.0f, 1e-4f);
+  EXPECT_NEAR(top.normal.y, 1.0f, 1e-4f) << "线性路径同样必须给真法线";
+  EXPECT_NEAR(top.normal.z, 0.0f, 1e-4f);
+  EXPECT_NE(top.triangle, mbp::kNoTriangle);
+
+  // X 面同样比对。
+  auto side_cam = mbp::create_camera();
+  {
+    mbp::CameraDesc d;
+    d.kind = mbp::ProjectionKind::Perspective;
+    d.fov_y_degrees = 50.0f;
+    d.near_plane = 0.1f;
+    d.far_plane = 200.0f;
+    d.viewport.width = 160;
+    d.viewport.height = 120;
+    ASSERT_TRUE(side_cam->set_desc(d).ok());
+    mbp::CameraPose pose;
+    pose.position = {14.0f, 0.0f, 0.0f};
+    pose.target = {0.0f, 0.0f, 0.0f};
+    pose.up = {0.0f, 1.0f, 0.0f};
+    ASSERT_TRUE(side_cam->set_pose(pose).ok());
+  }
+  const NormalProbe side = probe_with(*p, *side_cam, 80.0f, 60.0f);
+  ASSERT_TRUE(side.hit);
+  EXPECT_TRUE(side.normal_known);
+  EXPECT_NEAR(side.normal.x, 1.0f, 1e-4f);
+  EXPECT_NEAR(side.normal.y, 0.0f, 1e-4f);
+  EXPECT_NEAR(side.normal.z, 0.0f, 1e-4f);
+
+  g_table = nullptr;
+}
+
+TEST(PickerBvh, NoNarrowPhaseMeansNormalIsMarkedUnknown) {
+  // 没有窄相位 = picker 不认识网格格式 = 法线**未知**。
+  // 旧实现在这种情况下写 (0,0,1) 假装知道;现在必须显式标 normal_known=false,
+  // 让上层知道自己不能拿它去做放置决策(D8:不静默降级)。
+  Scene s = make_grid_scene(3);
+  auto cam = make_camera(14.0f, 120, 80);
+  auto p = picker_with(s);
+
+  mbp::PickHit hit;
+  bool any = false;
+  for (int py = 0; py < 80 && !any; ++py) {
+    for (int px = 0; px < 120; ++px) {
+      if (p->pick_scene(*cam, static_cast<float>(px), static_cast<float>(py), &hit)) {
+        any = true;
+        break;
+      }
+    }
+  }
+  ASSERT_TRUE(any);
+  EXPECT_FALSE(hit.normal_known) << "没有窄相位时必须显式标法线未知";
+  EXPECT_EQ(hit.triangle, mbp::kNoTriangle);
+}
+

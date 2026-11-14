@@ -1,0 +1,915 @@
+Running main() from D:\workspace\myspace\Mine\third_party\_src\clipper2-Clipper2_2.0.1\CPP\Tests\googletest\googletest\src\gtest_main.cc
+Device.
+  CreateAndDestroy
+  ValidationCountsAreMeasured
+  ValidationOffMeansNoMessages
+  CapsAreComplete
+  CapsBudgetSourceMatchesExtension
+  CapsValuesAreConsistent
+  UnsupportedBackendFails
+  RequestUnsupportedFails
+  RefusesPhysicalGpu
+Errors.
+  SupportedBackendSucceeds
+Target.
+  OffscreenReadbackIsRgba8
+  WindowAndOffscreenSameInterface
+FrameSync.
+  InFlightCountFromDesc
+  SlotReuseAfterSignal
+  RunsFifteenFrames
+Input.
+  StreamRoundTrip
+  TimestampIsPreserved
+Lifecycle.
+  SurfaceChangedRebuilds
+Swapchain.
+  HeadlessReportsUnsupported
+  HiddenWindowCreate
+  RebuildOnResize
+  DestroyThenRecreate
+  AndroidTuCompiles
+Offscreen.
+  RendersDeterministicPixels
+  MatchesGoldenSingleBaseline
+  FrameIndexChangesOutput
+Allocator.
+  AllocatesFromSamePageWithDistinctOffsets
+  ValidateAcceptsImagePages
+  FreeKeepsPageAndMergesNeighbours
+  SteadyStateFramesHaveZeroVmaCalls
+  IdlePageEvictedAfterIdleFrames
+  PageNotEvictedWhileInFlight
+  OverBudgetFailsWithDetailedMessage
+  DeviceTeardownLeavesConsistentState
+Handle.
+  PackRoundTripAndRejectsMisalignment
+Buffer.
+  HandleIsOffsetIntoAllocatorPage
+  StagingBufferRoundTripsThroughCpu
+Texture.
+  CreateUploadAndReadbackRoundTrip
+  RejectsInvalidDescAndDepthReadback
+Sampler.
+  CreatesValidAndRejectsInvalidFilter
+Pipeline.
+  CreateGraphicsPipeline
+  RejectsEmptyStages
+  DepthStateDefaultsAndConstWrite
+  UsesPushConstantsOnly
+  PolygonModeIsAlwaysFill
+Command.
+  RecordsAllOps
+  RejectsInvalidRecordingOrder
+Upload.
+  StagingGoesThroughAllocator
+  DevicePageUploadReturnsStagingSlots
+PipelineSampledTexture.
+  DefaultSlotCountKeepsZeroDescriptorSets
+  OneSlotCreatesExactlyOneDescriptorSet
+  RejectsOutOfRangeSlot
+  RecordsIntoCommandStream
+DrawIndexed.
+  FirstInstanceSurvivesIntoCommandStream
+  FirstInstanceMatchesDrawInstanced
+  FirstInstanceDoesNotLeakIntoVertexOffset
+SyncModel.
+  BufferLifecycleAcrossFrameRing
+  UiAndSdkChannelsStayIndependent
+SyncCore.
+  FrameRingAdvancesPerSubmit
+  AllocatorFrameBoundaryIsActuallyDriven
+DescriptorSlots.
+  EmptyTableIsValid
+  PbrIblTableIsValid
+  DuplicateBindingRejected
+  BindingAboveLimitRejected
+  ZeroStageMaskRejected
+  IllegalKindRejected
+  FindIsByBindingNotIndex
+  SlotEqualityComparesAllThreeFields
+  FindInSetDistinguishesSameBindingAcrossSets
+  LegacyFindAssertsWhenTableHasNonZeroSet
+  ValidateAllowsSameBindingNumberInDifferentSets
+  PipelineDescCountsBothModels
+  PipelineValidateRejectsBothModelsAtOnce
+  PipelineValidateRejectsBadTable
+  PipelineValidateAcceptsNamedTable
+  SoftPipelineExposesDeclaredCount
+  NamedTableCreatesOneDescriptorSetOnDevice
+  NamedBindSucceedsOnDevice
+  LegacyPathUnchangedOnDevice
+  BothModelsAtOnceIsRejectedOnDevice
+ShaderReflection.
+  EntryCountMatchesShaderSourceCount
+  EveryEntryIsFindableByName
+  UnknownEntryFailsLoud
+  MeshVertexOffsetsMatchCpuStruct
+  InstanceAttribsStreamMatchesCpuStruct
+  InstanceStreamValidatorRejectsWrongOffsets
+  CubeVertexLayoutIsDifferentFromMeshVertex
+  VertexLocationsAreUniqueAcrossStreams
+  MakeVertexLayoutProducesUsablePipelineLayout
+  IndexStreamsReplaceEmptyLayout
+  DescriptorTableMirrorsShaderDeclarations
+  DescriptorSlotsExpandArraysForL1
+  VertexStageTextureBindingIsNotMissed
+  UiOverlayHasStorageBufferBinding
+  PushConstantsAreReflected
+  PbrPushConstantSizeMatchesPipelineContract
+  ZeroDescriptorShadersProduceEmptySlots
+  ValidatorAcceptsCorrectStruct
+  ValidatorRejectsStrideMismatch
+  ValidatorRejectsPureStrideMismatch
+  ValidatorRejectsWrongFieldOrder
+  ValidatorErrorNamesTheOffendingField
+  ValidatorRejectsErrorForUnknownEntry
+  FormatMappingCoversUsedFormats
+  UnknownFormatFailsLoud
+  FingerprintIsStableAndNonZero
+  EveryEmbeddedShaderSymbolIsActuallyEmbedded
+  EmbeddedSpirvHasValidMagic
+ReflectionReconcile.
+  GeneratedHeaderHasTwentyFourEntries
+  EveryGeneratedSymbolIsUnique
+  L1TableCoversEveryGeneratedEntry
+  VertexLocationsMatchEmbeddedSpirv
+  InstanceStreamStartsWhereSpirvSaysNotWhereSourceSays
+  VertexStreamStridesCoverTheirAttributes
+  DescriptorNamesEndWithSpirvParamName
+  DescriptorNamesAreUniquePerEntry
+  DescriptorBindingsAreUniquePerSet
+  PrefilteredCubeArrayIsNotExpanded
+  PushConstantsMatchL1Table
+  PushFieldOffsetsFitInsideBlock
+  FormatConstantsAgreeWithGeneratedHeader
+  DescriptorTypeConstantsAgreeWithGeneratedHeader
+ui_Router.
+  HomeScreenThenPushPop
+  UnknownFeatureFails
+  SwitchBetweenFeaturesExitsOldFirst
+  ExitSavesStateAndReenterRestores
+  StateBlobRoundTrip
+ui_Input.
+  HudBeatsToolAndCamera
+  ToolBeatsCameraWhenActive
+  CameraLastResort
+  UnclaimedPointerCountsAsDropped
+  GesturesAreRecognizedOnce
+  PinchIsRecognized
+  EveryRoutedPointerIsCounted
+  OwnerDoesNotJumpMidGesture
+  SidebarPanelConsumesClickSoNoLeakToCamera
+  OverlongListScrollAreaAlsoConsumed
+ui_Hud.
+  MinimalControlSetIsBuiltAndLaidOut
+  PanelConsumesClicksSoNoLeakToCamera
+  ButtonClickFiresOnce
+  SliderValueFollowsPointer
+  DrawIsDeterministic
+ui_Sidebar.
+  BuildsTwoPanelsLeftAndRight
+  ItemsStackVerticallyInsideTheirPanel
+  SelectionIsSingleAcrossList
+  OverlongListScrollsWithoutDrawingOutside
+  ScrollHintDisappearsWhenEverythingFits
+  InvisibleItemsAreNotClickable
+  EmptyListStillDrawsPanelAndDoesNotCrash
+  ItemClickReportsListIndexNotControlId
+  DrawIsDeterministicAndStaysInBounds
+ui_SidebarRoute.
+  RightItemPushesStubAndBackReturns
+  UnboundItemOnlyHighlights
+  SurfaceChangedRebuildsSidebarWithoutLosingRoutes
+ui_Perf.
+  SingleSubmitAndZeroAllocAreEnforced
+  DegradesByExplicitTierWithHysteresis
+  UiDrawCallAndVertexCapsAreChecked
+  InputLatencyTargetIsEnforced
+  PanelTextIsStableAscii
+ui_SceneFrame.
+  OneFrameOneSubmitOnePresent
+  RunsSixtyFramesWithoutDebt
+  InactiveSkipsWithoutConsumingFrame
+  AcquireFailureIsReportedNotRetried
+  FailureStopsBeforeSubmitAndPresent
+  InputLatencyTracked
+  SubmitFailureSurfaces
+  PresentFailureSurfaces
+  NoSinkSkips
+  LifecyclePauseAndResume
+  BindSampledTextureCountsAsCommand
+ui_UiApp.
+  InitFailsExplicitlyWithoutSink
+  OffscreenModeRunsFrames
+  HudBackButtonRoutesThroughRouter
+  PauseStopsPresentResumeRestores
+  SurfaceChangedRelayoutsHud
+ui_Offscreen.
+  RendersDeterministicFrame
+  MatchesGolden
+  OffscreenPathIsTheOnlyReader
+Scene.
+  AddRemoveAndQueryNodes
+  TransformComposesWithParent
+  VisibilityPropagatesToDescendants
+  ReparentRejectsCycles
+  SnapshotRestoreRoundTrip
+  ChangesAccumulateAndClear
+SubmitQueue.
+  OpaqueSortedByMaterialThenDepth
+  TransparentSortedBackToFront
+  OpaqueBeforeTransparent
+  SortIsDeterministicAcrossInsertionOrder
+  SortedReflectsLastSortAndClearResets
+RenderGraph.
+  ValidateAcceptsExternalOutputChain
+  ValidateRejectsForwardReference
+  ValidateRejectsSelfReference
+  PassOutputResolvesThroughProducerTarget
+  AnalyzeEmptyGraphIsTriviallyAcyclic
+  AnalyzeRecordsReadAfterWriteEdge
+  AnalyzeCullsPassChainThatFeedsNothingExternal
+  AnalyzeKeepsChainWhoseTailIsBackbuffer
+  AnalyzeDetectsCycleAndReportsIt
+  AnalyzeIsDeterministicAcrossRuns
+  DumpGraphvizEmitsWellFormedDot
+  DumpGraphvizHandlesEmptyGraph
+Stream.
+  CommandOpCountIsEleven
+  BinaryRoundTripPreservesHash
+  DecodeRejectsBadMagic
+  DecodeRejectsUnsupportedVersion
+  DecodeRejectsTruncatedBuffer
+  DecodeRejectsCorruptedPayload
+  HashChangesForEveryFieldMutation
+  HashIsStableAcrossRuns
+  JsonRoundTripMatchesBinary
+  JsonRejectsMalformedInput
+Recorder.
+  StateMachineEnforcesOrder
+  RecordsAllElevenCommandTypes
+  L1RejectionVoidsWholeFrame
+  CaptureRequiresNoSubmitAndResetsState
+  ReplayRejectsMissingPipelineHash
+  ReplayReproducesSameCommandCount
+  ReproduceUsesRebuiltScene
+  ReproduceDetectsDivergence
+  PipelineTableMissListsRegisteredHashes
+FeatureRegistry.
+  AddRemoveKeepsRegistrationOrder
+  RecordLayerOnlyCallsMatchingLayer
+  RecordLayerPropagatesFeatureFailure
+L2Golden.
+  MatchesL2Baseline
+Camera.
+  PerspectiveScreenCenterRayIsForward
+  PixelYDownMapsToWorldUp
+  PixelXRightMapsToCameraRight
+  ScreenToRayMatchesWorldToScreen
+  OrthographicScreenToRayMatchesWorldToScreen
+  OrthographicRaysAreParallel
+  WorldSizePerPixelScalesWithDistance
+  OrthographicWorldSizePerPixelIsConstant
+  OrbitKeepsTargetAndDistance
+  OrbitClampsPitch
+  PanKeepsDistance
+  ZoomChangesDistanceKeepsTarget
+  OrthographicZoomChangesOrthoHeight
+  FocusOnFramesSphere
+  RejectsInvalidDesc
+  ReverseZRequiresCaps
+  RejectsDegeneratePose
+  MatrixRebuiltOnceUntilDirty
+  InverseViewProjIsCorrect
+  SnapshotRoundTrip
+  PointBehindCameraReturnsFalse
+Math.
+  LookAtPutsTargetOnNegativeZ
+  PerspectiveKeepsYUp
+  PerspectiveZRangeIsZeroToOne
+  MatrixInverseRoundTrip
+  QuaternionRotationMatchesAxisRotation
+  TrsComposesInOrder
+Intersect.
+  RayBoxHitsFromOutside
+  RayBoxMissesWhenParallelAndOutside
+  RayBoxFromInside
+  RayTriangleIsDoubleSided
+  RayTriangleMissesOutside
+  RayPlaneBasic
+  DistancePointSegmentClampsEnds
+Material.
+  InternDedupsSameDesc
+  DifferentParamsGetDifferentSlots
+  HashTreatsMinusZeroEqual
+  AlphaBlendIsDistinctShaderKey
+  SameShaderSamePipelineKey
+  DifferentShaderDifferentPipelineKey
+  DifferentRasterDifferentPipelineKey
+  SnapshotRoundTrip
+  RestoreRejectsPrefixMismatch
+ShaderLibrary.
+  RegistersTemplatesAndRejectsDuplicates
+  RejectsTemplateWithoutSpirv
+  RejectsUnregisteredKey
+  NoDeviceCannotCreatePipeline
+  NameHashIsStable
+Pool.
+  FrameStatsAccumulatesAndSnapshots
+  FrameBudgetConstantsMatchSpec
+  FrameArenaAllocRespectsAlignment
+  FrameArenaZeroAndBadAlignRejected
+  FrameArenaResetIsO1
+  FrameArenaNoGrowthInHotPath
+  FrameArenaTypedArrayHelper
+  ObjectPoolReusesSlots
+  ObjectPoolReserveAvoidsHotPathGrowth
+  ObjectPoolNoGrowthWhenDisallowed
+  ObjectPoolDestructorRunsOnRelease
+  BatchPoolSteadyStateZeroAlloc
+  BatchPoolAlignmentAndLayout
+  BatchPoolRejectsOversizeWhenGrowthDisallowed
+  BatchPoolSlotDataIsWritableAndPersists
+Renderer.
+  BatchesByShaderMaterialMesh
+  DifferentKeysProduceSeparateBatches
+  TransparentSortsAfterOpaque
+  StableSortTieBreak
+  InvisibleRequestsAreSkipped
+  MeetsDrawcallAndSwitchBudget
+  OrderHashIsDeterministicAcrossSubmissionOrder
+  SteadyStateNoHeapGrowth
+  FrameStatsReceivesBudgetCounters
+World.
+  RegisterComponentRejectsBadInput
+  RegisterRejectedAfterSpawn
+  SpawnDespawnStableGen
+  DespawnInvalidatesHandle
+  AddComponentMigrates
+  MigrateAfterSwapRemoveKeepsRowsConsistent
+  ViewOnlyVisitedArchetypes
+  ComponentAccessIsO1
+  VersionBumpsOnChange
+  SnapshotRoundTrip
+  SnapshotRestoreIsAllOrNothing
+  SnapshotRestoredHandlesDoNotAliasLive
+  BuildDrawRequestsIntegration
+  BuildDrawRequestsSkipsNoMeshAndInvisible
+  TransformToMatrixMatchesComponents
+  TransformMatrixRespectsCapacity
+Mesh.
+  VertexLayoutHasLocationsZeroToThree
+  CubeTopologyIsClosed
+  CubeBoundsAreUnit
+  CubeTriangleWindingMatchesNormals
+  BoxFacesMaskSelectsSubset
+  QuadIsFourVertsSixIndices
+  GridVertexAndIndexCounts
+  CubeDataIsReusableAcrossInstances
+  CylinderTopologyAndWinding
+  CylinderSideNormalsAreHorizontal
+  ConeApexNormalsAreNotAllVertical
+  SphereNormalsEqualNormalizedPosition
+  SpherePolesHaveNoDegenerateTriangles
+  PrismHasFlatShadingNotSmooth
+  PrismWindingMatchesNormals
+  TrapezoidDegeneratesCorrectly
+  TrapezoidNormalsTiltWithSlope
+  InvalidParametersReturnEmpty
+  UnitHelpersMatchExplicitParameters
+Painter.
+  StrokeProducesGeometry
+  MoveAppendsFixedVertices
+  CancelDiscardsWholeStroke
+  EndKeepsGeometry
+  DeterministicGeometryHash
+  DifferentInputDifferentHash
+  DebounceRejectsTinySegments
+  MaxPointsLimitDropsPoints
+  WidthAffectsRibbonExtent
+  RoundCapAddsVertices
+  ClearResetsEverything
+  ExtractOutlineReturnsPolylines
+  SteadyStateAppendDoesNotReallocate
+Renderer2.
+  RegisterMeshRejectsDuplicateId
+  RegisterMeshRejectsInvalidId
+  RegisterPipelineRejectsSentinel
+  FindUnregisteredReturnsNull
+  EmptyBatchesIsNoOp
+SteadyState.
+  InstancedDrawDoesNotAllocateAfterWarmup
+  InstanceBufferGrowsOnlyWhenCapacityExceeded
+  UnsupportedCallsFailLoudly
+  MutationEveryFrameCreateBufferIsDetected
+PixelRegression.
+  SubmitCommandListActuallyWritesPixels
+  UploadWithoutFlushIsDetectable
+Overlay2D.
+  LineProducesOneQuad
+  LineWidthIsInPixelsNotWorldUnits
+  DashSplitsIntoMultipleSegments
+  FilledRectIsOneQuadBorderedRectIsFourLines
+  RingSegmentsControlVertexCount
+  BeginFrameClearsGeometry
+  BuildIsDeterministic
+Picker.
+  RayBoxHitAndMiss
+  RayBoxFromInsideReturnsZero
+  RayBoxParallelOutsideIsMiss
+  TriangleHitIsDoubleSided
+  TriangleMissOutsideBounds
+  PlaneIntersect
+  SphereIntersect
+  ScreenPickHitsCenterOfView
+  ScenePickReturnsNearest
+  ScenePickMissReturnsFalse
+  MeshPickReportsTriangleIndex
+Gizmo.
+  ConfigureReturnsHandleAndBecomesActive
+  NoInputIsConsumedWithoutTarget
+  AxisWorldLengthScalesWithCameraDistance
+  AxisScreenLengthIsConstantAcrossDistances
+  HoverEmitsBeginAndEnd
+  DragEmitsBeginDragEndInOrder
+  DragAccumulatesTotalAlongAxis
+  CancelEmitsDragCancelAndReturnsToIdle
+  FocusLossCancelsDrag
+  GizmoNeverMutatesWorldOnlyEmits
+  SnapshotRestoreRoundTrip
+  EventTimestampsComeFromStreamNotClock
+  RecordedEventStreamReplaysIdentically
+  BuildDrawPushesGeometry
+  RotateModeDrawsRingsNotLines
+  UnsubscribeStopsEvents
+  PickAxisReturnsNoAxisWhenFar
+  PickAxisHitsXAxis
+ObjLoader.
+  ParsesSingleTriangle
+  TriangulatesQuadIntoTwoTriangles
+  ComputesBounds
+  UsesFileNormalsWhenPresent
+  SynthesizesNormalsWhenMissing
+  SmoothingGroupEnablesVertexSharing
+  SynthesizedNormalsAreSmoothOnSphereLikeSurface
+  ZeroNormalsInFileFallBackToFaceNormal
+  SupportsNegativeIndices
+  SupportsVSlashVtSlashVnForms
+  PreservesUvCoordinates
+  EmptyTextIsEmptyGeometryNotParseError
+  PointsOnlyIsEmptyGeometry
+  BadIndexIsParseErrorWithLineNumber
+  ZeroIndexIsRejected
+  NonNumericCoordinateIsParseError
+  ConcavePolygonIsRejectedNotSilentlyMisTriangulated
+  DegenerateFaceIsSkippedNotFatal
+  MissingFileReturnsFileNotFound
+  LoadsFromActualFile
+  IgnoresCommentsAndUnknownKeywords
+  HandlesWindowsLineEndings
+  ErrorToStringCoversAllCodes
+  RespectsVertexLimit
+PickerBvh.
+  BvhResultMatchesLinearScanExactly
+  ClosestObjectWinsRegardlessOfInsertionOrder
+  FailedPickLeavesHitInvalid
+  BeginSceneResetsGeometry
+  StatsCountPruningWhenTreeIsUsed
+  HandlesDegenerateCoincidentBoxes
+  LargeSceneSweepIsStableAcrossRepeatedPicks
+  SceneHitReportsRealNormal
+  LinearPathReportsRealNormal
+  NoNarrowPhaseMeansNormalIsMarkedUnknown
+WorldGrid.
+  EmptyFindFree
+  SkipsOccupiedColumn
+  RespectsMaxRise
+  RejectsBelowGroundAndOutOfExtent
+  StartInsideOccupiedStillEscapes
+  AllFullColumnFailsLoudly
+  ClearResetsAndFalseReleases
+  DeterministicUnderRepeatedQueries
+  CellAndGridSpecAreL3Owned
+FromOutline.
+  SimpleSquareProducesSidesAndTwoCaps
+  SquareWithHoleKeepsHoleOpen
+  OverlappingOutlinesAreMergedNotDoubled
+  ZeroThicknessProducesSingleLayerNoSides
+  CapFlagsControlWhichLayersExist
+  EmptyOutlineYieldsEmptyMesh
+  DegenerateRingIsRejected
+  DuplicatePointsAreCleaned
+  NormalsAreUnitLength
+  ZBaseOffsetsGeometry
+  ResultIsDeterministic
+  IndicesAreInRange
+RegionOpSupport.
+  OnlyUnionIsSupported
+PathStyle.
+  RibbonOffsetsByWidthRegionDoesNot
+  RegionOutputIsClosedAndDeduplicated
+  SourceStyleAndSourceHashAreRecorded
+  SameInputGivesSameSourceHash
+  OpenRegionIsExplicitErrorNotAutoClosed
+  TooFewPointsIsExplicitError
+  RibbonRejectsNonPositiveWidth
+  RegionExtrudesToWatertightSolid
+StrokeOutline.
+  SingleSegmentProducesCapsule
+  ResultIsCounterClockwise
+  AllPointsStayWithinHalfWidthOfCenterline
+  RoundCapAddsArcSegments
+  RoundCapAreaIsLargerThanFlatCap
+  DegenerateInputReturnsEmpty
+  DuplicateConsecutivePointsAreCleaned
+  SharpUTurnDoesNotSelfIntersectWildly
+  FeedsFromOutlineToMakeSolid
+  IsDeterministic
+SkyCubeMap.
+  UploadsSixFacesAndValidatesWholeFace
+  RejectsInvalidDescriptor
+Sky.
+  DiffCoveringBackgroundAgainstClear
+  TranslationInvariant
+  RotationChangesPixels
+  Deterministic
+  SixDirectionsShowDifferentFaces
+  BackgroundIsNotSolidColor
+  Errors_RejectMissingCubeAndBadSampler
+  PrepareForwardsDepthAttachmentToPipeline
+  RendersIntoDepthAttachedPass
+  Errors_MissingFaceFilesReportExpectedPath
+  RealAssets_CubeMapLoadsAndRenders
+  RealAssets_ToggleDiffCoversBackgroundBox
+ModelCatalog.
+  MissingDirectoryIsAnErrorNotAnEmptyList
+  EmptyDirectoryYieldsEmptyList
+  ScansRealModelsSortedAndFilteredByExtension
+  ListAvailableModelsReturnsOnlyUsableNames
+  BrokenEntriesStayInTheListWithAReason
+  OversizedFileIsFlaggedButStillListed
+  LoadNormalizesByBoundingBoxDiagonal
+  DisabledNormalizationKeepsOriginalGeometry
+  LoadPropagatesLoaderErrorsVerbatim
+  UploadProducesUsableMeshAndBuffers
+  UploadFailsLoudlyForMissingAndBrokenFiles
+  UploadWithoutReservedPagesReportsOutOfMemory
+  UploadFromTextWorksWithoutFilesystem
+  AllRealModelsLoadAndUpload
+Ibl.
+  EmptyEnvironmentRejected
+  NonSquareEnvironmentRejected
+  MissingFaceRejected
+  NullOutRejected
+  MakeEnvironmentRejectsZeroSize
+  MakeEnvironmentCopiesAndValidates
+  NonPow2SizesRejected
+  MipLevelsBeyondChainRejected
+  ZeroSamplesRejected
+  OutputDimensionsMatchConfig
+  DeterministicAcrossRuns
+  ConstantEnvironmentPreservesEnergy
+  BlackEnvironmentStaysBlack
+  DarkerEnvironmentYieldsDarkerIrradiance
+  LitFaceDominatesItsOwnDirection
+  EachFaceIsBrightWhenItIsLit
+  BrdfLutStaysInUnitRange
+  BrdfLutMonotonicInRoughness
+  BrdfLutMonotonicInNoV
+  BrdfLutMatchesReferenceMagnitude
+  BrdfLutRoughSurfacesStaySane
+  UploadCubeRejectsMipChain
+  CubeMipsLevelQueriesAreSafe
+  DefaultConfigIsMobileSane
+  StageEntryPointsMatchCombinedBuild
+  StageEntryPointsRejectBadConfig
+MaterialPresets.
+  TableHasExpectedCount
+  IdsAreUniqueAndCoverRange
+  NamesAreUniqueAndNonEmpty
+  DefaultPresetMatchesDefaultMaterial
+  FindByIdAndName
+  NameLookupIsCaseSensitive
+  AllBuiltinPresetsArePhysicallyValid
+  MetalPresetsHaveFullMetallicAndDielectricsHaveNone
+  RoughnessOrderingReflectsMaterialCharacter
+  OnlyEmissivePresetGlows
+  AllPresetsUseStandardPbrWithNormal
+  TransparentPresetUsesDistinctShaderKey
+  TransparentPresetDoesNotWriteDepth
+  OpaquePresetsWriteDepthAndCullBackFaces
+  ValidatorRejectsOutOfRangeParams
+  ValidatorRejectsNaN
+  ValidatorRejectsTransparentFlagMismatch
+  ValidatorRejectsInvalidShaderKey
+  MakePresetRejectsBadInput
+  SrgbEndpointsAreExact
+  SrgbRoundTripIsStableForAllBytes
+  SrgbIsMonotonic
+  ColorHexIsWellFormed
+  SerializationRoundTripsAllBuilitins
+  SerializationFormatIsStable
+  WholeTableSerializesToLines
+  ParserRejectsMalformedInput
+  ParserAcceptsWithoutHashPrefixAndLowerCase
+  PresetsInternIntoMaterialTable
+  PresetSlotsKeepTheirDesc
+Canvas.
+  WorldPointProjectsBackToItselfUnderPerspective
+  WorldPointProjectsBackToItselfUnderOrthographic
+  ScreenDownMapsToSmallerCanvasY
+  ParallelRayIsAWideMissNotAClamp
+  TransformedCanvasPlaneIsTheRayTarget
+  RejectsIllegalParamsWithoutChangingThem
+CanvasInput.
+  DownMoveUpProducesOneStrokeOnTheCanvasPlane
+  SameEventsWithBothCameraKindsAgreeOnCanvasSpace
+  CancelDropsTheWholeStroke
+  MoveWhileIdleIsIgnoredAndCounted
+  BeginWithoutEndImplicitlyCommitsOnTheNextBegin
+  ClampToCanvasKeepsSamplesInside
+  NoClampOffCanvasPointsAreRejectedNotSilentlyKept
+  MinSpacingDropsDenseAndMaxPointsCaps
+  DeviceEventsMapToStrokeEventsFieldByField
+  NonDrawingEventsAreNotMapped
+  MapStreamCountsIgnoredAndWrongButton
+  EventStreamBecomesAStrokeInTheDocumentAndExtrudes
+  SameInputEventsGiveBitIdenticalMesh
+StackTypes.
+  BlockIsExactly24Bytes
+  CellYZXOrderIsContract
+BlockSet.
+  AddIsIdempotentByCell
+  RemoveStrokeDropsExactlyThatStroke
+  RemoveUnknownStrokeReturnsUnknownStroke
+  GridSpecDefaults
+  InvalidGridIsRejectedNotClamped
+  StrokeIdIsMonotonicAndNeverReused
+  FlagsAndLayerDomainAreEnforced
+  StrokeInsertionIsAllOrNothing
+  EmptyStrokeIsExplicitError
+  HashIsDeterministicAndOrderSensitive
+  ColorChangeTouchesOnlyColorBytes
+  UndoStrokeReturnsBlocksInSourceOrder
+  DerivedIndexIsRebuiltAfterUndo
+StackSnap.
+  RayToCellExact
+  ExactGridLinePoint
+  NegativeCoordinates
+  NonUnitCellSize
+  RayParallelToLayerReturnsRayParallelToLayer
+  BehindCameraReturnsRayMissesLayer
+StackSweep.
+  DiagonalHitsEveryCell
+  NoCornerLeak
+  SinglePointEmitsOnce
+  DuplicatePassDoesNotReEmit
+  SelfOverlappingStrokeDedupesWithinOneStroke
+  OccupiedCellIsRejectedAtomically
+  BrushPlanIsGeometryOnlyAndSetEnforcesUniqueness
+  ColumnHeightHonored
+  ColumnOverflowFailsWholeStroke
+StackLayerLock.
+  LockedLayerIgnoresCameraPitch
+  UnlockRestoresGridHit
+  LockWithoutLayerReturnsLockLayerRequired
+  LockOutOfRangeReturnsLayerOutOfRange
+  LockedLayerHoldsAcrossRealCameraPitch
+  LockedSessionStrokeLandsOnLockedLayerUnderPitchChanges
+StackRender.
+  PassPairIsDistinct
+  BothPassesRenderOnDepthTarget
+  TwoDrawCallsOneSubmit
+  InnerPassChangesPixels
+  InnerPassIsAfterSurfacePass
+  SingleInstanceColumnRenders
+GridOverlay.
+  CollectsLinesRectsAndCursor
+  ToggleFlagsSuppressGeometry
+  CursorCellMovesWithCell
+  CellTopQuadMatchesGridGeometry
+  ProjectorRejectsPointsBehindCamera
+  OverlayIsItsOwnDrawNotPartOfTwoPassBudget
+  OverlayPixelsAppearOnTarget
+  EmptyGeometryRefusesToDraw
+StackColor.
+  FlatModePaintsWholeStack
+  FlatModeRequiresExactlyOneColor
+  EmptyPaletteIsExplicitError
+  ByLayerIndexesPaletteByCellY
+  ByLayerWrapsAroundWithModulo
+  ByStrokeIndexesPaletteByStrokeId
+  ColorChangeTouchesOnlyColorBytesInInstanceBuffer
+  DefaultPaletteIsDeterministic
+ShapeTemplate.
+  BuiltinTemplatesAreListedInStableOrder
+  UnknownTemplateIsExplicitError
+  SquareAndCircleDifferExactlyAtCorners
+  CrossIsTwoBarsOnly
+  SphereSpansMultipleLayersAndIsSorted
+  ExpandOutOfGridFailsWithoutClipping
+StackEndToEnd.
+  CliProducesRealPng
+  CliIsByteIdenticalAcrossRuns
+  CliRejectsZeroStrokes
+  CliRequiresOutput
+  CliRejectsDepthConstArgument
+  CliRejectsAmbiguousInnerPass
+  CliRejectsTemplateWithColumnHeight
+  CliDryRunMatchesFullRun
+  CliColorModeChangesPixelsWithoutChangingShape
+  CliTemplateRendersMoreBlocksThanPlainStroke
+StackCommandMode.
+  ReplayPixelsByteIdentical
+  RecordReplayReproduceHashEqual
+  ReplayPreservesStrokeIdValues
+  SerializeParseRoundTripIsLossless
+  ParseRejectsMalformedInput
+  UndoAndColorReplayIdentically
+  BuildIsDeterministicAcrossInstances
+  StreamHashIsOrderSensitive
+StackCellOrder.
+  YzxSortsByYThenZThenX
+  SurfaceAndInnerOrdersDiffer
+  SameBoardDifferentStrokeOrderGivesSameInnerPixels
+  InnerBufferIsDistinctWhenOrdersDiffer
+StackInstanceSlotRing.
+  ReusesSlotAfterNFramesWithoutCorruption
+  NegativeControlDetectsDestroyWhileInFlight
+StackSession.
+  TransitionTableIsTheContract
+  IllegalTransitionsAreRejectedLoudly
+  FailedStrokeRollsBackWholeStrokeAtomically
+  CommitFailedStrokeRetriesWithCorrectedCells
+  UndoRestoresSetByteForByteAndKeepsLifecycle
+  SnapshotRoundTripAndSameEventSequenceGiveSameState
+  LayerLockSubStateIsSnapshotVisible
+StackGolden.
+  GoldenFilesExistAndDecode
+  BasicMatchesGoldenWithStructure
+  InnerPassOffMatchesGoldenWithStructure
+  ByLayerMatchesGoldenWithStructure
+  GridOverlayChangesPixels
+  NoOverlayMatchesGoldenWithStructure
+StackLayerLockCamera.
+  LockedLayerHoldsAcrossRealCameraPitch
+  PitchMovesTheHitPointButNotTheLayer
+  UnlockedFallsToTopLayerAndLockOverridesIt
+  OutOfRangeLockIsReportedNotClamped
+StackGates.
+  G7GateExitZeroAndScansNTimes
+  G3LayerPurityExitZero
+  NoVkInFeaturesStack
+BlockDoc.
+  AddAssignsMonotonicIds
+  IdsAreNeverReusedAfterUndo
+  ClearDoesNotResetIdCounter
+  CellIsUniquePerDocument
+  OutOfBoundsAddIsRejectedNotClamped
+  MoveRejectsOccupiedTarget
+  MoveToSameCellIsIdempotentNoOp
+  UndoRedoRestoresHashExactly
+  UndoRedoPreservesDrawOrder
+  NewEditClearsRedoStack
+  HashCoversGridConstants
+  HashIsOrderSensitive
+  HashIsDeterministicAcrossIdenticalRuns
+  IndexStaysConsistentAfterManyOperations
+  FindAndBlockAtReturnNullptrWhenAbsent
+  ShapeNamesRoundTripAndRejectGarbage
+  InvalidShapeAndRotationAreRejected
+Placement.
+  GroundHitSnapsToCellYZero
+  SelectedSameBlockStacksOnTop
+  TopFaceSnapsAboveAlongNormal
+  SideFacesSnapAlongNormal
+  BottomFaceBelowGroundIsRejected
+  OccupiedCellFloodsUpward
+  FullColumnReportsFailureNotLastCell
+  UnsnappableNormalFailsLoudly
+  RaycastFindsGroundAndBlocks
+  ResolvePlacementEndToEndPicksAnEmptyCell
+BlockMeshes.
+  AllShapesNonEmpty
+  ShapeCountWithinEnumBounds
+  ImportedIsEmptyUntilProvided
+  BrickSharesCubeMeshAndScalesOnX
+  CurvedShapesHaveUniformScale
+  HigherTessellationAddsVerticesAndStaysDeterministic
+  RejectsDegenerateOptions
+  GridPlaneMatchesGridSpec
+  GridLinesSpanTheSameExtent
+BlockScene.
+  SyncIsIncrementalNotRebuild
+  SyncDespawnsRemovedBlocks
+  EntityIdentityFollowsBlockIdNotIndex
+  ComponentsComeFromDocument
+  ImportedWithoutMeshFailsLoudly
+  GridMismatchFailsLoudly
+  SyncWithoutBindFailsLoudly
+  ColorMaterialKeyIsStableAndQuantized
+BlocksRender.
+  RendersAndRespectsDrawBudget
+  SteadyStateDoesNotGrowInstanceBuffer
+BlockSession.
+  ConstructsIdleWithNoSelection
+  MissingCameraFailsLoudly
+  TapOnGroundPlacesBlock
+  TapOnExistingBlockSelectsNotStacks
+  TapSameBlockAgainStacksOnTop
+  TapOtherBlockSwitchesSelection
+  TapEmptyWhileSelectedPlacesAndClearsSelection
+  DeleteRemovesSelectedAndReturnsToIdle
+  DeleteWithoutSelectionFailsLoudly
+  SetShapeAndColorAffectNextPlacement
+  SetShapeAndColorRejectInvalidValues
+  UndoAndRedoRoundTrip
+  UndoOnEmptyStackFailsLoudly
+  UndoRemovingSelectionClearsIt
+  CameraIntentsAreIgnoredBySession
+  IllegalTransitionReportsStateAndIntent
+  DragWithoutGizmoFailsAndRecoversOnDragEnd
+  DragBeginInIdleIsHarmless
+  PlaceFailureKeepsSelection
+  ReplayingSameIntentsYieldsSameHash
+Msaa.
+  SupportedLevelsFromCaps
+  DefaultIsSingleSample
+  RejectsNonPowerOfTwo
+  RejectsUnsupportedLevel
+  EdgesActuallySmooth
+  CapsMatchRealFormatSupport
+  CapsRespectEveryFormatIntersection
+  ColorFormatSampleProbeMatchesDriver
+  SampleCountHelperRejectsNonLevels
+MsaaSwapchain.
+  PerImageMsaaBuffers
+  MsaaPagesReleasedOnRebuild
+  CurrentTargetFollowsAcquiredImage
+  UnsupportedLevelRejectedAtSwapchain
+MsaaPixel.
+  L1_OffscreenEdgeCoverageIsIdeal
+  L1_OffscreenIsDeterministic
+  L1_ResolveIsFinalImage
+  L3_ScenePipelineEdgesSmooth
+  L3_StrokeRibbonEdgesSmooth
+  L3_Overlay2dEdgesSmooth
+  DefaultPath_FskExtrusionIsSmooth
+  DefaultPath_FvxInnerPassIsSmoothAndDistinct
+  DefaultPath_UiOffscreenHasMsaaSwitch
+  DefaultPath_UiOffscreenIsSmooth
+  DefaultPath_UiOffscreenRealSizeEdgeAntialiases
+  Swapchain_ResolveReachesPresentedImage
+  Swapchain_PresentLayoutIsPresentSrc
+  Swapchain_SteadyStateNoVmaTraffic
+  Pipeline_DeclaresDepthAttachment
+  WriteOnDevicePageBufferIsExplicitlyUnsupported
+SceneRendererModelPipeline.
+  ModelLayoutMatchesMeshVertexLayout
+  ColorAttributeIsUByte4Norm
+  CubeAndModelShareIdenticalVertexLayout
+  SamplesPropagateToBothPipelines
+  LayoutIsNotEmpty
+SceneRendererPbrPipeline.
+  VertexBufferStrideMatchesPipelineLayout
+  VertexLayoutMatchesModelPipeline
+  InstanceLayoutIs112ByteInstanced
+  InstanceStreamStartsAtLocation4NotShifted
+  ReflectionMatchesSpirvBindingsNotJustSource
+  EveryVertexEntryMatchesItsOwnSpirv
+  DescriptorSlotsAreTrueCubeAnd2D
+  TransparentDiffersOnlyInBlendAndDepthWrite
+  DepthStateFollowsWithDepthFlag
+  SamplesPropagate
+  PushConstantsAre112Bytes
+  EnvIntensityDefaultMatchesShaderBaseline
+  DescriptorSlotsComeFromReflectionAndMatchBindingConstants
+  PipelineDescSlotsEqualReflectionOutput
+SceneRendererCubePipeline.
+  CubeLayoutIsFortyEightBytePrimVertex
+SceneRendererPipelines.
+  BackfaceCullingIsDisabled
+  DepthStateFollowsWithDepthFlag
+  VertexLocationsAreContiguousWithinEachBinding
+SceneRendererMaterial.
+  DefaultsToDefaultPreset
+  PresetSwitchUpdatesMaterial
+  OutOfRangePresetIsRejectedAndKeepsCurrent
+  ParamSetWorksAndSyncsTransparency
+  TransparentPresetSetsBlendFriendlyRaster
+  EnvIntensityAndExposureAreClamped
+  NoSkyBoxByDefault
+  ListSkyBoxesOnMissingDirIsEmpty
+SceneRendererSceneItem.
+  ItemsCarryIndependentModelAndMaterial
+  ChangingItemMaterialSwitchesLookWithoutRedraw
+  InvalidInputsFailWithLocatableMessages
+  InstanceAttribsCarryEachItemsOwnMaterial
+  MaterialSlotResolvesToVariantLevelPipelineKey
+  EmptySceneIsValid
+SceneRendererTransparency.
+  FollowsEachItemsOwnMaterialNotGlobalCache
+  MixedOpaqueAndTransparentIsRejectedLoudly
+SceneRendererInstanceUpload.
+  ProbeStartsAtZeroAndIsReadOnly

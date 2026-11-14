@@ -1,4 +1,4 @@
-﻿// MagicBlocks L3 —— **像素级**渲染回归测试
+// MagicBlocks L3 —— **像素级**渲染回归测试
 //
 // ============================ 为什么需要这个文件 ============================
 //
@@ -28,6 +28,7 @@
 // 判据刻意做得对"实现细节"不敏感（不锁具体颜色值，只锁"画出来了"），
 // 这样它抓的是"零像素"这个真实故障，而不是某种特定渲染结果的指纹。
 #include <gtest/gtest.h>
+#include "magicblocks/resources/shader_reflection.h"
 
 #include <array>
 #include <cstdlib>
@@ -100,15 +101,17 @@ res::PipelineDesc pixel_pipeline_desc() {
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixel_regressionVert);
-    m.size_bytes = magicblocks::shaders::kPixel_regressionVertSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixelRegressionVS);
+    m.size_bytes = magicblocks::shaders::kPixelRegressionVSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPixelRegressionVS");
     d.stages.push_back(m);
   }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Fragment;
-    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixel_regressionFrag);
-    m.size_bytes = magicblocks::shaders::kPixel_regressionFragSize;
+    m.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kPixelRegressionFS);
+    m.size_bytes = magicblocks::shaders::kPixelRegressionFSSize;
+    m.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kPixelRegressionFS");
     d.stages.push_back(m);
   }
 

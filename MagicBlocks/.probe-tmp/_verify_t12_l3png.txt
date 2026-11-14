@@ -1,0 +1,32 @@
+未知子命令: --help
+用法:
+  magicblocks-l3-cli paint  --width 640 --height 400 --strokes 3 --output paint.png
+  magicblocks-l3-cli blocks --width 640 --height 400 --blocks 12 --output blocks.png
+                            [--shape cube|brick|cylinder|sphere|prism|trapezoid]
+                            [--palette r,g,b] [--obj model.obj]
+                            [--cam-yaw DEG] [--cam-pitch DEG] [--grid-cells N]
+          blocks 仍是 L3 实例化合批演示；上面这些只改变出图内容，
+          F-BL 的编辑/交互验收走 blocks-sim（见下）。
+  magicblocks-l3-cli blocks-sim --width 640 --height 400 --script sim.txt
+                            --output sim_final.png
+          把意图脚本喂给真正的 BlockSession：逐步打印 doc_hash，最后出图。
+          脚本行：tap X Y | set-shape <名> | set-color R G B | drag-begin X Y
+                  drag-move X Y | drag-end | delete | undo | redo
+                  expect blocks N | expect selected ID |
+                  expect doc_hash <16hex> | expect state <idle|selected|...>
+          任一条 expect 不符 → 退出码 1 且**不写 PNG**。
+  magicblocks-l3-cli gizmo  --width 640 --height 400 --output gizmo.png
+  magicblocks-l3-cli sketch --width 640 --height 400 --strokes 3
+                            [--sketch-pattern 0|1|2] [--merge] --output sketch.png
+  magicblocks-l3-cli stack  --width 640 --height 400 --layers 8 --strokes 3
+                            [--cell-size 0.5] [--column-height 1]
+                            [--template square|circle|cross|sphere] [--template-radius 2]
+                            [--color-mode flat|by-layer|by-stroke] [--lock-layer N]
+                            [--inner-pass on|off] [--dry-run] --output stack.png
+          stack 的网格指示缺省开，可用 [--grid-overlay on|off] 关掉做对照。
+
+通用可选参数:
+  --msaa N    MSAA 采样数(1=关闭,缺省;可填设备支持的 2/4/8)。
+              缺省不开,纯演示用开关;取值不被设备支持时明确报错。
+
+各子命令都不读时钟/鼠标,同样的参数产出**逐字节相同**的 PNG(golden 前提)。
