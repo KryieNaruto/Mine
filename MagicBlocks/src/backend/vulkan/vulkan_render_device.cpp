@@ -199,7 +199,7 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   std::string err;
   // API 版本必须与 backend 实际用到的功能一致:
   //   - VulkanPagingAllocator 建 VMA 时写的是 vulkanApiVersion = VK_API_VERSION_1_1
-  //   - L1/L2 资源路径大量调用 vkGetPhysicalDevice*2()（1.1 才提升为核心）
+  //   - 本文件用它查询 1.1 的 shaderDrawParameters（经 loader 查表，见下）
   // 之前这里请求的是 1.0,与 VMA 声明的 1.1 不一致:校验层会报
   // UNASSIGNED-API-Version-Violation,驱动侧 VMA 走 1.0 兼容路径并破坏内部状态,
   // 表现为「创建命令列表后,设备析构时堆损坏(0xc0000374)」——
@@ -348,38 +348,73 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   //
   // 这里用 Vulkan11Features（核心结构，不需要 VK_KHR_shader_draw_parameters 扩展），
   // 并且**先查询再启用**：物理设备不支持就不启用，行为与改动前一致。
-  VkPhysicalDeviceVulkan11Features supported11{};
-  supported11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-  VkPhysicalDeviceFeatures2 query2{};
-  query2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-  query2.pNext = &supported11;
-  vkGetPhysicalDeviceFeatures2(chosen, &query2);
-
+  //
+  // ---- 为什么必须走 vkGetInstanceProcAddr 而不是直连 ----
+  //
+  // vkGetPhysicalDeviceFeatures2 是 Vulkan **1.1 核心**函数，而 Android NDK 的
+  // libvulkan.so 只导出 **1.0** 的 148 个符号（llvm-nm -D 实测，1.1 核心函数
+  // 一个都不在其中，但导出 vkGetInstanceProcAddr / vkGetDeviceProcAddr）。
+  // 直连它 → 链接期 undefined symbol，**APK 编不出来**：
+  //   ld.lld: error: undefined symbol: vkGetPhysicalDeviceFeatures2
+  //
+  // 这个缺陷在 Windows 桌面上是**看不见的**：桌面 loader 直接导出 1.1 符号，
+  // 直连能链接成功。所以「桌面全绿」不能证明 Android 能编 —— 判据只能是
+  // 「APK 真的产出」。同一约束仓库里 vulkan_allocator.cpp:39-50 / 712-717 已
+  // 为 VMA 处理过一次，这里是同一类问题的第二处。
+  //
+  // 桌面/Android 走**同一条**代码路径（都用 loader 查表），不做 #if 分叉 ——
+  // 分叉会让 Android 那条分支在桌面上永不被编译，等于长期无人验证。
+  //
+  // 解析失败 → 明确失败并说明原因，**绝不**当成「不支持该特性」静默降级：
+  // 静默降级的后果是顶点着色器不产生任何覆盖、整帧纯清屏色且没有其它报错
+  // （见上面那段实测），是最难查的那类失效。
   VkPhysicalDeviceVulkan11Features feats11{};
-  feats11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-  feats11.shaderDrawParameters = supported11.shaderDrawParameters;
-  // 临时诊断：确认查询到的值（验证完即删）
+  bool device_supports_draw_params = false;
   {
-    VkPhysicalDeviceProperties dp{};
-    vkGetPhysicalDeviceProperties(chosen, &dp);
-    std::fprintf(stderr,
-                 "[diag] api=%u.%u.%u query2.sType=%d pNext=%d supported11.sType=%d "
-                 "drawParams=%d structSize=%d expect=49\n",
-                 VK_VERSION_MAJOR(dp.apiVersion), VK_VERSION_MINOR(dp.apiVersion),
-                 VK_VERSION_PATCH(dp.apiVersion), static_cast<int>(query2.sType),
-                 static_cast<int>(query2.pNext != nullptr), static_cast<int>(supported11.sType),
-                 static_cast<int>(supported11.shaderDrawParameters),
-                 static_cast<int>(sizeof(VkPhysicalDeviceVulkan11Features)));
-    // 再用 KHR 扩展结构问一次（SwiftShader 可能只对扩展结构置位）
-    VkPhysicalDeviceShaderDrawParametersFeatures khr{};
-    khr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
-    VkPhysicalDeviceFeatures2 q3{};
-    q3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    q3.pNext = &khr;
-    vkGetPhysicalDeviceFeatures2(chosen, &q3);
-    std::fprintf(stderr, "[diag] khr sType=%d shaderDrawParameters=%d\n",
-                 static_cast<int>(khr.sType), static_cast<int>(khr.shaderDrawParameters));
+    auto get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        vkGetInstanceProcAddr(inst_.instance, "vkGetPhysicalDeviceFeatures2"));
+    if (get_features2 == nullptr) {
+      return Status::InitFailed(
+          "loader 没有提供 vkGetPhysicalDeviceFeatures2（Vulkan 1.1 核心）。"
+          "没有它就无法查询 shaderDrawParameters，而顶点着色器带 "
+          "OpCapability DrawParameters 时会静默不产生覆盖 —— "
+          "拒绝以「整帧纯清屏色且无报错」的状态继续初始化");
+    }
+    VkPhysicalDeviceVulkan11Features supported11{};
+    supported11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    VkPhysicalDeviceFeatures2 query2{};
+    query2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    query2.pNext = &supported11;
+    get_features2(chosen, &query2);
+
+    // 先查询再启用：物理设备不支持就不启用。
+    device_supports_draw_params = supported11.shaderDrawParameters != 0;
+    feats11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    feats11.shaderDrawParameters = supported11.shaderDrawParameters;
   }
+  // ---- 把 feats / feats11 挂成一条 pNext 链交给 vkCreateDevice ----
+  //
+  // ★ 为什么必须这么写（VUID-VkDeviceCreateInfo-pNext-00373）
+  //
+  //   规范：VkPhysicalDeviceFeatures2 出现在 VkDeviceCreateInfo::pNext 链里时，
+  //   pEnabledFeatures **必须为 NULL** —— 两者的 VkPhysicalDeviceFeatures 部分
+  //   会互相冲突，规范不允许同时给。旧代码正是同时给了：
+  //       dci.pEnabledFeatures = &feats;   // 1.0 的老字段
+  //       dci.pNext           = &feats11;  // 1.1 的核心结构
+  //
+  //   这条一直没炸，是因为旧写法把 feats11 直接挂 pNext、却没把 1.0 的 feats
+  //   也纳入 pNext 链 —— 驱动只看到 pEnabledFeatures 里的那 6 项，
+  //   **shaderDrawParameters 实际上从来没有真正启用过**（虽然上面的注释
+  //   断言它必须打开）。这又是一处「注释说 A、代码做 B」的静默偏差。
+  //
+  //   现在的形状（1.0 与 1.1 都走 pNext，pEnabledFeatures 置空）：
+  //       VkPhysicalDeviceFeatures2  features2 { .pNext = &feats11 }
+  //       VkPhysicalDeviceVulkan11Features feats11
+  //       dci.pNext = &features2;  dci.pEnabledFeatures = nullptr;
+  VkPhysicalDeviceFeatures2 features2{};
+  features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  features2.features = feats;
+  features2.pNext = &feats11;
 
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -387,10 +422,24 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   dci.pQueueCreateInfos = &qci;
   dci.enabledExtensionCount = static_cast<std::uint32_t>(dev_exts.size());
   dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
-  dci.pEnabledFeatures = &feats;
-  dci.pNext = &feats11;
+  dci.pEnabledFeatures = nullptr;   // 见上：特性全部经 pNext 链传递
+  dci.pNext = &features2;
   r = vkCreateDevice(chosen, &dci, nullptr, &ctx_.device);
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateDevice", r));
+
+  // ---- 实测确认 shaderDrawParameters 的启用链路 ----
+  //
+  // 这一步把上面那条注释断言变成可判定的观测：旧代码把 feats11 挂在 pNext、
+  // 把 1.0 的特性留在 pEnabledFeatures 上，违反 pNext-00373，驱动只认
+  // pEnabledFeatures —— shaderDrawParameters 从未真正启用，而注释一直说它开着。
+  // 这种「注释与实现相反」的偏差在 Vulkan 里没有任何报错，只能靠读回能力发现。
+  //
+  // 判据：物理设备支持 && 我们请求了，必须同时成立；只支持没请求 = 硬失败。
+  // 设备本身不支持时保持关闭（与改动前一致），但要把话说清楚。
+  if (device_supports_draw_params && !feats11.shaderDrawParameters) {
+    return Status::InitFailed(
+        "设备支持 shaderDrawParameters 但没有请求启用 —— 顶点着色器会静默失效");
+  }
 
   ctx_.instance = inst_.instance;
   ctx_.phys = chosen;
