@@ -8,14 +8,18 @@
 
 import io
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
+
+SCRIPT = os.path.join(TOOLS_DIR, "check_no_vk_error.py")
 
 import check_layer_purity  # noqa: E402
 import check_no_geometry_shader  # noqa: E402
@@ -23,6 +27,58 @@ import check_no_raw_alloc  # noqa: E402
 import check_l3_command_parity  # noqa: E402
 import check_l3_no_gameplay_names  # noqa: E402
 import check_scene_no_clock  # noqa: E402
+import check_no_vk_error  # noqa: E402
+import run_gated_tests  # noqa: E402
+
+
+class StderrCaptureGuardTest(unittest.TestCase):
+    """`exe 2>&1 > log` 会把 stderr 留在屏幕,日志里 vk-ERROR 恒为 0(假绿)。
+
+    run_gated_tests 对此只能给告警(干净的运行确实可以零 vk 输出),
+    但那条告警必须真的会在"文件里有 gtest 输出、却没有一条校验层输出"时触发。
+    """
+
+    def _write(self, text):
+        fd, path = tempfile.mkstemp(suffix=".txt")
+        os.close(fd)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        self.addCleanup(os.remove, path)
+        return path
+
+    def test_warns_when_gtest_output_but_no_validation_output(self):
+        path = self._write(
+            "[==========] 3 tests from 1 test suite ran.\n"
+            "[ RUN      ] A.B\n[       OK ] A.B (0 ms)\n"
+            "[  PASSED  ] 3 tests.\n")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            run_gated_tests._warn_if_stderr_missing(path)
+        self.assertIn("2>&1 > log", err.getvalue())
+
+    def test_silent_when_validation_output_present(self):
+        path = self._write(
+            "[ RUN      ] A.B\n"
+            "[vk-WARN][VALIDATION] something\n"
+            "[       OK ] A.B (0 ms)\n")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            run_gated_tests._warn_if_stderr_missing(path)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_silent_when_no_gtest_output_at_all(self):
+        path = self._write("just some noise\n")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            run_gated_tests._warn_if_stderr_missing(path)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_missing_file_does_not_raise(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            run_gated_tests._warn_if_stderr_missing(
+                os.path.join(tempfile.gettempdir(), "definitely-not-here-xyz.txt"))
+        self.assertEqual(err.getvalue(), "")
 
 
 def make_project(tmp, shaders=None, src_files=None, include_files=None):
@@ -656,6 +712,238 @@ class GateL3CommandParityTest(unittest.TestCase):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
                 f.write("void f(){ vkCmdDraw(); }")
+
+
+class TestNoVkErrorGate(unittest.TestCase):
+    """`[vk-ERROR] == 0` 假绿门禁。
+
+    这条门禁的存在理由(2026-11-14 实测):3 个 `DescriptorSlots.*` 用例
+    单独跑 gtest 全绿(exit 0),但校验层同时在报 push constant 越界。
+    用例只断言了句柄非空,没断言"校验层没报错",于是"管线创建失败"被 PASS 掩盖。
+    """
+
+    def _write(self, tmp, name, text, encoding="utf-8"):
+        path = os.path.join(tmp, name)
+        with open(path, "w", encoding=encoding, newline="") as f:
+            f.write(text)
+        return path
+
+    def _run(self, *args):
+        """走 subprocess 取真实退出码。
+
+        不用 os.system:它返回的是平台相关的原始值(Windows 上是 <<8 编码的),
+        `>> 8` 在 POSIX 上又会把 1 变成 0 —— 门禁自测本身先假绿就荒谬了。
+        """
+        proc = subprocess.run([sys.executable, SCRIPT] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
+
+    def test_clean_log_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, "clean.txt",
+                            "[ RUN      ] A.B\n[       OK ] A.B\n[  PASSED  ] 1 test.\n")
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 0, out)
+
+    def test_vk_error_fails_even_when_gtest_green(self):
+        """核心用例:gtest 全绿但校验层报错 —— 必须判失败。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(
+                tmp, "fake_green.txt",
+                "[ RUN      ] DescriptorSlots.NamedBindSucceedsOnDevice\n"
+                "[vk-ERROR][VALIDATION] vkCreateGraphicsPipelines(): push constant "
+                "range [0, 64] outside [0, 16].\n"
+                "[       OK ] DescriptorSlots.NamedBindSucceedsOnDevice (170 ms)\n"
+                "[  PASSED  ] 1 test.\n")
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("DescriptorSlots.NamedBindSucceedsOnDevice", out)
+
+    def test_vk_warn_alone_does_not_fail(self):
+        """[vk-WARN] 只统计不判失败,否则现存的 MSAA loadOp 性能告警会全场变红。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, "warn.txt", "[vk-WARN][PERFORMANCE] something slow\n")
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("vk-WARN", out)
+
+    def test_bom_prefixed_log_still_groups_by_test(self):
+        """带 BOM 落盘的日志曾被整份归到"未知用例",定位信息全丢。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, "bom.txt",
+                            "[ RUN      ] Sky.Foo\n[vk-ERROR][VALIDATION] boom\n",
+                            encoding="utf-8-sig")
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("Sky.Foo", out)
+            self.assertNotIn("未知用例", out)
+
+    def test_crlf_log_groups_by_test(self):
+        """Windows 落盘是 CRLF,不剥 \\r 会让 `^[ RUN` 行首锚点失配。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "crlf.txt")
+            with open(path, "wb") as f:
+                f.write(b"[ RUN      ] Foo.Bar\r\n[vk-ERROR][VALIDATION] x\r\n")
+            rc, out = self._run("--input", path)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("Foo.Bar", out)
+            self.assertNotIn("未知用例", out)
+
+    def test_missing_input_is_usage_error(self):
+        rc, _ = self._run("--input",
+                          os.path.join(tempfile.gettempdir(), "__no_such__.txt"))
+        self.assertEqual(rc, 2)
+
+    def test_report_only_never_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, "dirty.txt", "[vk-ERROR][VALIDATION] x\n")
+            rc, out = self._run("--input", p, "--report-only")
+            self.assertEqual(rc, 0, out)
+
+    def test_also_gtest_flag_catches_failed_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, "gt.txt",
+                            "[ RUN      ] A.B\n[  FAILED  ] A.B\n")
+            rc_plain, _ = self._run("--input", p)
+            self.assertEqual(rc_plain, 0)
+            rc_strict, _ = self._run("--input", p, "--also-gtest")
+            self.assertEqual(rc_strict, 1)
+
+
+# ---------------------------------------------------------------- t21 编码如实
+#
+# 2026-11-14 t8 实测跑出来的假绿:
+#   把**原始 stderr**(UTF-16LE)喂给 check_no_vk_error.py → 「vk-ERROR 次数:0 /
+#   通过 / exit 0」; 同一份文件转 UTF-8 再喂 → 3 条 VUID。
+# 根因是 `raw.decode("utf-8", errors="replace")`: UTF-16LE 的 NUL 字节把
+# `[vk-ERROR]` 的字符切开,正则永不命中 —— **门禁可被输出编码静默绕过**。
+#
+# 下面这组用例就是那条事故的可执行记录。每条都先断言"3 条而不是 0 条",
+# 因为"0 条"正是假绿的症状。
+
+VK_ERROR_SAMPLE = (
+    "[ RUN      ] DescriptorSlots.NamedBindSucceedsOnDevice\r\n"
+    "[vk-ERROR][VALIDATION] vkCreateGraphicsPipelines(): range [0, 64] outside [0, 16].\r\n"
+    "[vk-ERROR][VALIDATION] second VUID\r\n"
+    "[vk-ERROR][VALIDATION] third VUID\r\n"
+    "[       OK ] DescriptorSlots.NamedBindSucceedsOnDevice\r\n"
+    "[  PASSED  ] 1 test.\r\n"
+)
+VK_ERROR_COUNT = 3
+
+
+class TestNoVkErrorEncoding(unittest.TestCase):
+    """编码探测:UTF-16(有/无 BOM)与 UTF-8 都必须能抓出 3 条,不能是 0 条。"""
+
+    def _run(self, *args):
+        proc = subprocess.run([sys.executable, SCRIPT] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
+
+    def _write_bytes(self, tmp, name, data):
+        path = os.path.join(tmp, name)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def _count(self, out):
+        m = re.search(r"vk-ERROR\s*\S*\s*:\s*(\d+)", out)
+        self.assertIsNotNone(m, "输出里没有 vk-ERROR 计数行:\n" + out)
+        return int(m.group(1))
+
+    def test_utf8_sample_catches_three(self):
+        """基线:UTF-8 输入本来就能抓出 3 条（对照项,证明样本本身有效）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write_bytes(tmp, "utf8.txt", VK_ERROR_SAMPLE.encode("utf-8"))
+            rc, out = self._run("--input", p)
+            self.assertEqual(self._count(out), VK_ERROR_COUNT, out)
+            self.assertEqual(rc, 1, out)
+
+    def test_utf16le_with_bom_catches_three(self):
+        """有 BOM 的 UTF-16LE —— 按 BOM 识别后解开,应抓出 3 条（不是 0 条）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write_bytes(tmp, "u16le-bom.txt",
+                                  b"\xff\xfe" + VK_ERROR_SAMPLE.encode("utf-16-le"))
+            rc, out = self._run("--input", p)
+            self.assertEqual(self._count(out), VK_ERROR_COUNT, out)
+            self.assertEqual(rc, 1, out)
+
+    def test_utf16be_with_bom_catches_three(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write_bytes(tmp, "u16be-bom.txt",
+                                  b"\xfe\xff" + VK_ERROR_SAMPLE.encode("utf-16-be"))
+            rc, out = self._run("--input", p)
+            self.assertEqual(self._count(out), VK_ERROR_COUNT, out)
+            self.assertEqual(rc, 1, out)
+
+    def test_utf16le_without_bom_fails_loud(self):
+        """★关键用例:t8 第一份原始 stderr 就是**无 BOM 的 UTF-16LE**。
+
+        只做 BOM 探测的话它依然会溜过去。现在的口径是「含 NUL 字节即报错」,
+        所以这里断言 rc != 0（判失败），而不是断言"抓出 3 条"——
+        含 NUL 的输入无法可靠判定,判失败才是正确行为。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write_bytes(tmp, "u16le-nobom.txt",
+                                  VK_ERROR_SAMPLE.encode("utf-16-le"))
+            self.assertNotIn(b"\x00\x00", VK_ERROR_SAMPLE.encode("utf-8"))
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("NUL", out)
+
+    def test_utf16le_without_bom_containing_zero_vk_error_still_fails(self):
+        """无 BOM UTF-16LE 但**内容干净**(0 条 vk-ERROR)也必须判失败。
+
+        否则就是"换一种编码即可让门禁闭嘴"——正是要堵的那个洞。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = ("[ RUN      ] A.B\r\n[       OK ] A.B\r\n"
+                     "[  PASSED  ] 1 test.\r\n")
+            p = self._write_bytes(tmp, "u16le-clean-nobom.txt",
+                                  clean.encode("utf-16-le"))
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("NUL", out)
+
+    def test_nul_byte_in_utf8_looking_input_fails(self):
+        """UTF-8 前缀 + 后接 NUL:不能因为前缀像 UTF-8 就放行。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"[  PASSED  ] 1 test.\x00\x00\x00"
+            p = self._write_bytes(tmp, "nul.txt", data)
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("NUL", out)
+
+    def test_invalid_utf8_no_longer_replaced_silently(self):
+        """旧实现用 errors='replace' 把坏字节糊过去 → 假绿。现在必须判失败。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 0xFF 不是合法 UTF-8 起始字节,且不含 NUL（绕开 NUL 那条判据）
+            p = self._write_bytes(tmp, "bad-utf8.txt",
+                                  b"[  PASSED  ] 1 test.\n\xff\xfe\xfd not utf8\n")
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("UTF-8", out)
+
+    def test_clean_utf8_still_passes(self):
+        """对照:干净 UTF-8 必须照旧 rc=0,不能因为加了编码校验就全场变红。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write_bytes(
+                tmp, "clean.txt",
+                b"[ RUN      ] A.B\r\n[       OK ] A.B\r\n[  PASSED  ] 1 test.\r\n")
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 0, out)
+
+    def test_clean_utf16le_with_bom_passes(self):
+        """有 BOM 的干净 UTF-16LE:解码成功、0 条 ERROR → 应当 rc=0。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = ("[ RUN      ] A.B\r\n[       OK ] A.B\r\n"
+                     "[  PASSED  ] 1 test.\r\n")
+            p = self._write_bytes(tmp, "u16le-clean-bom.txt",
+                                  b"\xff\xfe" + clean.encode("utf-16-le"))
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self._count(out), 0, out)
+
 
 if __name__ == "__main__":
     unittest.main()
