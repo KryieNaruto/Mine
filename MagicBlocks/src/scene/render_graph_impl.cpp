@@ -913,6 +913,13 @@ const std::vector<std::size_t>& RenderGraphImpl::execution_order() const {
 
 }  // namespace
 
+// 工厂。**声明在公共头** magicblocks/scene/render_graph.h 里(与 IRenderGraph
+// 同层),所以只 include 公共头的上层代码能直接构造并驱动本类 —— 原先这个
+// 声明只在 src/scene/scene_internal.h,于是"接口公开、实现造不出来"。
+//
+// 返回具体实现的 unique_ptr 不会把 RenderGraphImpl 泄漏给调用方:删除器是
+// 默认 delete,在构造 unique_ptr 的这一刻就已经绑到 IRenderGraph 上,调用方
+// 即使只看到 IRenderGraph 的虚析构也能正确销毁。
 std::unique_ptr<IRenderGraph> create_render_graph() {
   return std::unique_ptr<IRenderGraph>(new RenderGraphImpl());
 }

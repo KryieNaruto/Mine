@@ -14,6 +14,12 @@
 //     `validate()` 检查 `resolve()` 结果非空;`record()` 阶段只信任 `validate()` 过。
 //   - **validate() 幂等**:连续两次都 Ok,且不改任何可观测状态
 //     (RenderGraph.ValidateIsIdempotent)。
+//   - **创建入口在本文件里**:`create_render_graph()` 与 `IRenderGraph` 同层可见。
+//     它原先只声明在 `src/scene/scene_internal.h`,于是"只 include 公共头"的
+//     上层代码根本构造不出图(编译期 `error C2039: create_render_graph 不是
+//     magicblocks::scene 的成员`)—— 「跑 RenderGraph」这条抽象链是断的。
+//     工厂放在公共头的理由与 `create_recorder()` 完全一致:接口公开了、造不出来
+//     等于没公开。**实现仍在 src/scene/**,所以本头不含任何后端/`Vk*` 类型(G3)。
 //   - **先写后读**:读一个还没被任何 pass 写过的附件 = 非法(RejectsReadBeforeWrite);
 //     引用不存在的 producer、前向引用(读后面的 pass 的输出)同样非法。
 //
@@ -69,6 +75,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -455,5 +462,26 @@ class IRenderGraph {
  protected:
   IRenderGraph() = default;
 };
+
+// ---------------------------------------------------------------- 工厂(公共入口)
+//
+// 造一张空的渲染图。返回的对象由调用方持有;`add_pass()` 之前不可用于录制。
+//
+// 拿到之后,上层只靠**这一个头**就能完整跑通:
+//
+//   #include "magicblocks/scene/render_graph.h"   // 不碰 src/scene/**
+//   auto graph = scene::create_render_graph();
+//   graph->add_pass(desc);                         // 声明
+//   auto v = graph->validate();                    // 校验
+//   auto plan = graph->plan_record(request);       // 算录制序(R1:不是"执行")
+//   graph->record(list, plan.take());              // 把 pass 边界录进命令列表
+//
+// 注意最后两步就是**执行入口**:本层只录制,不提交、不等待。不存在、也不得新增
+// 一个"等全部 pass 完成"的 `execute()` —— 那会变成每帧一次的同步点(R1)。
+// 提交与呈现交给调用方既有的异步帧环。
+//
+// `std::unique_ptr` 的删除器在头文件里就完整可见(默认 delete),所以调用方
+// 持有它不需要另外知道任何实现细节。
+std::unique_ptr<IRenderGraph> create_render_graph();
 
 }  // namespace magicblocks::scene
