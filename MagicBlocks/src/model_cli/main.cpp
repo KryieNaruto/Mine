@@ -305,14 +305,6 @@ std::string render_model(dev::IRenderDevice& device, const Args& a, const std::s
     float normal_matrix[16];
   } pc{};
   std::memcpy(pc.view_proj, camera->view_proj_matrix().m, sizeof(float) * 16);
-  // 诊断：把真正推给 GPU 的 view_proj 打出来。
-  // 这条日志存在的理由：矩阵布局装饰（RowMajor/ColMajor）与 CPU 侧 Mat4 的
-  // 行列约定一旦方向相反，整幅图会变成纯背景，而全程零报错 —— 只有把实际
-  // 推送的 16 个 float 打出来，才能区分"矩阵错"和"顶点流没进来"。
-  std::fprintf(stderr, "[diag] view_proj:");
-  for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %g", pc.view_proj[i]);
-  std::fprintf(stderr, "\n[diag] bounds radius=%f empty=%d idx=%u\n", mesh->bounds().radius(),
-               (int)mesh->bounds().empty, mesh->index_count());
   pc.normal_matrix[0] = pc.normal_matrix[5] = pc.normal_matrix[10] = pc.normal_matrix[15] = 1.0f;
   if (auto s = cmd.value()->push_constants(cmd.value()->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
     return "push_constants 失败: " + s.message;
@@ -348,18 +340,6 @@ std::string render_model(dev::IRenderDevice& device, const Args& a, const std::s
   img.width = static_cast<std::uint32_t>(w);
   img.height = static_cast<std::uint32_t>(h);
   img.pixels = std::move(rgba);
-  // 诊断：统计非清屏色像素数。纯背景 = 0 说明几何没进光栅，
-  // 与"矩阵方向错"是同一类静默失败（零报错、exit=0、had_draw=true）。
-  {
-    const std::uint8_t br = img.pixels[0], bg = img.pixels[1], bb = img.pixels[2];
-    int nonbg = 0;
-    for (int i = 0; i < w * h; ++i) {
-      const std::uint8_t* p = img.pixels.data() + i * 4;
-      if (p[0] != br || p[1] != bg || p[2] != bb) ++nonbg;
-    }
-    std::fprintf(stderr, "[diag] clear=(%u,%u,%u) non-background=%d / %d\n", br, bg, bb, nonbg,
-                 w * h);
-  }
   std::string err;
   if (!magicblocks::write_png_rgba8(out, img, &err)) return "写 PNG 失败: " + err;
   return std::string();

@@ -493,20 +493,6 @@ class StackRenderer final : public IStackRenderer {
 
     const std::uint32_t w = desc.width;
     const std::uint32_t h = desc.height;
-    {  // [临时诊断] 打印 record_frame 的真实输入
-      std::fprintf(stderr, "[DIAG] n_inst=%u w=%u h=%u sizeof(Inst)=%zu inner_enabled=%d\n",
-                   n_inst, w, h, sizeof(mbp::InstanceAttribs),
-                   static_cast<int>(desc.inner_pass_enabled));
-      std::fprintf(stderr, "[DIAG] view_proj = ");
-      for (int i = 0; i < 16; ++i) std::fprintf(stderr, "%.3f ", desc.view_proj[i]);
-      std::fprintf(stderr, "\n");
-      for (std::size_t i = 0; i < surface_instances_.size() && i < 4; ++i) {
-        const auto& a = surface_instances_[i];
-        std::fprintf(stderr, "[DIAG] inst[%zu] s=%.3f t=(%.3f,%.3f,%.3f) bc=(%.2f,%.2f,%.2f,%.2f)\n",
-                     i, a.model[0], a.model[12], a.model[13], a.model[14],
-                     a.base_color[0], a.base_color[1], a.base_color[2], a.base_color[3]);
-      }
-    }
     if (w == 0 || h == 0) {
       return StackStatus::Fail(StackCode::OutOfGrid, "record_frame: 尺寸为 0");
     }
