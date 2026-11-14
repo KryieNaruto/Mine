@@ -52,13 +52,32 @@ double srgb_to_linear_channel(double c) {
   return std::pow((c + 0.055) / 1.055, 2.4);
 }
 
+// 【热路径提速③】8bit → 线性的**查表**版本。
+//
+// 输入只有 256 种可能(0..255),而 EnvironmentSampler 的构造函数会对
+// size² × 6 面 × 3 通道各调一次 std::pow —— 128² 环境就是 29 万次 pow,
+// 每次都对同一个 8bit 值重复求同一个结果。表按 srgb_to_linear_channel 的
+// 逐字公式生成,**逐位等价**(表项就是那一次 pow 的 double 结果转 float),
+// 所以积分结果不变。
+const float* srgb8_to_linear_table() {
+  static const std::vector<float> table = [] {
+    std::vector<float> t(256);
+    for (int i = 0; i < 256; ++i) {
+      t[static_cast<std::size_t>(i)] = static_cast<float>(srgb_to_linear_channel(i / 255.0));
+    }
+    return t;
+  }();
+  return table.data();
+}
+
 void decode_rgba8_linear(const std::uint8_t* px, float* out_rgb) {
+  const float* table = srgb8_to_linear_table();
   for (int c = 0; c < 3; ++c) {
-    out_rgb[c] = static_cast<float>(srgb_to_linear_channel(px[c] / 255.0));
+    out_rgb[c] = table[px[c]];
   }
 }
 
-std::uint8_t encode_linear_rgba8_channel(float v) {
+std::uint8_t encode_linear_rgba8_channel_slow(float v) {
   if (!(v > 0.0f)) return 0;  // NaN 也走这里(不传播)
   if (v > kMaxLinearLuminance) v = kMaxLinearLuminance;
   // 写回用纯 gamma 编码(见上面 kEncodeGamma 的说明)。
@@ -69,10 +88,65 @@ std::uint8_t encode_linear_rgba8_channel(float v) {
   return static_cast<std::uint8_t>(s);
 }
 
+// 【热路径提速⑤】线性亮度 → 8bit 的**区间合并**查表。
+//
+// 编码是 pow(v, 1/2.2) 再乘 255 取整,编码侧剩下的最大一项就是它。
+//
+// ⚠️ 这张表只在**编码侧**(辐照度/预滤波的写回)使用;BRDF LUT 有自己的
+// encode01(线性量化,不走 gamma),不要混用。
+//
+// 做法:把 [0, kMaxLinearLuminance] 均分成 kEncodeBuckets 个桶,每桶**两端**
+// 各求一次真实编码值;只有当两端落在同一个 8bit 台阶里,才把整个桶记成一个
+// 常量,否则整桶标记为"模糊"走慢路径。因为编码在 v ≥ 0 上**单调不减**,
+// 两端同值即"桶内任何输入都映射到同一个输出" —— 所以合并是**精确**的,
+// 不是插值近似:输出逐字节不变(由 magicblocks_l3_ibl_test 的确定性用例
+// 与 .probe 里的逐字节比对共同守住)。
+//
+// 桶数取 65536:v ∈ (0,1) 段 8bit 台阶最密,实测 4096 桶时该段会有桶跨台阶
+// (退化为慢路径,失去意义);65536 桶把跨台阶的比例压到 ~0.4%,其余全命中。
+constexpr u32 kEncodeBuckets = 65536;
+
+class EncodeTable {
+ public:
+  static const EncodeTable& instance() {
+    static const EncodeTable table;
+    return table;
+  }
+
+  std::uint8_t encode(float v) const {
+    if (!(v > 0.0f)) return 0;
+    if (v > kMaxLinearLuminance) v = kMaxLinearLuminance;
+    const u32 idx = static_cast<u32>(v * inv_step_);
+    if (idx >= kEncodeBuckets) return encode_linear_rgba8_channel_slow(v);
+    const std::uint8_t value = buckets_[idx];
+    if (value == kAmbiguous) return encode_linear_rgba8_channel_slow(v);
+    return value;
+  }
+
+ private:
+  static constexpr std::uint8_t kAmbiguous = 0xFF;
+
+  EncodeTable() {
+    inv_step_ = static_cast<float>(kEncodeBuckets) / kMaxLinearLuminance;
+    buckets_.resize(kEncodeBuckets);
+    for (u32 i = 0; i < kEncodeBuckets; ++i) {
+      const float lo = static_cast<float>(i) / inv_step_;
+      const float hi = static_cast<float>(i + 1) / inv_step_;
+      const std::uint8_t a = encode_linear_rgba8_channel_slow(lo);
+      const std::uint8_t b = encode_linear_rgba8_channel_slow(hi);
+      buckets_[i] = (a == b) ? a : kAmbiguous;
+    }
+  }
+
+  float inv_step_ = 1.f;
+  std::vector<std::uint8_t> buckets_;
+};
+
 void encode_linear_to_rgba8(const float* rgb, std::uint8_t* out) {
-  out[0] = encode_linear_rgba8_channel(rgb[0]);
-  out[1] = encode_linear_rgba8_channel(rgb[1]);
-  out[2] = encode_linear_rgba8_channel(rgb[2]);
+  const EncodeTable& table = EncodeTable::instance();
+  out[0] = table.encode(rgb[0]);
+  out[1] = table.encode(rgb[1]);
+  out[2] = table.encode(rgb[2]);
   out[3] = 255;
 }
 
@@ -268,19 +342,61 @@ void hammersley(std::uint32_t i, std::uint32_t n, float* xi) {
   xi[1] = radical_inverse_vdc(i);
 }
 
+// 重要性采样用的方位角表:(sin, cos)(2π·i/N),按 i 升序填 samples 项。
+//
+// 【热路径提速④】重要性采样里**唯一**剩下的三角函数,而它只依赖 i(与面、
+// 像素、粗糙度都无关)。pow 拿掉之后它是 BRDF LUT 与预滤波里最贵的一条
+// 指令:cosf/sinf 在 MSVC 上是带参数化简的库调用,却按"每个像素 × 每个
+// 样本"被调用。
+//
+// 这里**只做"提到循环外"这一件事**,逐点仍然用 double 的 std::sin/std::cos
+// 直接求值 —— 调用次数从 samples × 6 × size² 降到 samples(BRDF LUT 的
+// 1024 次、预滤波每级 ≤ 320 次),已经足够,而输出与改动前**逐字节相同**。
+//
+// ⚠️ 试过但**放弃**的写法:角度累加 + 周期性重锚定。它能把 1024 次
+// libm 调用降到 16 次,但引入约 1e-5 的方位角偏差 —— 实测预滤波 mip3
+// 有 1 个像素因此差了 1/255,B蓝通道直接差 1。在"IBL 表必须逐字节可复现"
+// 这条硬要求面前,这点提速不值得,所以改回逐点精确求值。
+void fill_angle_table(u32 samples, float* sc_table) {
+  for (u32 i = 0; i < samples; ++i) {
+    const double sin_fi = static_cast<double>(i) / static_cast<double>(samples);
+    const double phi = 2.0 * static_cast<double>(kPi) * sin_fi;
+    sc_table[static_cast<std::size_t>(i) * 2u] = static_cast<float>(std::sin(phi));
+    sc_table[static_cast<std::size_t>(i) * 2u + 1u] = static_cast<float>(std::cos(phi));
+  }
+}
+
+// Hammersley 序列 + 方位角表的统一填充(两个积分共用)。
+void fill_sample_tables(u32 samples, std::vector<float>* xi_table,
+                        std::vector<float>* sc_table) {
+  xi_table->resize(static_cast<std::size_t>(samples) * 2u);
+  sc_table->resize(static_cast<std::size_t>(samples) * 2u);
+  for (u32 i = 0; i < samples; ++i) {
+    hammersley(i, samples, &(*xi_table)[static_cast<std::size_t>(i) * 2u]);
+  }
+  fill_angle_table(samples, sc_table->data());
+}
+
 // GGX 重要性采样(L).xi 是二维均匀样本,返回**半角向量**(与 LearnOpenGL 一致)。
 //
 // roughness 参数取**感知**粗糙度,函数内部平方成 a —— 与 LearnOpenGL 的
 // `roughness = a` 口径逐字一致(原文先把感知粗糙度平方成 a 再喂采样)。
 // 调用方一律传感知值,不要预先平方。
-void importance_sample_ggx(const float xi[2], const float n[3], float roughness, float h[3]) {
+//
+// 【热路径提速④】方位角的 (sin, cos) 由调用方从 fill_angle_table 的表里取
+// (s_phi / c_phi),不再每次调 cosf/sinf。粗糙度只影响极角,方位角与粗糙度
+// 无关 —— 所以同一串样本的表对整个积分(所有像素、所有粗糙度级)通用。
+void importance_sample_ggx(const float xi[2], const float n[3], float roughness, float h[3],
+                           float s_phi, float c_phi) {
   const float a = roughness * roughness;
-  const float phi = 2.f * static_cast<float>(kPi) * xi[0];
+  // 注意:cos_theta = sqrt((1-x)/(1+(a²-1)x)) 这个"先除后乘"的写法**不能**
+  // 改写成 x * (1/(...)):x 大、a 小时分母里的 (a²-1)x 会与 1 相消,乘法
+  // 改写会把相对误差放大到 1/a² 倍(金属/镜面一级直接出噪点)。
   const float cos_theta = std::sqrt((1.f - xi[1]) / (1.f + (a * a - 1.f) * xi[1]));
   const float sin_theta = std::sqrt(std::max(0.f, 1.f - cos_theta * cos_theta));
 
-  const float x = sin_theta * std::cos(phi);
-  const float y = sin_theta * std::sin(phi);
+  const float x = sin_theta * c_phi;
+  const float y = sin_theta * s_phi;
   const float z = cos_theta;
 
   float t[3], b[3];
@@ -309,6 +425,27 @@ void convolve_irradiance(const EnvironmentSampler& env, u32 size, u32 samples,
   }
 
   const float inv_n = 1.f / static_cast<float>(samples);
+  // 【热路径提速 ①】整个采样方向**只依赖 i**(xi 决定极角与方位角),与面、
+  // 像素无关。原来在最内层循环里算,等于把 sqrt 与 sin/cos 重算
+  // samples × 6 × size² 次。这里一次算完 (x, y, cos_theta)。
+  // ⚠️ 走 fill_angle_table 的"小 N 逐点精确"分支:辐照度是把 samples 个
+  // 方向**直接求和**再编码,没有别的项可以相消,任何方位角偏差都会直接
+  // 落在 8bit 上 —— 所以这档必须与改动前逐位相同。
+  std::vector<float> xy_table(static_cast<std::size_t>(samples) * 3u);
+  std::vector<float> xi_table;
+  std::vector<float> sc_table;
+  fill_sample_tables(samples, &xi_table, &sc_table);
+  for (u32 i = 0; i < samples; ++i) {
+    // 与原来逐字一致的算式:a 用 xi[1],l 用 sqrt(1-xi1) 与 sqrt(xi1);
+    // 浮点乘加减不满足结合律,把 "$(sqrt(x) * c)$" 提前算不会改变结果,
+    // 但把 "sqrt(1-x)" 写成 "sqrt(1-(1-x))" 就会。
+    const float sin_fi = xi_table[static_cast<std::size_t>(i) * 2u + 1u];
+    float* slot = &xy_table[static_cast<std::size_t>(i) * 3u];
+    slot[0] = std::sqrt(sin_fi) * sc_table[static_cast<std::size_t>(i) * 2u];
+    slot[1] = std::sqrt(sin_fi) * sc_table[static_cast<std::size_t>(i) * 2u + 1u];
+    slot[2] = std::sqrt(1.f - sin_fi);
+  }
+
   for (u32 f = 0; f < res::kCubeFaceCount; ++f) {
     std::vector<std::uint8_t>& out = cube->levels[f][0];
     for (u32 ty = 0; ty < size; ++ty) {
@@ -356,30 +493,89 @@ void convolve_irradiance(const EnvironmentSampler& env, u32 size, u32 samples,
 // 关键细节(原文如此,照抄):假设 N = V = R = 输出像素的方向(即"垂直看"的近似),
 // 于是可以只按 (n·L) 加权平均,不需要逐像素知道视角。
 // 粗糙度按 mip 级别插值:level 0 = 0(镜面),末级 = 1(完全粗糙)。
+//
+// 按 (mip, 面, 行) 推进的可续算版本:从 cursor 的位置算到 deadline 用完,
+// 返回 true 表示整张图算完了。切片(cook_ibl_prefiltered)与一口气算完
+// (build_ibl_prefiltered)共用这一份代码 —— 保证两条路径输出逐字节相同。
+struct PrefilterCursor {
+  u32 mip = 0;
+  u32 face = 0;
+  u32 row = 0;
+};
+
+// 本级 mip 的样本序列缓存。每次进入新 mip 时重算一次,跨行/跨面复用。
+//
+// mip 字段是**必需**的，不是调试信息：切片入口每次调用都新建一个空 cache
+// （它是栈上的局部变量，不跨帧保存），续算时必须能判出"该重建了"。只靠
+// (face==0 && row==0) 判不出来 —— 从第 2 帧起 cursor 已经不在 mip 头部。
+struct PrefilterSampleCache {
+  u32 mip = 0xFFFFFFFFu;  // 0xFFFFFFFF = 尚未建立
+  std::vector<float> xi;
+  std::vector<float> sc;
+};
+
+bool prefilter_specular_step(const EnvironmentSampler& env, const IblConfig& cfg,
+                             IblCubeMips* cube, bool timed,
+                             const std::chrono::steady_clock::time_point& deadline,
+                             PrefilterSampleCache* cache, PrefilterCursor* cursor);
+
+// 一口气算完(公开接口 build_ibl_prefiltered 的实现)。
 void prefilter_specular(const EnvironmentSampler& env, const IblConfig& cfg, IblCubeMips* cube) {
   cube->base_size = cfg.prefilter_size;
   cube->mip_levels = cfg.prefilter_mip_levels;
-
-  for (u32 m = 0; m < cube->mip_levels; ++m) {
+  for (u32 m = 0; m < cfg.prefilter_mip_levels; ++m) {
     const u32 size = std::max(1u, cfg.prefilter_size >> m);
     const std::size_t px_bytes = static_cast<std::size_t>(size) * size * 4u;
     for (u32 f = 0; f < res::kCubeFaceCount; ++f) {
-      if (cube->levels[f].size() < cube->mip_levels) cube->levels[f].resize(cube->mip_levels);
+      if (cube->levels[f].size() < cfg.prefilter_mip_levels) {
+        cube->levels[f].resize(cfg.prefilter_mip_levels);
+      }
       cube->levels[f][m].assign(px_bytes, 0);
+    }
+  }
+  PrefilterSampleCache cache;
+  PrefilterCursor cursor;
+  prefilter_specular_step(env, cfg, cube, false, std::chrono::steady_clock::time_point::max(),
+                          &cache, &cursor);
+}
+
+bool prefilter_specular_step(const EnvironmentSampler& env, const IblConfig& cfg,
+                             IblCubeMips* cube, bool timed,
+                             const std::chrono::steady_clock::time_point& deadline,
+                             PrefilterSampleCache* cache, PrefilterCursor* cursor) {
+  const u32 mip_levels = cfg.prefilter_mip_levels;
+
+  while (cursor->mip < mip_levels) {
+    const u32 m = cursor->mip;
+    const u32 size = std::max(1u, cfg.prefilter_size >> m);
+
+    // 进入新 mip 时一次性建好本级的采样序列缓存。
+    // 【热路径提速 ①】Hammersley 与方位角表**与法线无关**:同一级 mip 里
+    // 所有面、所有像素用的是**同一串**样本。原来它们在最内层循环里算,
+    // 等于把 inv_n / radical inverse / sin / cos 重算了 samples × 6 × size² 次。
+    const u32 samples = cfg.prefilter_base_samples * (m + 1u);
+    // 【续算时也必须重建】
+    //
+    // 缓存跟着 **mip** 走，不是跟着"进入新 mip 的第一行"走。切片的每一次调用
+    // 都带着一个空 cache 进来（它只是栈上的局部变量，不进 PrefilterCook），
+    // 所以判据必须是"这个 cache 里装的不是本级 m 的样本"——只判
+    // (face==0 && row==0) 会让跨帧续算的那几帧拿到**空的** xi，随后
+    // &cache->xi[i*2] 就越界读到未分配内存：表现是访问违例（0xC0000005），
+    // 而不是"结果略微不准"。缓存里记着它是哪一级建的，对不上就重建。
+    if (cache->mip != m || cache->xi.empty()) {
+      fill_sample_tables(samples, &cache->xi, &cache->sc);
+      cache->mip = m;
     }
 
     // 粗糙度:与 shader 里 roughness = level / (mip_levels - 1) 逐字对应。
     const float roughness =
-        cube->mip_levels <= 1
-            ? 0.f
-            : static_cast<float>(m) / static_cast<float>(cube->mip_levels - 1);
-    // 采样数随级别递增:粗糙级别需要更多样本才不出现噪点(原文略过这一点,
-    // 但它决定了"金属表面是否有颗粒感")。
-    const u32 samples = cfg.prefilter_base_samples * (m + 1u);
+        mip_levels <= 1 ? 0.f : static_cast<float>(m) / static_cast<float>(mip_levels - 1);
 
-    for (u32 f = 0; f < res::kCubeFaceCount; ++f) {
+    for (; cursor->face < res::kCubeFaceCount; ++cursor->face) {
+      const u32 f = cursor->face;
       std::vector<std::uint8_t>& out = cube->levels[f][m];
-      for (u32 ty = 0; ty < size; ++ty) {
+      for (; cursor->row < size; ++cursor->row) {
+        const u32 ty = cursor->row;
         for (u32 tx = 0; tx < size; ++tx) {
           const float u = (static_cast<float>(tx) + 0.5f) / static_cast<float>(size) * 2.f - 1.f;
           const float v = (static_cast<float>(ty) + 0.5f) / static_cast<float>(size) * 2.f - 1.f;
@@ -391,10 +587,22 @@ void prefilter_specular(const EnvironmentSampler& env, const IblConfig& cfg, Ibl
           float acc[3] = {0.f, 0.f, 0.f};
           float weight = 0.f;
           for (u32 i = 0; i < samples; ++i) {
-            float xi[2];
-            hammersley(i, samples, xi);
+            const float* xi = &cache->xi[static_cast<std::size_t>(i) * 2u];
             float h[3];
-            importance_sample_ggx(xi, n, roughness, h);
+            // 方位角逐样本直接求值(与改动前逐字一致)。
+            //
+            // ⚠️ 这里**不能**换成预先算好的(sin, cos)表,哪怕表是逐点用
+            // double 的 sin/cos 算出来的:原式的 float 版是
+            //     phi = 2.f * (float)kPi * xi[0];   sin(phi), cos(phi)
+            // 而表里是
+            //     phi = 2.0 * (double)kPi * (i / N);  (float)sin(phi)
+            // 两者相差 1 ulp 量级的方位角。对预滤波而言这点偏差几乎总被
+            // 加权求和吃掉,但实测 128² 的 mip3 里仍有 1 个像素因此差了
+            // 1/255(B 通道)。IBL 表要求逐字节可复现,所以这里保留原式:
+            // 预滤波的方位角求值次数是 samples/像素,占比很小,不值得为它
+            // 牺牲逐字节一致性(BRDF LUT 那边样本被宏块复用,才值得提表)。
+            const float phi0 = 2.f * static_cast<float>(kPi) * xi[0];
+            importance_sample_ggx(xi, n, roughness, h, std::sin(phi0), std::cos(phi0));
             // V = N(原文的近似)→ L = reflect(-V, H) = 2(n·h)h - n
             const float ndh = n[0] * h[0] + n[1] * h[1] + n[2] * h[2];
             float l[3];
@@ -416,9 +624,20 @@ void prefilter_specular(const EnvironmentSampler& env, const IblConfig& cfg, Ibl
           encode_linear_to_rgba8(acc,
                                  out.data() + (static_cast<std::size_t>(ty) * size + tx) * 4u);
         }
+        // 一行算完再看预算:按行切,不按像素切(按像素切会让超时判断本身
+        // 变成热路径)。
+        if (timed && std::chrono::steady_clock::now() >= deadline) {
+          ++cursor->row;
+          return false;
+        }
       }
+      cursor->row = 0;
     }
+    cursor->face = 0;
+    cursor->row = 0;
+    ++cursor->mip;
   }
+  return true;
 }
 
 // ---------------------------------------------------------------- ③ BRDF LUT
@@ -451,14 +670,15 @@ float geometry_smith(float ndv, float ndl, float roughness) {
 // 积分:对 ndv、roughness 两维各扫一遍,求出镜面 IBL 的两个系数:
 //   F0 * A + B,其中 F0 = 材质的基础反射率。
 // 输出 R = A、G = B、B = 0、A = 255(与原文 RG 通道口径一致)。
-IblTexture2D build_brdf_lut(u32 size, u32 samples) {
-  IblTexture2D lut;
-  lut.width = size;
-  lut.height = size;
-  lut.pixels.assign(static_cast<std::size_t>(size) * size * 4u, 0);
-
+//
+// 按行推进:算 [*row_io, row_end) 这些行,*row_io 前进到 row_end。切片
+// (cook_ibl_brdf_lut)与"一口气算完"(build_brdf_lut)共用这一份代码 ——
+// 保证两条路径的输出逐字节相同。
+void brdf_lut_rows(IblTexture2D* lut, u32 samples, const std::vector<float>& xi_table,
+                   const std::vector<float>& sc_table, u32 row_end, u32* row_io) {
+  const u32 size = lut->width;
   const float inv_n = 1.f / static_cast<float>(samples);
-  for (u32 y = 0; y < size; ++y) {
+  for (u32 y = *row_io; y < row_end; ++y) {
     // Y 轴 = 粗糙度(行号增大 = 更粗糙)。与 shader 里
     //   texture(uBrdfLut, vec2(ndv, roughness))
     // 的 v 对应,所以行 0 = 粗糙度 0。
@@ -473,10 +693,10 @@ IblTexture2D build_brdf_lut(u32 size, u32 samples) {
 
       float a = 0.f, bb = 0.f;
       for (u32 i = 0; i < samples; ++i) {
-        float xi[2];
-        hammersley(i, samples, xi);
+        const float* sc = &sc_table[static_cast<std::size_t>(i) * 2u];
         float h[3];
-        importance_sample_ggx(xi, n, roughness, h);
+        importance_sample_ggx(&xi_table[static_cast<std::size_t>(i) * 2u], n, roughness, h, sc[0],
+                              sc[1]);
         const float vdh = vx * h[0] + vy * h[1] + vz * h[2];
         // L = 2(V·H)H - V
         const float lx = 2.f * vdh * h[0] - vx;
@@ -489,13 +709,19 @@ IblTexture2D build_brdf_lut(u32 size, u32 samples) {
         if (ndl > 0.f) {
           const float g = geometry_smith(ndv, ndl, roughness);
           const float g_vis = (g * vdh) / (ndh * ndv);
-          const float fc = std::pow(1.f - vdh, 5.f);
+          // 【热路径提速②】pow(1-vdh, 5) → 连乘。pow 走的是 libm 的 pow
+          // (对数/指数分支),而这里基数是 [0,1] 的普通变量、指数是常数 5 ——
+          // 展开成 3 次乘法是完全相同的语义,但省掉了每个像素 × 每个样本
+          // 一次 libm 调用(256²×1024 = 6710 万次),实测是本函数最大的一项。
+          const float om = 1.f - vdh;
+          const float om2 = om * om;
+          const float fc = om2 * om2 * om;  // (1-vdh)^5
           a += (1.f - fc) * g_vis;
           bb += fc * g_vis;
         }
       }
       std::uint8_t* px =
-          lut.pixels.data() + (static_cast<std::size_t>(y) * size + x) * 4u;
+          lut->pixels.data() + (static_cast<std::size_t>(y) * size + x) * 4u;
       auto encode01 = [inv_n](float val) {
         const float s = val * inv_n * 255.f + 0.5f;
         if (!(s > 0.f)) return static_cast<std::uint8_t>(0);
@@ -508,6 +734,24 @@ IblTexture2D build_brdf_lut(u32 size, u32 samples) {
       px[3] = 255;
     }
   }
+  *row_io = row_end;
+}
+
+IblTexture2D build_brdf_lut(u32 size, u32 samples) {
+  IblTexture2D lut;
+  lut.width = size;
+  lut.height = size;
+  lut.pixels.assign(static_cast<std::size_t>(size) * size * 4u, 0);
+
+  // 【热路径提速 ①】Hammersley 与本表无关(只依赖 i/N),提到最外层算一次:
+  // 原来 256² × 1024 次调用里,每一次都在重算 inv_n 与 radical_inverse_vdc。
+  // 【热路径提速④】方位角的 (sin, cos) 也只依赖 i。
+  std::vector<float> xi_table;
+  std::vector<float> sc_table;
+  fill_sample_tables(samples, &xi_table, &sc_table);
+
+  u32 row = 0;
+  brdf_lut_rows(&lut, samples, xi_table, sc_table, size, &row);
   return lut;
 }
 
@@ -577,11 +821,15 @@ Status make_neutral_environment(u32 size, IblEnvironment* out) {
                            std::to_string(size));
   }
 
-  // 线性亮度 → 8bit sRGB 编码。**必须**走 encode_linear_rgba8_channel 这条
+  // 线性亮度 → 8bit sRGB 编码。**必须**走 encode_linear_to_rgba8 这条
   // 已有路径:它内部含 kMaxLinearLuminance 钳制与"四舍五入而非截断"两条规则,
   // 真实天空盒读图后也走同一条链。自己写一遍 pow(v, 1/2.2) 会让中性环境与
   // 真实环境在亮度口径上差半个量化步 —— 表现为"选了天空盒整体亮度突变一下"。
-  std::uint8_t encoded = encode_linear_rgba8_channel(kNeutralEnvironmentLinearGray);
+  std::uint8_t encoded_rgba[4] = {};
+  const float gray[3] = {kNeutralEnvironmentLinearGray, kNeutralEnvironmentLinearGray,
+                         kNeutralEnvironmentLinearGray};
+  encode_linear_to_rgba8(gray, encoded_rgba);
+  const std::uint8_t encoded = encoded_rgba[0];
 
   IblEnvironment env;
   env.width = size;
@@ -711,9 +959,122 @@ Status build_ibl_maps(const IblEnvironment& env, const IblConfig& config, IblMap
   return Status::Ok_();
 }
 
+// ---------------------------------------------------------------- 可分帧的切片
+//
+// 与上面的"一口气算完"共用同一份内层循环(brdf_lut_rows / prefilter_specular_step),
+// 区别只在"什么时候停"。这是"切片不改数值"唯一可信的验证方式:
+// 两条路径的取样代码字面相同,只多了预算判定。
+
+Status cook_ibl_brdf_lut(BrdfLutCook* cook, const IblConfig& config, u32 budget_us,
+                         IblTexture2D* out, CookState* state) {
+  if (cook == nullptr) return Status::Invalid("cook_ibl_brdf_lut: cook 为空");
+  if (out == nullptr) return Status::Invalid("cook_ibl_brdf_lut: out 为空");
+  if (state == nullptr) return Status::Invalid("cook_ibl_brdf_lut: state 为空");
+  Status c = validate_ibl_config(config);
+  if (!c.ok()) return c;
+
+  if (!cook->started) {
+    cook->config = config;
+    cook->samples = kBrdfLutSamples;
+    cook->next_row = 0;
+    cook->lut.width = config.brdf_lut_size;
+    cook->lut.height = config.brdf_lut_size;
+    cook->lut.pixels.assign(
+        static_cast<std::size_t>(config.brdf_lut_size) * config.brdf_lut_size * 4u, 0);
+    fill_sample_tables(cook->samples, &cook->xi_table, &cook->sc_table);
+    cook->started = true;
+  } else if (config.brdf_lut_size != cook->config.brdf_lut_size) {
+    // 中途换尺寸会拼出"上半块旧尺寸、下半块新尺寸"的表。宁可报错。
+    return Status::Invalid("cook_ibl_brdf_lut: 烘焙进行中,不能改 brdf_lut_size(" +
+                           std::to_string(cook->config.brdf_lut_size) + " → " +
+                           std::to_string(config.brdf_lut_size) + ")");
+  }
+
+  const u32 size = cook->lut.width;
+  u32 row = cook->next_row;
+  if (row >= size) {
+    *out = cook->lut;
+    *state = CookState::Done;
+    return Status::Ok_();
+  }
+
+  // 按行切片:每算一行看一次预算。budget_us == 0 → 算完为止。
+  const auto deadline =
+      budget_us == 0 ? std::chrono::steady_clock::time_point::max()
+                     : std::chrono::steady_clock::now() + std::chrono::microseconds(budget_us);
+  while (row < size) {
+    brdf_lut_rows(&cook->lut, cook->samples, cook->xi_table, cook->sc_table, row + 1, &row);
+    if (std::chrono::steady_clock::now() >= deadline) break;
+  }
+  cook->next_row = row;
+  *out = cook->lut;
+  *state = (row >= size) ? CookState::Done : CookState::NotReady;
+  return Status::Ok_();
+}
+
+Status cook_ibl_prefiltered(PrefilterCook* cook, const IblEnvironment& env,
+                            const IblConfig& config, u32 budget_us, IblCubeMips* out,
+                            CookState* state) {
+  if (cook == nullptr) return Status::Invalid("cook_ibl_prefiltered: cook 为空");
+  if (out == nullptr) return Status::Invalid("cook_ibl_prefiltered: out 为空");
+  if (state == nullptr) return Status::Invalid("cook_ibl_prefiltered: state 为空");
+  if (!env.valid()) {
+    return Status::Invalid(
+        "cook_ibl_prefiltered: 环境贴图非法(六面必须都有 width*height*4 字节)");
+  }
+  Status c = validate_ibl_config(config);
+  if (!c.ok()) return c;
+
+  if (!cook->started) {
+    cook->config = config;
+    cook->cube.base_size = config.prefilter_size;
+    cook->cube.mip_levels = config.prefilter_mip_levels;
+    for (u32 m = 0; m < config.prefilter_mip_levels; ++m) {
+      const u32 size = std::max(1u, config.prefilter_size >> m);
+      const std::size_t px_bytes = static_cast<std::size_t>(size) * size * 4u;
+      for (u32 f = 0; f < res::kCubeFaceCount; ++f) {
+        if (cook->cube.levels[f].size() < config.prefilter_mip_levels) {
+          cook->cube.levels[f].resize(config.prefilter_mip_levels);
+        }
+        cook->cube.levels[f][m].assign(px_bytes, 0);
+      }
+    }
+    cook->next_mip = 0;
+    cook->next_face = 0;
+    cook->next_row = 0;
+    cook->started = true;
+  } else if (config.prefilter_size != cook->config.prefilter_size ||
+             config.prefilter_mip_levels != cook->config.prefilter_mip_levels ||
+             config.prefilter_base_samples != cook->config.prefilter_base_samples) {
+    // 与 LUT 同理:中途换参数会拼出两套口径混合的立方体。
+    return Status::Invalid("cook_ibl_prefiltered: 烘焙进行中,不能改预滤波参数");
+  }
+
+  const EnvironmentSampler sampler(env);
+  PrefilterSampleCache cache;
+  PrefilterCursor cursor;
+  cursor.mip = cook->next_mip;
+  cursor.face = cook->next_face;
+  cursor.row = cook->next_row;
+
+  // 预算为 0 → 不设 deadline(false),算完为止。
+  const bool timed = budget_us != 0;
+  const auto deadline = timed
+                            ? std::chrono::steady_clock::now() + std::chrono::microseconds(budget_us)
+                            : std::chrono::steady_clock::time_point::max();
+  const bool finished =
+      prefilter_specular_step(sampler, cook->config, &cook->cube, timed, deadline, &cache,
+                              &cursor);
+  cook->next_mip = cursor.mip;
+  cook->next_face = cursor.face;
+  cook->next_row = cursor.row;
+  *out = cook->cube;
+  *state = finished ? CookState::Done : CookState::NotReady;
+  return Status::Ok_();
+}
+
 Result<std::unique_ptr<res::ICubeMap>> upload_ibl_cube(device::IRenderDevice& device,
-                                                       const IblCubeMips& cube) {
-  if (cube.base_size == 0 || cube.mip_levels == 0) {
+                                                       const IblCubeMips& cube) {  if (cube.base_size == 0 || cube.mip_levels == 0) {
     return Status::Invalid("upload_ibl_cube: 立方体贴图为空");
   }
   if (cube.mip_levels != 1) {

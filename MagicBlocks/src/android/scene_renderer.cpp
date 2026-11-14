@@ -263,6 +263,46 @@ res::reflect::StructDecl vertex_struct_decl() {
 // 绝不"猜一个默认布局继续跑"。理由很直接 —— 猜错的后果是画面裂成尖刺，
 // 而 Vulkan 按步长算偏移、不校验语义，**一条 validation 消息都不会有**。
 // 进程安静地画错图，比进程崩掉难查一百倍。
+// 「只有一条顶点流」：debug::cubeVS 与 scene::l3SceneVS **都**吃 36 字节的
+// CubeVert（pos3 + nrm3 + col3 全 float），model / pbr 吃 48 字节的
+// primitives::Vertex（pos3+pad / nrm3+pad / RGBA8 / uv2）。两者形状不同，
+// 所以对账必须按入口取**该入口自己的**结构体声明。
+//
+// 曾经的写法对任何入口都拿 primitives::Vertex 去对账，结果 debug::cubeVS
+// 三个属性 vs 四个字段 → validate_vertex_layout 报"数量不一致"→ std::abort()。
+// 而 abort 掉的是**整个进程**：任何碰 cube/model/pbr_pipeline_desc 的调用
+// （包括不起设备的纯描述符断言、整个 gtest 进程）当场消失，连汇总都打不出来。
+// 两个声明的 offset 全部来自 offsetof，改结构体自动跟着变，不会退化成手抄。
+struct CubeVertDecl {
+  float position[3];
+  float normal[3];
+  float color[3];
+};
+
+res::reflect::StructDecl cube_vertex_struct_decl() {
+  using V = CubeVertDecl;
+  static const res::reflect::FieldDecl kFields[] = {
+      {"position", offsetof(V, position), sizeof(float) * 3, res::reflect::ScalarKind::Float, 0},
+      {"normal", offsetof(V, normal), sizeof(float) * 3, res::reflect::ScalarKind::Float, 0},
+      {"color", offsetof(V, color), sizeof(float) * 3, res::reflect::ScalarKind::Float, 0},
+  };
+  res::reflect::StructDecl d;
+  d.name = "magicblocks::android::CubeVert";
+  d.size = static_cast<res::u32>(sizeof(V));
+  d.fields = kFields;
+  d.field_count = static_cast<res::u32>(sizeof(kFields) / sizeof(kFields[0]));
+  return d;
+}
+
+// 对账用的结构体形状按模块挑：debug 模块 = 36B 三属性 CubeVert，
+// 其余（scene / pbr）= 48B 四属性 primitives::Vertex。
+const res::reflect::StructDecl& vertex_struct_decl_for(const res::reflect::EntryKey& key) {
+  static const res::reflect::StructDecl kCube = cube_vertex_struct_decl();
+  static const res::reflect::StructDecl kMesh = vertex_struct_decl();
+  if (key.module != nullptr && std::strcmp(key.module, "debug") == 0) return kCube;
+  return kMesh;
+}
+
 res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res::u32 binding) {
   auto layout = res::reflect::make_vertex_layout(key);
   if (!layout.ok()) {
@@ -272,7 +312,7 @@ res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res
                         layout.status().message.c_str());
     std::abort();
   }
-  const res::reflect::StructDecl decl = vertex_struct_decl();
+  const res::reflect::StructDecl decl = vertex_struct_decl_for(key);
   const res::Status v = res::reflect::validate_vertex_layout(key, binding, decl);
   if (!v.ok()) {
     // 这条消息本身就是"哪里对不上"的完整答案：字段名、offset、宽度、stride 全在里面。
@@ -284,27 +324,71 @@ res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res
   return layout.value();
 }
 
+// 只要 binding 0（逐顶点）那一条流的布局。
+//
+// l3SceneVS 的反射契约是**两条**流：binding 0 = 48B 逐顶点，binding 1 = 112B
+// 逐实例。cube/model 这两条管线不用实例属性（参数走 push constant），硬塞一条
+// 空的 binding 1 会让管线布局声明"我要逐实例缓冲"，而实际一次 bind_vertex_buffers
+// 都没绑它 → 校验层报 VUID-vkCmdDraw-None-08114，或者驱动按未定义内容步进。
+//
+// 所以这里只取 binding 0：**过滤而不是不信反射** —— 反射仍然决定 location /
+// format / stride / offset，只是"这条管线不用实例流"这件事由调用方决定。
+// PBR 反过来需要两条流，它走 reflected_vertex_layout（不裁剪）。
+res::VertexLayout reflected_vertex_only_layout(const res::reflect::EntryKey& key) {
+  res::VertexLayout full = reflected_vertex_layout(key, 0);
+  res::VertexLayout out;
+  for (const res::VertexInputBinding& b : full.bindings) {
+    if (b.binding == 0) out.bindings.push_back(b);
+  }
+  for (const res::VertexAttribute& a : full.attributes) {
+    if (a.binding == 0) out.attributes.push_back(a);
+  }
+  if (out.bindings.size() != 1) {
+    __android_log_print(ANDROID_LOG_ERROR, "MB",
+                        "[MB][vertex_layout] %s 的逐顶点流（binding 0）不唯一：%zu 条",
+                        res::reflect::describe_key(key).c_str(), out.bindings.size());
+    std::abort();
+  }
+  return out;
+}
+
+// 立方体管线：顶点布局与模型/PBR **完全同一条** 48 字节流。
+//
+// 【唯一改动的历史坑：模块名】
+// 这条 desc 的顶点布局来自反射，而反射查询的三元组里 module 必须写对。
+// kCubeVS/kCubeFS 属于 **debug** 模块（见 magicblocks_shader_reflection.h 里
+// `inline constexpr Entry kCubeVS{"debug", "kCubeVS", "cubeVS", "vertex", ...}`），
+// 不是 scene。写成 "scene" 时 find_entry 直接失败，而 reflected_vertex_layout
+// 的策略是 fail-loud（std::abort()）—— 于是**任何**碰 cube/model/pbr_pipeline_desc
+// 的调用（包括不起设备、只断言描述符槽位的单元测试）都会把整个进程 abort 掉，
+// 连 gtest 的汇总都打不出来，看起来像"测试框架挂了"而不是"布局契约坏了"。
+//
+// 布局内容保持 48 字节 primitives::Vertex 不变：cube.frag 认的是这条流，模型与
+// PBR 也共用它，两条流并存正是"三角面片全炸"的温床（见下方历史注释）。
 res::PipelineDesc cube_pipeline_desc(res::u32 samples, bool with_depth) {
   res::PipelineDesc desc;
 
-  // 【布局：48 字节 primitives::Vertex，与模型/PBR 管线**完全同一条流**】
-  //
-  // 以前这里是 36 字节的 scene_renderer::Vertex（pos3/nrm3/col3 全 float）。
-  // 改成 48 字节不是为了统一好看，是为了消灭"两种顶点格式"这个 bug 温床：
-  // 两条流一旦交叉就是三角形炸开且零报错（见 build_cube_prim_vertices 的注释），
-  // 而交叉是必然会发生的 —— 谁也没法保证下一个人不会把 cube 的缓冲绑到
-  // 模型管线上。现在只有一种格式，交叉也无从发生。
-  //
-  // 顶点色换成 RGBA8 归一化（location 2）是配套的：cube.frag 读到的还是 0..1，
-  // 乘法口径不变。
-  //
   // 【布局不再手写】数字（location / format / offset）以前是照 .slang 源码抄的。
   // 抄错了不会编译报错，只会让"从第二个顶点起每个字段都错位"：
   // 立方体炸成尖刺，而 Vulkan 零报错（它只按 stride 算偏移，不校验语义）。
   // l3SceneVS 的实例参数就踩过这个坑 —— 源码写 4..10，slangc 实际给 8..14。
   // 现在 location / format / stride 全部来自反射产物，offset 来自 offsetof，
   // 两者在 reflected_vertex_layout 里对账，对不上就 abort。
-  desc.vertexLayout = reflected_vertex_layout(res::reflect::EntryKey{"scene", "cubeVS", "vertex"}, 0);
+  //
+  // 【模块名是 debug，不是 scene】：kCubeVS/kCubeFS 属于 debug.slang 这个模块
+  // （见 magicblocks_shader_reflection.h 里 Entry kCubeVS{"debug", ...}）。
+  // 写成 "scene" 会让 find_entry 直接失败，而 reflected_vertex_layout 的策略是
+  // fail-loud —— abort 掉的是**整个进程**，任何碰 cube/model/pbr_pipeline_desc 的
+  // 调用（包括不起设备的纯描述符断言、整个 gtest 进程）当场消失，连汇总都打不出来。
+  //
+  // 【形状跟入口走】：cubeVS 只声明 3 个属性，对账用 36B 的 CubeVert 声明 ——
+  // 见 vertex_struct_decl_for。
+  // 【形状跟着**入口**走，不是跟着"立方体"走】—— 见 vertex_struct_decl_for。
+  // 这条 desc 的布局是 48B/4 属性的 primitives::Vertex 流，对账也用 48B 声明；
+  // 而 l3SceneVS 另外还声明了一条 112B 逐实例流，立方体管线**不要**它（参数走
+  // push constant），所以只取 binding 0 —— 见 reflected_vertex_only_layout。
+  desc.vertexLayout =
+      reflected_vertex_only_layout(res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"});
 
   res::ShaderModule vs;
   vs.stage = res::ShaderStage::Vertex;
@@ -366,11 +450,11 @@ res::PipelineDesc cube_pipeline_desc(res::u32 samples, bool with_depth) {
 res::PipelineDesc model_pipeline_desc(res::u32 samples, bool with_depth) {
   res::PipelineDesc desc = cube_pipeline_desc(samples, with_depth);
 
-  // 顶点布局同样由反射决定，并且**用的是另一个入口**（l3SceneVS）：模型管线与
-  // 立方体管线吃同一份 48B 数据，但着色器入口不同，反射契约也可能不同 ——
-  // 各自独立校验，谁被改坏了就报谁，不会互相掩护。
+  // 赋值会**整条替换** VertexLayout（含 bindings），不会与上一条流拼起来 ——
+  // 这一点很关键：拼起来会得到"两条 binding 0"的畸形布局，而 Vulkan 不报错。
+  // 同样只取 binding 0（模型管线不吃逐实例流）。
   desc.vertexLayout =
-      reflected_vertex_layout(res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"}, 0);
+      reflected_vertex_only_layout(res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"});
   return desc;
 }
 

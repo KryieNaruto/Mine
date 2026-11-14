@@ -594,3 +594,128 @@ TEST(Ibl, StageEntryPointsRejectBadConfig) {
   EXPECT_FALSE(mbp::build_ibl_brdf_lut(mbp::kIblDefaultConfig, nullptr).ok());
   EXPECT_FALSE(mbp::build_ibl_irradiance(empty, mbp::kIblDefaultConfig, nullptr).ok());
 }
+
+// ============================================================================
+// 可分帧烘焙（cook_*）
+// ============================================================================
+//
+// 为什么要这组用例：cook_* 是"把秒级 CPU 烘焙摊到多帧"的实现，它的**唯一**
+// 正确性标准是"输出与一次性烘焙逐字节相同"。误差只要不一样，就会在画面上
+// 表现为"分帧算出来的表和一次性算出来的表亮度/形状不同"——那种偏差没人能
+// 从截图里看出成因。所以这里直接钉逐字节相等。
+//
+// 另一条同样重要：预算必须真的被尊重（不能"说好 1ms，实际先算 3 秒"），
+// 否则分帧就是假分帧，主线程照样卡。
+namespace {
+
+mbp::IblConfig tiny_cfg() {
+  mbp::IblConfig cfg{};
+  cfg.irradiance_size = 8;
+  cfg.prefilter_size = 8;
+  cfg.prefilter_mip_levels = 3;
+  cfg.brdf_lut_size = 32;  // 够大，能被切成多帧
+  cfg.irradiance_samples = 16;
+  cfg.prefilter_base_samples = 16;
+  return cfg;
+}
+
+}  // namespace
+
+// cook_ibl_brdf_lut 分许多帧算完 → 与 build_ibl_brdf_lut 逐字节相同。
+TEST(Ibl, CookBrdfLutMatchesOneShotBuild) {
+  const mbp::IblConfig cfg = tiny_cfg();
+  mbp::IblTexture2D reference;
+  ASSERT_TRUE(mbp::build_ibl_brdf_lut(cfg, &reference).ok());
+
+  mbp::IblTexture2D cooked;
+  mbp::BrdfLutCook cook;
+  mbp::CookState state = mbp::CookState::NotReady;
+  int frames = 0;
+  while (state != mbp::CookState::Done) {
+    ASSERT_LT(++frames, 100000) << "cook 不收敛：预算实现没有推进 next_row";
+    ASSERT_TRUE(mbp::cook_ibl_brdf_lut(&cook, cfg, 200, &cooked, &state).ok());
+  }
+  EXPECT_GT(frames, 1) << "32 行 LUT 在 200us 预算下应当被切成多帧，实际一帧算完——预算没生效";
+  EXPECT_EQ(cooked.width, reference.width);
+  EXPECT_EQ(cooked.height, reference.height);
+  EXPECT_EQ(cooked.pixels, reference.pixels)
+      << "分帧烘焙的 BRDF LUT 与一次性烘焙不逐字节相同：切片改变了数值";
+}
+
+// 预算为 0 表示"一次算完"，与 build_ibl_brdf_lut 等价。
+TEST(Ibl, CookBrdfLutZeroBudgetCompletesImmediately) {
+  const mbp::IblConfig cfg = tiny_cfg();
+  mbp::IblTexture2D reference;
+  ASSERT_TRUE(mbp::build_ibl_brdf_lut(cfg, &reference).ok());
+
+  mbp::BrdfLutCook cook;
+  mbp::IblTexture2D cooked;
+  mbp::CookState state = mbp::CookState::NotReady;
+  ASSERT_TRUE(mbp::cook_ibl_brdf_lut(&cook, cfg, 0, &cooked, &state).ok());
+  EXPECT_EQ(state, mbp::CookState::Done);
+  EXPECT_EQ(cooked.pixels, reference.pixels);
+}
+
+// 烘焙进行中改尺寸必须被拒绝，否则会拼出"上半块旧尺寸、下半块新尺寸"的表。
+TEST(Ibl, CookBrdfLutRejectsSizeChangeMidway) {
+  const mbp::IblConfig cfg = tiny_cfg();
+  mbp::BrdfLutCook cook;
+  mbp::IblTexture2D out;
+  mbp::CookState state = mbp::CookState::NotReady;
+  ASSERT_TRUE(mbp::cook_ibl_brdf_lut(&cook, cfg, 100, &out, &state).ok());
+  ASSERT_EQ(state, mbp::CookState::NotReady);
+
+  mbp::IblConfig changed = cfg;
+  changed.brdf_lut_size = 8;
+  EXPECT_EQ(mbp::cook_ibl_brdf_lut(&cook, changed, 100, &out, &state).code,
+            dev::StatusCode::InvalidArgument);
+}
+
+// cook_ibl_prefiltered 分帧算完 → 与 build_ibl_prefiltered 逐字节相同（含每一级每一面）。
+TEST(Ibl, CookPrefilteredMatchesOneShotBuild) {
+  const mbp::IblEnvironment env = make_single_face_env(kSmall, 0, 200);
+  const mbp::IblConfig cfg = tiny_cfg();
+
+  mbp::IblCubeMips reference;
+  ASSERT_TRUE(mbp::build_ibl_prefiltered(env, cfg, &reference).ok());
+
+  mbp::PrefilterCook cook;
+  mbp::IblCubeMips cooked;
+  mbp::CookState state = mbp::CookState::NotReady;
+  int frames = 0;
+  while (state != mbp::CookState::Done) {
+    ASSERT_LT(++frames, 100000) << "prefilter cook 不收敛";
+    ASSERT_TRUE(mbp::cook_ibl_prefiltered(&cook, env, cfg, 100, &cooked, &state).ok());
+  }
+  EXPECT_GT(frames, 1) << "8²×3mip×6 面在 100us 预算下应当被切成多帧——预算没生效";
+  ASSERT_EQ(cooked.mip_levels, reference.mip_levels);
+  ASSERT_EQ(cooked.base_size, reference.base_size);
+  for (dev::u32 m = 0; m < reference.mip_levels; ++m) {
+    for (dev::u32 f = 0; f < kFaceCount; ++f) {
+      EXPECT_EQ(cooked.levels[f][m], reference.levels[f][m])
+          << "分帧预滤波第 " << m << " 级第 " << f << " 面与一次性烘焙不一致";
+    }
+  }
+}
+
+// 分段入口同样要挡住非法参数(不能靠"整条入口挡住了")。
+TEST(Ibl, CookEntryPointsRejectBadConfig) {
+  mbp::IblConfig bad{};
+  bad.brdf_lut_size = 100;  // 不是 2 的幂
+  mbp::BrdfLutCook brdf_cook;
+  mbp::IblTexture2D lut;
+  mbp::CookState st = mbp::CookState::NotReady;
+  EXPECT_EQ(mbp::cook_ibl_brdf_lut(&brdf_cook, bad, 0, &lut, &st).code,
+            dev::StatusCode::InvalidArgument);
+
+  mbp::PrefilterCook pre_cook;
+  mbp::IblCubeMips cube;
+  EXPECT_EQ(mbp::cook_ibl_prefiltered(&pre_cook, mbp::IblEnvironment{}, bad, 0, &cube, &st).code,
+            dev::StatusCode::InvalidArgument);
+
+  // 空指针一律报错,不静默成功。
+  EXPECT_FALSE(mbp::cook_ibl_brdf_lut(nullptr, mbp::kIblDefaultConfig, 0, &lut, &st).ok());
+  EXPECT_FALSE(mbp::cook_ibl_prefiltered(nullptr, mbp::IblEnvironment{},
+                                         mbp::kIblDefaultConfig, 0, &cube, &st)
+                   .ok());
+}
