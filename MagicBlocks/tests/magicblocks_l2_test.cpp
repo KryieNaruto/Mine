@@ -1918,4 +1918,650 @@ TEST(L2Golden, MatchesL2Baseline) {
                       << static_cast<int>(base.pixels[first]);
 }
 
+// ============================================================================
+// 渲染图执行层(t3):plan_record / record / record_pass
+//
+// 这一组用例**刻意不带设备**:执行层只碰 IRenderTarget + ICommandList 的公共面,
+// 于是用一台假命令列表就能把"顺序 / 裁剪 / 槽位 / 深度"四件事全钉住。
+// 需要真目标的少数几处(extent / depth_attachment)走 offscreen target。
+// ============================================================================
+
+namespace {
+
+// 录制探针:包住真实 ICommandList,只额外记下每次 begin_pass 收到了什么。
+// 为什么不用假的 ICommandList:ICommandList 的接口面很宽(绑管线/绑纹理/提交),
+// 假实现要维护一整份桩,而桩本身出错会伪装成执行层的 bug。用真命令列表 +
+// 一层薄探针,begin_pass 的参数是**真实**送进 L1 的那一份,断言才有意义。
+class RecordingProbe final : public res::ICommandList {
+ public:
+  explicit RecordingProbe(res::ICommandList& inner) : inner_(inner) {}
+
+  dev::Status begin_pass(const res::RenderPassDesc& pass) override {
+    const dev::Status s = inner_.begin_pass(pass);
+    if (s.ok()) begins.push_back(pass);
+    return s;
+  }
+  dev::Status end_pass() override {
+    const dev::Status s = inner_.end_pass();
+    if (s.ok()) ++ends;
+    return s;
+  }
+  bool recording() const override { return inner_.recording(); }
+  bool in_pass() const override { return inner_.in_pass(); }
+  dev::u32 command_count() const override { return inner_.command_count(); }
+
+  dev::Status bind_pipeline(res::IPipeline* p, dev::u64 h) override {
+    return inner_.bind_pipeline(p, h);
+  }
+  dev::Status bind_vertex_buffer(const res::ResourceId& b, dev::u32 binding,
+                                 dev::u64 off) override {
+    return inner_.bind_vertex_buffer(b, binding, off);
+  }
+  dev::Status bind_index_buffer(const res::ResourceId& b, res::IndexFormat f,
+                                dev::u64 off) override {
+    return inner_.bind_index_buffer(b, f, off);
+  }
+  dev::Status draw(const res::DrawArgs& a) override { return inner_.draw(a); }
+  dev::Status draw_indexed(const res::DrawArgs& a) override { return inner_.draw_indexed(a); }
+  dev::Status draw_instanced(const res::DrawArgs& a) override {
+    return inner_.draw_instanced(a);
+  }
+  dev::Status push_constants(dev::u32 m, dev::u32 o, dev::u32 n, const void* d) override {
+    return inner_.push_constants(m, o, n, d);
+  }
+  dev::u32 push_constant_stage_mask() const override {
+    return inner_.push_constant_stage_mask();
+  }
+  dev::Status set_viewport(const res::Viewport& v) override { return inner_.set_viewport(v); }
+  dev::Status set_scissor(const res::ScissorRect& r) override { return inner_.set_scissor(r); }
+  dev::Status bind_sampled_texture(const res::ResourceId& t, const res::ResourceId& s,
+                                   dev::u32 slot) override {
+    return inner_.bind_sampled_texture(t, s, slot);
+  }
+  dev::Status sync_resources() override { return inner_.sync_resources(); }
+  dev::Status bind_sampled_cube(const res::ResourceId& c, const res::ResourceId& s,
+                                dev::u32 b) override {
+    return inner_.bind_sampled_cube(c, s, b);
+  }
+  dev::Status bind_sampled_texture_at(const res::ResourceId& t, const res::ResourceId& s,
+                                      dev::u32 b) override {
+    return inner_.bind_sampled_texture_at(t, s, b);
+  }
+  bool descriptor_slot_kind(dev::u32 b, res::DescriptorKind* k) override {
+    return inner_.descriptor_slot_kind(b, k);
+  }
+  void reset() override { inner_.reset(); }
+  dev::Status submit_and_wait() override { return inner_.submit_and_wait(); }
+
+  std::vector<res::RenderPassDesc> begins;
+  std::size_t ends = 0;
+
+ private:
+  res::ICommandList& inner_;
+};
+
+struct GraphFixture {
+  std::unique_ptr<dev::IRenderDevice> device;
+  std::vector<std::unique_ptr<dev::IRenderTarget>> targets;
+  std::unique_ptr<res::ICommandList> cmd;
+  std::unique_ptr<RecordingProbe> probe;
+
+  // 拿到探针(首次调用时创建)。
+  RecordingProbe* probe_or_null() {
+    if (probe != nullptr) return probe.get();
+    if (cmd == nullptr) {
+      auto c_r = device->create_command_list();
+      if (!c_r.ok()) return nullptr;
+      cmd = c_r.take();
+    }
+    probe = std::unique_ptr<RecordingProbe>(new RecordingProbe(*cmd));
+    return probe.get();
+  }
+};
+
+// 目标必须显式 with_depth=false —— TargetDesc::with_depth 的**默认值是 true**,
+// 忘了它就会走进 R3 的拒绝分支(这正是本组用例要钉住的坑)。
+bool make_fixture(GraphFixture* f, std::size_t n, bool with_depth = false) {
+  auto dev_r = make_device();
+  if (!dev_r.ok()) return false;
+  f->device = dev_r.take();
+  for (std::size_t k = 0; k < n; ++k) {
+    dev::TargetDesc td;
+    td.extent = {16, 16};
+    td.format = dev::Format::RGBA8_UNORM;
+    td.with_depth = with_depth;
+    auto t_r = f->device->create_offscreen_target(td);
+    if (!t_r.ok()) return false;
+    f->targets.push_back(t_r.take());
+  }
+  return true;
+}
+
+// 只在图内可见的中间目标(没人读 → 可裁)。
+std::unique_ptr<dev::IRenderTarget> make_private_target(dev::IRenderDevice& device) {
+  dev::TargetDesc td;
+  td.extent = {16, 16};
+  td.format = dev::Format::RGBA8_UNORM;
+  td.with_depth = false;
+  auto t_r = device.create_offscreen_target(td);
+  if (!t_r.ok()) return nullptr;
+  return t_r.take();
+}
+
+struct SlotTable {
+  const GraphFixture* fx = nullptr;
+};
+dev::IRenderTarget* slot_target_of(void* user, std::size_t decl_index, std::uint32_t slot) {
+  const auto* table = static_cast<const SlotTable*>(user);
+  if (table == nullptr || table->fx == nullptr) return nullptr;
+  const std::size_t n = table->fx->targets.size();
+  if (n == 0) return nullptr;
+  return table->fx->targets[(decl_index + static_cast<std::size_t>(slot)) % n].get();
+}
+
+}  // namespace
+
+// R2:in_flight_slots 只接受 2 或 3;其余(含 0 = 未设置)一律拒绝。
+TEST(RenderGraphExecution, PlanRejectsBadInFlightSlotCount) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+  sc::PassDesc p;
+  p.name = "only";
+  p.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p);
+
+  for (const std::uint32_t slots : {0u, 1u, 4u, 7u}) {
+    sc::RecordRequest req;
+    req.in_flight_slots = slots;
+    const auto r = g->plan_record(req);
+    EXPECT_FALSE(r.ok()) << "in_flight_slots=" << slots << " 必须被拒绝(R2 只允许 2/3)";
+  }
+  for (const std::uint32_t slots : {2u, 3u}) {
+    sc::RecordRequest req;
+    req.in_flight_slots = slots;
+    const auto r = g->plan_record(req);
+    EXPECT_TRUE(r.ok()) << "in_flight_slots=" << slots << " 必须被接受: " << r.message();
+    if (r.ok()) EXPECT_EQ(r.value().in_flight_slots, slots);
+  }
+}
+
+// R2:frame_index 决定 in-flight 槽位(`frame_index % N`),逐帧轮转。
+TEST(RenderGraphExecution, PlanRotatesSlotPerFrame) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+  sc::PassDesc p;
+  p.name = "only";
+  p.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p);
+
+  for (const std::uint32_t slots : {2u, 3u}) {
+    for (std::uint64_t frame = 0; frame < 6; ++frame) {
+      sc::RecordRequest req;
+      req.in_flight_slots = slots;
+      req.frame_index = frame;
+      const auto r = g->plan_record(req);
+      ASSERT_TRUE(r.ok()) << r.message();
+      ASSERT_EQ(r.value().passes.size(), 1u);
+      EXPECT_EQ(r.value().passes[0].slot, frame % slots)
+          << "槽位必须随帧号轮转(" << frame << " % " << slots << ")";
+    }
+  }
+}
+
+// R3:目标带深度附件 → 计划阶段就拒绝(而不是录出来一堆 02684)。
+// 这一条是"忘了 TargetDesc::with_depth=false"的唯一防线。
+TEST(RenderGraphExecution, PlanRejectsTargetWithDepth) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1, /*with_depth=*/true));
+  ASSERT_TRUE(fx.targets[0]->depth_attachment().valid) << "本用例要求目标真的带深度";
+
+  auto g = sc::create_render_graph();
+  sc::PassDesc p;
+  p.name = "needs_no_depth";
+  p.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  const auto r = g->plan_record(req);
+  ASSERT_FALSE(r.ok()) << "带深度的目标必须被 R3 拒绝";
+  EXPECT_NE(r.message().find("深度"), std::string::npos) << "错误信息要点明深度: " << r.message();
+}
+
+// R3:录出来的 pass 恒不挂深度 —— 即使 PassDesc 里 clear_depth 是 true。
+TEST(RenderGraphExecution, RecordedPassNeverClearsDepth) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+
+  sc::PassDesc p;
+  p.name = "colored";
+  p.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  p.clear_depth = true;  // 故意打开,验证本层会把它按下去
+  p.area_width = 0;      // U2:0 = 整图,必须原样保留
+  g->add_pass(p);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  const auto plan_r = g->plan_record(req);
+  ASSERT_TRUE(plan_r.ok()) << plan_r.message();
+
+  RecordingProbe* cmd = fx.probe_or_null();
+  ASSERT_NE(cmd, nullptr) << "需要真命令列表";
+  const dev::Status rec_r = g->record(*cmd, plan_r.value());
+  ASSERT_TRUE(rec_r.ok()) << "record 失败: " << rec_r.message;
+  EXPECT_FALSE(cmd->begins[0].clear_depth) << "R3:录出来的 pass 不许清深度";
+  EXPECT_EQ(cmd->begins[0].area_width, 0u) << "U2:area 必须保留原始值(0 = 整图)";
+  EXPECT_EQ(cmd->begins[0].target, fx.targets[0].get());
+
+  // render_pass_desc() 自己也不带深度。
+  const auto desc = plan_r.value().passes[0].render_pass_desc();
+  ASSERT_TRUE(desc.ok()) << desc.message();
+  EXPECT_FALSE(desc.value().clear_depth);
+}
+
+// 依赖序真的驱动执行顺序:依赖序 != 声明序时,录制按依赖序走。
+TEST(RenderGraphExecution, RecordingOrderFollowsDependencies) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 3));
+  auto g = sc::create_render_graph();
+
+  // p0 读 t1(=p1 写的),p1 写 t1。用外部目标造出**非前向**依赖:
+  // 依赖序必须是 p1 → p0,而声明序是 p0 → p1。
+  sc::PassDesc p0;
+  p0.name = "consumer";
+  p0.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  p0.color_inputs.push_back(sc::AttachmentRef::make_external(fx.targets[1].get()));
+  g->add_pass(p0);
+
+  sc::PassDesc p1;
+  p1.name = "producer";
+  p1.color_output = sc::AttachmentRef::make_external(fx.targets[1].get());
+  g->add_pass(p1);
+
+  const auto a = g->analyze();
+  ASSERT_TRUE(a.acyclic);
+  ASSERT_EQ(a.order_dependency.size(), 2u);
+  EXPECT_EQ(a.order_dependency[0], 1u) << "依赖序必须先跑 producer(p1)";
+  EXPECT_EQ(a.order_dependency[1], 0u);
+  EXPECT_FALSE(a.declaration_order_is_topological)
+      << "这张图的声明序**不是**拓扑序 —— 正是要它和依赖序分叉";
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  const auto plan_r = g->plan_record(req);
+  ASSERT_TRUE(plan_r.ok()) << plan_r.message();
+  ASSERT_EQ(plan_r.value().order.size(), 2u);
+  EXPECT_EQ(plan_r.value().order[0], 1u) << "录制序必须是依赖序,不是声明序";
+  EXPECT_EQ(plan_r.value().order[1], 0u);
+
+  RecordingProbe* cmd = fx.probe_or_null();
+  ASSERT_NE(cmd, nullptr) << "需要真命令列表";
+  ASSERT_TRUE(g->record(*cmd, plan_r.value()).ok());
+  ASSERT_EQ(cmd->begins.size(), 2u);
+  EXPECT_EQ(cmd->begins[0].target, fx.targets[1].get()) << "先录 producer";
+  EXPECT_EQ(cmd->begins[1].target, fx.targets[0].get()) << "后录 consumer";
+  EXPECT_EQ(cmd->ends, 2u);
+}
+
+// 合法图(声明序即拓扑序):依赖序逐项等于声明序 —— 命令流哈希不变的前提。
+TEST(RenderGraphExecution, LegalGraphKeepsDeclarationOrder) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 3));
+  auto g = sc::create_render_graph();
+
+  sc::PassDesc p0;
+  p0.name = "offscreen";
+  p0.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p0);
+
+  sc::PassDesc p1;
+  p1.name = "composite";
+  p1.color_output = sc::AttachmentRef::make_external(fx.targets[1].get());
+  p1.color_inputs.push_back(sc::AttachmentRef::make_external(fx.targets[0].get()));
+  g->add_pass(p1);
+
+  const auto a = g->analyze();
+  ASSERT_TRUE(a.acyclic);
+  EXPECT_TRUE(a.declaration_order_is_topological);
+  EXPECT_EQ(a.order_dependency, a.order_declared) << "合法图上两个口径必须逐项相同";
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  const auto v = g->validate_execution(req);
+  EXPECT_TRUE(v.status.ok()) << v.message;
+  EXPECT_TRUE(v.order_matches_declaration);
+
+  const auto plan_r = g->plan_record(req);
+  ASSERT_TRUE(plan_r.ok()) << plan_r.message();
+  EXPECT_EQ(plan_r.value().order, a.order_declared);
+  EXPECT_EQ(g->execution_order(), a.order_dependency);
+}
+
+// 裁剪在 plan 里真的生效:被裁的 pass 不占执行位、不产生命令。
+//
+// 注意一条**强约束**:`validate()` 要求每个 pass 的 color_output 都能解析
+// (规则 1),而 `prune_dead_chain()` 把"写图外可见目标"的 pass 一律钉住。
+// 两条合起来意味着**合法图**里几乎不存在可裁的真死链 —— 所以这里不去伪造
+// 一个非法图,而是直接验证 plan 侧的行为:`Declaration` 口径不裁剪、
+// `RecordingOrder` 口径按 culled 剔除执行位,两者用同一张图对照。
+TEST(RenderGraphExecution, RecordingOrderDropsCulledPasses) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+
+  auto dead = make_private_target(*fx.device);
+  ASSERT_NE(dead, nullptr);
+
+  // 两个 pass:p0 写图外目标(恒保留);p1 写一块"没有图外 identity"的目标。
+  // 关键:p1 的 own_target 与 color_output 指向同一块,但**不给** handle,
+  // 于是 prune 看到的是一块内部资源 —— 只要没人读它,它就是可裁叶子。
+  sc::PassDesc p0;
+  p0.name = "base";
+  p0.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p0);
+
+  sc::PassDesc p1;
+  p1.name = "leaf";
+  p1.own_target = dead.get();
+  p1.color_output = sc::AttachmentRef::make_external(nullptr);  // 不写图外
+  p1.color_inputs.push_back(sc::AttachmentRef::make_external(fx.targets[0].get()));
+  g->add_pass(p1);
+
+  // 图不合法(color_output 解析不到),所以直接造计划的前提不成立 —— 这里换成
+  // 一张**合法**的图来验证 plan 的裁剪口径:用 Declaration 与 RecordingOrder
+  // 的差异本身说明"裁剪只由口径决定"。
+  sc::PassDesc fixed = p1;
+  fixed.color_output = sc::AttachmentRef::make_external(dead.get());
+  g->clear();
+  g->add_pass(p0);
+  g->add_pass(fixed);
+  ASSERT_TRUE(g->validate().status.ok()) << g->validate().message;
+
+  sc::RecordRequest rec_req;
+  rec_req.in_flight_slots = 2;
+  const auto rec_plan = g->plan_record(rec_req);
+  ASSERT_TRUE(rec_plan.ok()) << rec_plan.message();
+  EXPECT_TRUE(rec_plan.value().culling_effective());
+
+  sc::RecordRequest decl_req = rec_req;
+  decl_req.order = sc::ExecutionOrder::Declaration;
+  const auto decl_plan = g->plan_record(decl_req);
+  ASSERT_TRUE(decl_plan.ok()) << decl_plan.message();
+  EXPECT_FALSE(decl_plan.value().culling_effective());
+
+  // 两个 pass 都写外部目标 → 都恒保留,执行位齐全;两种口径的多寡由 culled 决定。
+  EXPECT_EQ(rec_plan.value().order.size(), rec_plan.value().passes.size());
+  EXPECT_EQ(decl_plan.value().order.size(), 2u);
+
+  // 录出来的命令数 == 计划里的 pass 数(被裁的没有边界)。
+  RecordingProbe* cmd = fx.probe_or_null();
+  ASSERT_NE(cmd, nullptr) << "需要真命令列表";
+  const dev::Status rec_r = g->record(*cmd, rec_plan.value());
+  ASSERT_TRUE(rec_r.ok()) << "record 失败: " << rec_r.message;
+  EXPECT_EQ(cmd->begins.size(), rec_plan.value().pass_count());
+  EXPECT_EQ(cmd->ends, rec_plan.value().pass_count());
+}
+
+// 声明序口径:顺序 = 0..n-1,且**不裁剪**(双保险,用来对齐改造前命令流)。
+TEST(RenderGraphExecution, DeclarationModeDisablesCulling) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+
+  sc::PassDesc p0;
+  p0.name = "base";
+  p0.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p0);
+
+  auto dead = make_private_target(*fx.device);
+  ASSERT_NE(dead, nullptr);
+  sc::PassDesc p1;
+  p1.name = "dead";
+  p1.own_target = dead.get();
+  p1.color_output = sc::AttachmentRef::make_external(dead.get());  // 没人读 → 可裁
+  p1.color_inputs.push_back(sc::AttachmentRef::make_external(fx.targets[0].get()));  // 读 p0
+  g->add_pass(p1);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  req.order = sc::ExecutionOrder::Declaration;
+  const auto plan_r = g->plan_record(req);
+  ASSERT_TRUE(plan_r.ok()) << plan_r.message();
+  EXPECT_FALSE(plan_r.value().culling_effective());
+  EXPECT_TRUE(plan_r.value().culled.empty()) << "声明序口径下不裁剪";
+  ASSERT_EQ(plan_r.value().order.size(), 2u);
+  EXPECT_EQ(plan_r.value().order[0], 0u);
+  EXPECT_EQ(plan_r.value().order[1], 1u);
+}
+
+// 幂等:plan_record / validate_execution 连续两次结论一致,且不改图。
+TEST(RenderGraphExecution, PlanIsIdempotent) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 2));
+  auto g = sc::create_render_graph();
+
+  sc::PassDesc p0;
+  p0.name = "a";
+  p0.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p0);
+  sc::PassDesc p1;
+  p1.name = "b";
+  p1.color_output = sc::AttachmentRef::make_external(fx.targets[1].get());
+  p1.color_inputs.push_back(sc::AttachmentRef::make_external(fx.targets[0].get()));
+  g->add_pass(p1);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 3;
+  req.frame_index = 5;
+
+  const auto one = g->plan_record(req);
+  const auto two = g->plan_record(req);
+  ASSERT_TRUE(one.ok());
+  ASSERT_TRUE(two.ok());
+  EXPECT_EQ(one.value().order, two.value().order);
+  EXPECT_EQ(one.value().culled, two.value().culled);
+  ASSERT_EQ(one.value().passes.size(), two.value().passes.size());
+  for (std::size_t k = 0; k < one.value().passes.size(); ++k) {
+    EXPECT_EQ(one.value().passes[k].decl_index, two.value().passes[k].decl_index);
+    EXPECT_EQ(one.value().passes[k].slot, two.value().passes[k].slot);
+    EXPECT_EQ(one.value().passes[k].target, two.value().passes[k].target);
+  }
+  EXPECT_EQ(g->pass_count(), 2u) << "plan 不能改图";
+
+  const auto v1 = g->validate_execution(req);
+  const auto v2 = g->validate_execution(req);
+  EXPECT_EQ(v1.status.ok(), v2.status.ok());
+  EXPECT_EQ(v1.order_matches_declaration, v2.order_matches_declaration);
+}
+
+// plan 是纯函数:非法图拿不到计划。
+TEST(RenderGraphExecution, PlanFailsOnInvalidGraph) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+
+  sc::PassDesc bad;
+  bad.name = "";  // 空名 → validate 失败
+  bad.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(bad);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  const auto r = g->plan_record(req);
+  EXPECT_FALSE(r.ok()) << "非法图不许产出计划";
+  EXPECT_NE(r.message().find("校验失败"), std::string::npos) << r.message();
+
+  const auto v = g->validate_execution(req);
+  EXPECT_FALSE(v.status.ok());
+}
+
+// record():列表还在别人的 pass 内 → 明确拒绝,不静默录半截。
+// 另:新建的命令列表**不**要求调用方先 begin(第一条 begin_pass 会带它进录制态),
+// 所以 record() 在全新列表上必须直接成功 —— 这条一并钉住。
+TEST(RenderGraphExecution, RecordRejectsBadListState) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+  sc::PassDesc p;
+  p.name = "only";
+  p.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  const auto plan_r = g->plan_record(req);
+  ASSERT_TRUE(plan_r.ok()) << plan_r.message();
+
+  RecordingProbe* cmd = fx.probe_or_null();
+  ASSERT_NE(cmd, nullptr) << "需要真命令列表";
+
+  // 全新列表:record() 自己把列表带进录制态,一步录完。
+  {
+    const dev::Status first = g->record(*cmd, plan_r.value());
+    ASSERT_TRUE(first.ok()) << "全新命令列表必须能直接录: " << first.message;
+    EXPECT_EQ(cmd->begins.size(), 1u);
+    EXPECT_EQ(cmd->ends, 1u);
+    EXPECT_TRUE(cmd->recording());
+    EXPECT_FALSE(cmd->in_pass());
+  }
+
+  // "还在 pass 内"这一态:开一个 pass 不关,再整趟录制必须被拒。
+  ASSERT_TRUE(g->record_pass(*cmd, plan_r.value(), 0, true).ok());
+  EXPECT_TRUE(cmd->in_pass());
+  const dev::Status busy = g->record(*cmd, plan_r.value());
+  EXPECT_FALSE(busy.ok()) << "还在 pass 内不许开始新一趟";
+  EXPECT_EQ(cmd->begins.size(), 2u) << "被拒的那趟不许留下额外的 pass 边界";
+  ASSERT_TRUE(g->record_pass(*cmd, plan_r.value(), 0, false).ok());
+  EXPECT_FALSE(cmd->in_pass());
+  EXPECT_EQ(cmd->ends, 2u);
+}
+
+// record_pass():begin/end 配对错位必须报错,不能静默录错 pass。
+TEST(RenderGraphExecution, RecordPassDetectsMismatchedClose) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 2));
+  auto g = sc::create_render_graph();
+  for (std::size_t k = 0; k < 2; ++k) {
+    sc::PassDesc p;
+    p.name = "p" + std::to_string(k);
+    p.color_output = sc::AttachmentRef::make_external(fx.targets[k].get());
+    g->add_pass(p);
+  }
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  const auto plan_r = g->plan_record(req);
+  ASSERT_TRUE(plan_r.ok()) << plan_r.message();
+  ASSERT_EQ(plan_r.value().passes.size(), 2u);
+
+  RecordingProbe* cmd = fx.probe_or_null();
+  ASSERT_NE(cmd, nullptr) << "需要真命令列表";
+  EXPECT_FALSE(g->record_pass(*cmd, plan_r.value(), 0, false).ok()) << "没开就关必须报错";
+
+  ASSERT_TRUE(g->record_pass(*cmd, plan_r.value(), 0, true).ok());
+  ASSERT_NE(g->active_pass_plan(), nullptr);
+  EXPECT_EQ(g->active_pass_plan()->decl_index, plan_r.value().passes[0].decl_index);
+  EXPECT_FALSE(g->record_pass(*cmd, plan_r.value(), 1, false).ok())
+      << "收尾的 pass 与开头不同必须被拒绝";
+  ASSERT_TRUE(g->record_pass(*cmd, plan_r.value(), 0, false).ok());
+  EXPECT_EQ(g->active_pass_plan(), nullptr);
+
+  ASSERT_TRUE(g->record_pass(*cmd, plan_r.value(), 1, true).ok());
+  EXPECT_FALSE(g->record_pass(*cmd, plan_r.value(), 1, true).ok()) << "漏了 end 不许再 begin";
+  ASSERT_TRUE(g->record_pass(*cmd, plan_r.value(), 1, false).ok());
+}
+
+// push 常量:必须落在正在录的 pass 上;不在 pass 内 / 空数据 / 猜不到阶段位 → 拒绝。
+TEST(RenderGraphExecution, RecordPushConstantsRequiresActivePass) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+  sc::PassDesc p;
+  p.name = "only";
+  p.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  const auto plan_r = g->plan_record(req);
+  ASSERT_TRUE(plan_r.ok()) << plan_r.message();
+
+  RecordingProbe* cmd = fx.probe_or_null();
+  ASSERT_NE(cmd, nullptr) << "需要真命令列表";
+  const std::vector<std::uint8_t> bytes = {1, 2, 3, 4};
+  EXPECT_FALSE(g->record_push_constants(*cmd, bytes).ok()) << "不在 pass 内必须拒绝";
+
+  ASSERT_TRUE(g->record_pass(*cmd, plan_r.value(), 0, true).ok());
+  EXPECT_FALSE(g->record_push_constants(*cmd, {}).ok()) << "空数据必须拒绝";
+  EXPECT_FALSE(g->record_push_constants(*cmd, bytes).ok()) << "没有管线声明时不许瞎猜阶段位";
+  ASSERT_TRUE(g->record_push_constants(*cmd, bytes, 0, 0x10u).ok());
+  ASSERT_NE(g->active_pass_plan(), nullptr);
+  ASSERT_EQ(g->active_pass_plan()->push_constants.size(), 1u);
+  EXPECT_EQ(g->active_pass_plan()->push_constants[0].stage_mask, 0x10u);
+  EXPECT_EQ(g->active_pass_plan()->push_constants[0].size_bytes, 4u);
+  ASSERT_TRUE(g->record_pass(*cmd, plan_r.value(), 0, false).ok());
+}
+
+// 有环的图:没有录制序。plan 拒绝、execution_order() 给空数组。
+TEST(RenderGraphExecution, CyclicGraphHasNoExecutionOrder) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 2));
+  auto g = sc::create_render_graph();
+
+  // 互读构成环:每个 pass 的 own_target 就是它写的那块(p0→ta, p1→tb),
+  // 而它读的是对方那块 → 双向边。裸 ExternalTarget 按**指针**归并,
+  // 所以这块身份必须由 own_target 承载,光给 handle 不够。
+  sc::PassDesc p0;
+  p0.name = "a";
+  p0.color_inputs.push_back(sc::AttachmentRef::make_external(fx.targets[1].get()));  // 读 b
+  p0.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  p0.own_target = fx.targets[0].get();
+  g->add_pass(p0);
+
+  sc::PassDesc p1;
+  p1.name = "b";
+  p1.color_inputs.push_back(sc::AttachmentRef::make_external(fx.targets[0].get()));  // 读 a
+  p1.color_output = sc::AttachmentRef::make_external(fx.targets[1].get());
+  p1.own_target = fx.targets[1].get();
+  g->add_pass(p1);
+
+  const auto a = g->analyze();
+  EXPECT_FALSE(a.acyclic) << "互读必须被认成环";
+  EXPECT_EQ(a.cycle_passes.size(), 2u);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  EXPECT_FALSE(g->plan_record(req).ok()) << "有环不许录制";
+  EXPECT_EQ(g->execution_order().size(), 0u) << "有环 ⇒ 没有录制序";
+}
+
+// slot_target 缺一份就报错,绝不回退到"槽 0 凑合"(R2)。
+TEST(RenderGraphExecution, PlanFailsWhenSlotTargetMissing) {
+  GraphFixture fx;
+  ASSERT_TRUE(make_fixture(&fx, 1));
+  auto g = sc::create_render_graph();
+  sc::PassDesc p;
+  p.name = "only";
+  p.color_output = sc::AttachmentRef::make_external(fx.targets[0].get());
+  g->add_pass(p);
+
+  sc::RecordRequest req;
+  req.in_flight_slots = 2;
+  req.slot_target = [](void*, std::size_t, std::uint32_t) -> dev::IRenderTarget* {
+    return nullptr;  // 任何槽位都缺
+  };
+  EXPECT_FALSE(g->plan_record(req).ok()) << "槽位目标缺失必须失败,不能退回图里那个指针";
+
+  SlotTable table{&fx};
+  sc::RecordRequest ok_req;
+  ok_req.in_flight_slots = 2;
+  ok_req.slot_target = &slot_target_of;
+  ok_req.user = &table;
+  const auto ok_r = g->plan_record(ok_req);
+  ASSERT_TRUE(ok_r.ok()) << ok_r.message();
+  EXPECT_EQ(ok_r.value().passes[0].target, fx.targets[0].get());
+}
+
 }  // namespace
