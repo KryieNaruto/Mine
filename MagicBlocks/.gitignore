@@ -14,3 +14,13 @@ build-*/
 magicblocks_shaders.h
 
 __pycache__/
+
+# ---- 排查临时产物（不进版本库）----
+# .probe-tmp/ 是历代排查用的临时目录（probe .cpp/.py/.log/.bak），
+# 曾因它让 `git stash -u` 拖了几分钟并产生上千条 CRLF 警告。
+.probe-tmp/
+*.mojibake.bak
+# CTest / 堆转储 / 测试临时目录
+CTestTestfile.cmake
+Testing/
+*.hprof
