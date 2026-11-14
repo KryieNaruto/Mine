@@ -581,7 +581,7 @@ VulkanPipeline::~VulkanPipeline() {
   vk_render_pass_ = VK_NULL_HANDLE;
   set_layouts_ = VK_NULL_HANDLE;
   desc_pool_ = VK_NULL_HANDLE;
-  desc_set_ = VK_NULL_HANDLE;
+  desc_sets_.clear();
   vk_modules_.clear();
 }
 
@@ -686,9 +686,21 @@ Status VulkanPipeline::create_descriptor_objects() {
     pss[ps_count].descriptorCount = storage_elements;
     ++ps_count;
   }
+  // ★ t15:池与集按 in-flight 槽位建 **N 份**,不是 1 份。
+  //
+  //   一份复用的症状:第 f 帧提交后 GPU 可能还在读这一份 set(提交是异步的,
+  //   见 vulkan_device_frame.cpp),第 f+1 帧录制时 vkUpdateDescriptorSets 把它
+  //   改写 —— 校验层不报,画面"偶发一帧串色",属于纯未定义行为。
+  //   池的 descriptorCount 也必须 × N:池里没有那么多元素时
+  //   vkAllocateDescriptorSets 返回 VK_ERROR_OUT_OF_POOL_MEMORY,而那条错误读起来
+  //   像是"池太小",实际是"你建了 N 份集却只申请了 1 份的量"。
+  const u32 ring = resolve_descriptor_ring_slots();
+  for (u32 i = 0; i < ps_count; ++i) {
+    pss[i].descriptorCount *= ring;
+  }
   VkDescriptorPoolCreateInfo dpci{};
   dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-  dpci.maxSets = 1;
+  dpci.maxSets = ring;
   dpci.poolSizeCount = ps_count;
   dpci.pPoolSizes = pss;
   r = vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &desc_pool_);
@@ -697,28 +709,95 @@ Status VulkanPipeline::create_descriptor_objects() {
     return Status::InitFailed(fmt_err("vkCreateDescriptorPool", r));
   }
 
-  // 3) set:分配一个。
+  // 3) set:按槽位数各分配一份。同一份 layout 重复 ring 次。
+  std::vector<VkDescriptorSetLayout> layouts(ring, set_layouts_);
+  desc_sets_.assign(ring, VK_NULL_HANDLE);
   VkDescriptorSetAllocateInfo dsai{};
   dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
   dsai.descriptorPool = desc_pool_;
-  dsai.descriptorSetCount = 1;
-  dsai.pSetLayouts = &set_layouts_;
-  r = vkAllocateDescriptorSets(ctx_.device, &dsai, &desc_set_);
+  dsai.descriptorSetCount = ring;
+  dsai.pSetLayouts = layouts.data();
+  r = vkAllocateDescriptorSets(ctx_.device, &dsai, desc_sets_.data());
   if (r != VK_SUCCESS) {
-    desc_set_ = VK_NULL_HANDLE;
+    desc_sets_.clear();
     return Status::InitFailed(fmt_err("vkAllocateDescriptorSets", r));
   }
   return Status::Ok_();
 }
 
+bool VulkanPipeline::descriptor_slot_held(u32 slot) const {
+  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return false;
+  VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
+  if (core == nullptr || !core->ready()) return false;
+  if (slot >= core->slot_count()) return false;
+  return core->slot(slot).holds_gpu_data;
+}
+
+// 描述符环的槽位数 N —— **取自设备的真源**,不新起常量。
+//
+// 为什么要在这里解析而不是让调用方传进来:管线的构造点有两处(公共
+// create_pipeline / 设备内部的 create_pipeline_for_shape),都只有 VulkanContext,
+// 拿不到 IRenderDevice。而 VulkanContext 里没有设备指针;能给出 N 的唯一真源是
+// 该设备登记的 VulkanSyncCore(N = 槽位数 = DeviceDesc::in_flight_frames,
+// 见 VulkanRenderDevice::init 里 sync_core_->init(..., desc.in_flight_frames))。
+//
+// 解析不到(设备未就绪 / ctx 来自纯软件态)时返回 1:此时根本不会有异步提交,
+// "1 份"是正确的;而一旦有异步提交,ring 必然 >= 2,不需要也不允许在这里猜。
+u32 VulkanPipeline::resolve_descriptor_ring_slots() const {
+  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return 1u;
+  VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
+  if (core == nullptr || !core->ready()) return 1u;
+  const u32 n = core->slot_count();
+  return n == 0 ? 1u : n;
+}
+
 Status VulkanPipeline::write_sampled_texture(u32 slot, VkImageView view, VkSampler sampler,
-                                             bool cube_compatible) {
-  if (set_layouts_ == VK_NULL_HANDLE || desc_set_ == VK_NULL_HANDLE) {
+                                             bool cube_compatible, u32 ring_slot) {
+  if (set_layouts_ == VK_NULL_HANDLE || desc_sets_.empty()) {
     return Status::Invalid("VulkanPipeline::write_sampled_texture: 该管线未声明任何采样纹理"
                            "(descriptorSlots 与 sampled_texture_slots 都为空)");
   }
   if (view == VK_NULL_HANDLE || sampler == VK_NULL_HANDLE) {
     return Status::Invalid("VulkanPipeline::write_sampled_texture: view/sampler 为空");
+  }
+
+  // ---- t15:写入前的一致性断言(违反 ⇒ fail-loud,绝不静默覆盖)----
+  //
+  // ① ring_slot 必须落在本管线实际分配的份数内。
+  //
+  //    这是本函数**唯一**能给出的"这一份 set 是不是在飞帧持有的"判断点:
+  //    真正"仍在被 GPU 使用"的状态只有槽位 fence 知道,而本函数在录制期被调用,
+  //    此刻一个槽位 fence 都还没 signal。所以判据取"调用方给的槽位号是否合法" ——
+  //    调用方若把**上一帧**的槽位号带过来(典型 bug:缓存了 slot 却没刷新),
+  //    或者把 set 夹到 0 号(改造前的旧行为),都会在这里被拦下。
+  //
+  //    绝不夹到 0:夹到 0 = 让 N 帧同时写同一份 set,正是要修的 bug 形态,
+  //    而且它会静默成功(校验层对"重复写同一 set"不报错)。
+  if (ring_slot >= desc_sets_.size()) {
+    ++desc_write_failures_;
+    return Status::Invalid(
+        "VulkanPipeline::write_sampled_texture: 描述符集槽位 " + std::to_string(ring_slot) +
+        " 越界(本管线按 in-flight 分了 " + std::to_string(desc_sets_.size()) +
+        " 份;不夹到 0 号 —— 那会让在飞的多帧同时改写同一份 set)");
+  }
+  // ② 目标那一份**不能被在飞帧持有**。
+  //
+  //    这是"最后一道闸":写入一份仍有 GPU 在执行的 set 是未定义行为,而校验层
+  //    对它完全不报。判据来自 VulkanSyncCore 的 FrameSlot::holds_gpu_data
+  //    (提交置 true、该槽 fence 确认后清 false),不是靠猜测。
+  if (descriptor_slot_held(ring_slot)) {
+    ++desc_write_failures_;
+    return Status::Invalid(
+        "VulkanPipeline::write_sampled_texture: 第 " + std::to_string(ring_slot) +
+        " 份描述符集仍在被在飞帧持有(该槽已提交、fence 尚未确认)—— 改写它就是"
+        "让 GPU 读到正在被 CPU 覆盖的描述符。此处的正确做法是等该槽自然推进到"
+        "下一轮,绝不能靠 vkDeviceWaitIdle");
+  }
+  VkDescriptorSet target_set = desc_sets_[ring_slot];
+  if (target_set == VK_NULL_HANDLE) {
+    ++desc_write_failures_;
+    return Status::Invalid("VulkanPipeline::write_sampled_texture: 第 " +
+                           std::to_string(ring_slot) + " 份描述符集为空(分配失败?)");
   }
 
   // 两套模型的唯一真相：descriptor_slots_ 是否为空（由 init() 填好）。
@@ -734,7 +813,7 @@ Status VulkanPipeline::write_sampled_texture(u32 slot, VkImageView view, VkSampl
   const bool legacy = desc_.descriptorSlots.empty();
   VkWriteDescriptorSet w{};
   w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  w.dstSet = desc_set_;
+  w.dstSet = target_set;
 
   if (legacy) {
     if (slot >= desc_.sampled_texture_slots) {
@@ -799,7 +878,18 @@ Status VulkanPipeline::write_sampled_texture(u32 slot, VkImageView view, VkSampl
   w.descriptorCount = 1;
   w.pImageInfo = &ii;
   vkUpdateDescriptorSets(ctx_.device, 1, &w, 0, nullptr);
+  // 探针:记下"这次写落在哪一份"。测试用它证明 N 帧各自写自己那份,
+  // 而不是靠"画面看起来对"这种假绿。
+  last_written_slot_ = static_cast<std::int32_t>(ring_slot);
   return Status::Ok_();
+}
+
+void VulkanPipeline::mark_descriptor_slot_submitted(u32 slot) {
+  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return;
+  VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
+  if (core == nullptr || !core->ready()) return;
+  if (slot >= core->slot_count()) return;
+  core->slot(slot).holds_gpu_data = true;
 }
 
 const resources::DescriptorSlot* VulkanPipeline::descriptor_slot(u32 binding) const {

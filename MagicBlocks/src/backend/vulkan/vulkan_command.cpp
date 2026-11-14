@@ -8,6 +8,7 @@
 #include "backend/vulkan/vulkan_cubemap.h"
 #include "backend/vulkan/vulkan_pipeline.h"
 #include "backend/vulkan/vulkan_resource_common.h"
+#include "backend/vulkan/vulkan_sync_core.h"  // t15:current_slot()(描述符环的槽位真源)
 #include "backend/vulkan/vulkan_texture.h"
 
 namespace magicblocks::backend {
@@ -940,9 +941,30 @@ Status VulkanCommandList::record_sampled_binding(CommandOp op, const char* what,
                                  ": 未登记该纹理/立方体贴图对象"
                                  "(设备态需要真实 ITexture*/ICubeMap*)");
     }
-    const Status ws = vk_pipeline->write_sampled_texture(binding, view, sample_obj, cube_compatible);
+    // ---- t15:写入与绑定都按**当前 in-flight 槽位**选那一份描述符集 ----
+    //
+    // 改造前这里写的是唯一的 desc_set_,随后回放侧也绑「那唯一一份」:
+    // 在多帧并行下,第 f+1 帧录制时的写入会覆盖第 f 帧**仍在被 GPU 使用**的 set
+    // (提交是异步的),校验层不报、画面偶发一帧串色。
+    //
+    // 现在的槽位来源:该设备登记的 VulkanSyncCore::current_slot() —— 与
+    // submit_device_frame 认领槽位用的是同一个真源,不另起常量。
+    // 录制期算出的这个槽位还会记进 descriptor_ring_slot_,回放侧直接取用、
+    // 不再自己重算一遍(见 vulkan_device_frame.cpp 的说明)。
+    const u32 ring_slot = descriptor_ring_slot_for_current_frame();
+    const Status ws =
+        vk_pipeline->write_sampled_texture(binding, view, sample_obj, cube_compatible, ring_slot);
     if (!ws.ok()) return ws;
-    const VkDescriptorSet ds = vk_pipeline->vk_descriptor_set();
+    // 记下"本帧写的是哪一份":回放侧(vulkan_device_frame.cpp)按它绑,不另算一遍。
+    descriptor_ring_slot_ = ring_slot;
+    descriptor_ring_written_ = true;
+    // 绑**同一份**:写入落在哪一份,就绑哪一份。绑 0 号会让"写对了、绑错了"
+    // 变成一次静默的画错图(校验层对 bind 一份没写过的 set 不报错)。
+    const VkDescriptorSet ds = vk_pipeline->descriptor_set_for_slot(ring_slot);
+    if (ds == VK_NULL_HANDLE) {
+      return Status::Invalid(std::string("ICommandList::") + what + ": 第 " +
+                             std::to_string(ring_slot) + " 份描述符集为空(管线没建出 N 份?)");
+    }
     vkCmdBindDescriptorSets(vk_cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline->vk_pipeline_layout(), 0, 1, &ds, 0, nullptr);
   }
@@ -991,6 +1013,29 @@ bool VulkanCommandList::descriptor_slot_kind(u32 binding, DescriptorKind* kind_o
   if (slot == nullptr) return false;
   if (kind_out != nullptr) *kind_out = slot->kind;
   return true;
+}
+
+// ---------------------------------------------------------------- t15 描述符环槽位
+
+// 本帧录制应使用第几份描述符集。
+//
+// 两种情形,都必须写清楚 —— "悄悄返回 0"正是这一轮要消除的 bug 形态:
+//   1) 有设备且有同步核心:core->current_slot()。设备帧提交通路
+//      (submit_command_list → submit_device_frame)随后在**自己的** begin_frame()
+//      里认领的正是同一个槽 —— 录制发生在提交之前,而 end_frame 只在提交末尾
+//      推进帧号,所以两边读到的必然一致。这就是"录制期写的那一份"与
+//      "回放期绑的那一份"同源的原因。
+//   2) 没有设备/没有同步核心(纯软件态、L1 的 submit_and_wait 旁路):
+//      没有异步提交、只有一份 set,恒用 0 号。
+//
+// 【不要在这里加"按上一帧槽位推导"的分支】vulkan_device_frame.cpp 的 ring_slot
+// 直接读本类记录的 descriptor_ring_slot_(录制期写下的**事实**),不重算规则 ——
+// 两处各实现一遍必然分叉,而分叉的表现是"绑一份没写过的 set",静默用旧贴图。
+u32 VulkanCommandList::descriptor_ring_slot_for_current_frame() const {
+  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return 0u;
+  VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
+  if (core == nullptr || !core->ready()) return 0u;
+  return core->current_slot();
 }
 
 // ---------------------------------------------------------------- 状态 / 复位

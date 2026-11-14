@@ -284,6 +284,16 @@ class VulkanCommandList final : public ICommandList {
   u64 bound_pipeline_hash() const { return bound_.hash; }
   // 最近一次 begin_pass 的 pass 描述(录制期快照)。
   const RenderPassDesc& last_pass_desc() const { return last_pass_; }
+  // t15:一次描述符写入的**目标槽位**登记。
+  //
+  // 录制期写入落在第 ring_slot 份 set(见 record_sampled_binding),而提交/回放
+  // (vulkan_device_frame.cpp)必须绑**同一份** —— 它读这个登记值,而不是去猜。
+  // 为什么不在回放时重算:提交发生在录制之后,两者若各自实现一遍槽位规则,
+  // 迟早会分叉,而分叉的表现是"绑了一份没写过的 set" = 画面静默用上一帧的贴图。
+  // 用录制期记下的事实,规则只有一处。
+  u32 descriptor_ring_slot() const { return descriptor_ring_slot_; }
+  // 本帧**录制期**真的写过描述符集吗(没有的话回放侧不需要任何描述符记账)。
+  bool has_descriptor_ring_write() const { return descriptor_ring_written_; }
 
  private:
   struct Bound {
@@ -306,6 +316,8 @@ class VulkanCommandList final : public ICommandList {
   device::Status record_sampled_binding(CommandOp op, const char* what,
                                         const ResourceId& resource, const char* res_what,
                                         const ResourceId& sampler, u32 binding, BindSide side);
+  // t15:本帧录制应使用第几份描述符集(见 vulkan_command.cpp 的实现与说明)。
+  u32 descriptor_ring_slot_for_current_frame() const;
   // 追加一条命令:成功计数 +1(唯一的计数入口,防止漏计/重复计)。
   void append(const RecordedCommand& cmd);
   // 尝试把句柄打包进命令流(M3);失败不阻塞录制,但记录 packed_ok=false。
@@ -344,6 +356,16 @@ class VulkanCommandList final : public ICommandList {
   // **只在 reset() 里清零** —— 帧环每次换槽前都会 reset 一次,所以它天然是
   // "本帧"的计数;提交后再清零就等于把"提交之后又丢弃一次"抹掉,那恰恰是要抓的。
   u32 side_channel_abandon_count_ = 0;
+  // t15:本帧录制期写入的是第几份描述符集 / 到底写过没有。
+  //
+  // 这两个值是**唯一真相**:录制期按它写,回放期(vulkan_device_frame.cpp)按它绑。
+  // 回放侧若自己重算一遍槽位规则,两边迟早分叉,而分叉的表现是"绑了一份没写过的
+  // set" —— 校验层不报,画面静默用上一帧的贴图或默认描述符(全黑)。
+  //
+  // 为什么需要 has_descriptor_ring_write:槽位 0 本身是合法值,单看
+  // descriptor_ring_slot 分不清"写过 0 号"与"根本没写过"。
+  u32 descriptor_ring_slot_ = 0;
+  bool descriptor_ring_written_ = false;
 
   std::vector<RecordedCommand> recorded_;
   // 与 recorded_ 等长的旁路表:每条命令对应的 IPipeline*(仅 bind_pipeline 非空)。

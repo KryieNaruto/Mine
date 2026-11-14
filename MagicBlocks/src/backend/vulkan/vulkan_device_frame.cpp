@@ -231,6 +231,30 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
     return nullptr;
   };
 
+  // ---- t15:回放绑第几份描述符集 ----
+  //
+  // 槽位**不在这里算**,直接取录制期记下的那一个值(list.descriptor_ring_slot())。
+  //
+  // 这是本节唯一要紧的设计:录制期(record_sampled_binding)写第几份 set,
+  // 回放期就绑第几份,两者必须是**同一个数**,而不是"两边各自按同一套规则算一遍"。
+  // 后者看着等价,实际等价性要跨越外部 begin 的时序、外部读回路径、
+  // 无同步核心时的退化分支等若干条件才成立 —— 只要有一处对不齐,结果就是
+  // "绑了一份没写过的 set":校验层不报,画面静默用上一帧的贴图或默认描述符(全黑)。
+  //
+  // 取录制期的记账还消掉了一个真实的时序歧义:外部 begin(OffscreenTarget::
+  // readback_rgba8 那条路)会把录制的 begin_frame 提前,等到这里执行时
+  // 核心帧号是否已推进、current_slot() 指向哪个槽,取决于路径细节;
+  // 而录制期自己看到的槽位是确定的,直接用它就没有这个歧义。
+  //
+  // 本帧若没录过采样绑定,这个值无意义 —— 但下面的回放分支只在真的遇到
+  // BindSampledTexture / BindSampledCube 命令时才会用到它,而那些命令正是
+  // 录制期写下它的原因,所以不会读到未初始化的语义。
+  const std::uint32_t ring_slot = list.descriptor_ring_slot();
+  // 本帧回放过程中"真的绑定过描述符集"的管线槽位对(去重后按槽位记账)。
+  // 只有真的执行了 vkCmdBindDescriptorSets + 随后 vkQueueSubmit,那一份 set 才
+  // 可能正在被 GPU 读 —— 记账必须与实际下发严格对应(与 pages/buffers 同口径)。
+  std::vector<std::uint32_t> desc_slots_bound;
+
   for (std::size_t k = 0; k < cmds.size(); ++k) {
     const RecordedCommand& c = cmds[k];
     const std::uint32_t idx = static_cast<std::uint32_t>(k);
@@ -654,9 +678,22 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         // **命名槽位表(bind_sampled_texture_at)走的也是这条 op** —— 两种语义只有
         // 录制期的"binding 号 vs array 下标"校验不同,回放动作完全一样:
         // 描述符已在录制期写进该管线的 set,这里只需把整个 set 绑上。
-        const VkDescriptorSet ds = pipe->vk_descriptor_set();
+        // t15:绑**本帧那一份**,不是 0 号。录制期写入的也是这一份
+        // (vulkan_command.cpp 用同一条规则算槽位),两边必须逐位相同。
+        const VkDescriptorSet ds = pipe->descriptor_set_for_slot(ring_slot);
+        if (ds == VK_NULL_HANDLE) {
+          s = fail_cmd(idx, "bind_sampled_texture",
+                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                           " 对应的描述符集为空(管线只建了 " +
+                           std::to_string(pipe->descriptor_ring_slots()) + " 份)");
+          break;
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
                                 1, &ds, 0, nullptr);
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+            desc_slots_bound.end()) {
+          desc_slots_bound.push_back(ring_slot);
+        }
         break;
       }
       case CommandOp::BindSampledCube: {
@@ -682,9 +719,20 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
                        ": 该管线没有描述符集(descriptorSlots 为空?),无法重放绑定");
           break;
         }
-        const VkDescriptorSet cds = pipe->vk_descriptor_set();
+        const VkDescriptorSet cds = pipe->descriptor_set_for_slot(ring_slot);
+        if (cds == VK_NULL_HANDLE) {
+          s = fail_cmd(idx, "bind_sampled_cube",
+                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                           " 对应的描述符集为空(管线只建了 " +
+                           std::to_string(pipe->descriptor_ring_slots()) + " 份)");
+          break;
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
                                 1, &cds, 0, nullptr);
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+            desc_slots_bound.end()) {
+          desc_slots_bound.push_back(ring_slot);
+        }
         break;
       }
       default: {
@@ -782,6 +830,13 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
       destroy_now();
       return Status::DeviceLost(fmt_err("submit_device_frame: 提交", sr));
     }
+    // ---- t15:提交已发出 ⇒ 本帧用过的那些描述符集现在真的可能被 GPU 读 ----
+    //
+    // 置 holds_gpu_data 之后,任何"想改写这一份 set"的写入都会在
+    // VulkanPipeline::write_sampled_texture 里被 fail-loud 拒绝,而不是静默覆盖。
+    // 清标记由 VulkanSyncCore 在该槽 fence 确认时完成(begin_frame /
+    // wait_slot_fence / drain),与"槽位可复用"是同一个条件 —— 不引入新的等待点。
+    slot.holds_gpu_data = !desc_slots_bound.empty();
   }
 
   // 对象交给槽位托管(提交已发出,不能再立刻销毁)。

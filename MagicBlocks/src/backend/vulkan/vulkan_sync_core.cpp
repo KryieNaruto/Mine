@@ -239,6 +239,9 @@ Status VulkanSyncCore::begin_frame(std::uint64_t timeout_ns) {
   // 【多帧并行的关键点】只等**本槽**的 fence。其余 N-1 个槽可能还在 GPU 上跑,
   // 这正是与"每帧 vkDeviceWaitIdle"的本质区别:CPU 与 GPU 的重叠发生了。
   const VkResult r = vkWaitForFences(device_, 1, &s.in_flight, VK_TRUE, timeout_ns);
+  // t15:本槽的上一轮提交确认跑完 → 该槽不再持有任何 GPU 侧数据(描述符集可安全改写)。
+  // 与上面"只等本槽"严格同粒度:其余槽的 holds_gpu_data 保持 true 不动。
+  if (r == VK_SUCCESS) s.holds_gpu_data = false;
   if (r == VK_TIMEOUT) {
     return Status::DeviceLost("sync_core: 等待槽位 " + std::to_string(current_slot()) +
                               " 的 fence 超时 —— GPU 可能卡死(有界超时,避免静默空转)");
@@ -290,6 +293,8 @@ Status VulkanSyncCore::drain(std::uint64_t timeout_ns) {
                       timeout_ns);
   if (r == VK_TIMEOUT) return Status::DeviceLost("sync_core: 排空在飞帧超时");
   if (r != VK_SUCCESS) return Status::DeviceLost(fmt_err("sync_core: vkWaitForFences(排空)", r));
+  // t15:全部槽位都确认跑完 ⇒ 没有任何槽再持有 GPU 侧数据。
+  for (FrameSlot& s : slots_) s.holds_gpu_data = false;
   // 全部槽位都停了:延迟销毁栈现在可以安全清空(对象确实没人引用)。
   for (FrameSlot& s : slots_) s.retire.destroy_all(device_);
   // 排空同样是一次帧边界。这里**所有**槽都已停下,所以逐槽回调,
@@ -320,6 +325,13 @@ Status VulkanSyncCore::wait_slot_fence(std::uint32_t slot_index, const std::stri
     return Status::DeviceLost(context.empty() ? "sync_core: 槽位 fence 等待超时" : context);
   }
   if (r != VK_SUCCESS) return Status::DeviceLost(fmt_err("sync_core: wait_slot_fence", r));
+  // t15:该槽 fence 已确认信号 ⇒ 它不再持有 GPU 侧数据,描述符集可以安全改写。
+  //
+  // 这条**必须**有,而且必须与 begin_frame / drain 一致:漏清一处,该槽的
+  // holds_gpu_data 就永远停在 true,于是此后再往这一槽写描述符就会被
+  // VulkanPipeline::write_sampled_texture 的闸门无理由地拒绝 ——
+  // 表现为"第一次能跑,之后每帧都报越界持有",比 bug 本身更难查(闸门自己变成了故障源)。
+  slots_[slot_index].holds_gpu_data = false;
   return Status::Ok_();
 }
 
@@ -434,6 +446,14 @@ Status wait_latest_frame(const VulkanContext& ctx) {
                               std::to_string(core->last_submitted_slot()) + ")fence 超时");
   }
   if (r != VK_SUCCESS) return Status::DeviceLost(fmt_err("wait_latest_frame: vkWaitForFences", r));
+  // t15:这一槽的 fence 已确认 ⇒ 它不再持有 GPU 侧数据。
+  //
+  // 与 begin_frame / wait_slot_fence / drain 同一条规则:**凡是把某槽 fence 等到
+  // 确认的地方,都要清这一格**。少清一处,该槽的 holds_gpu_data 就永远停在 true,
+  // 之后往这一槽写描述符会被闸门无理由拒绝 —— 闸门自己变成了故障源。
+  // (本函数尤其重要:submit → readback 是所有出图路径的共同模式,
+  //  漏清会让"出一次图之后该槽再也写不进描述符"。)
+  s.holds_gpu_data = false;
   return Status::Ok_();
 }
 

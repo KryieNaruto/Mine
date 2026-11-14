@@ -785,6 +785,11 @@ add_executable(magicblocks_test
   # x1 的单 binding 纹理数组表达不了。这份用例同时钉住"新行为正确"与
   # "x1 通路逐字节不变"。
   tests/magicblocks_l1_descriptor_test.cpp
+  # 2026-11-14：L1 t15 —— 描述符集按 in-flight 槽位分份。
+  # 钉住「份数 = 设备 in_flight_frames 且不等于 1」「N 个句柄互不相同」
+  # 「越界槽位 fail-loud 且不夹到 0 号」「在飞槽位拒绝改写」四条,
+  # 每条都带失败计数负向对照,杜绝恒真守卫。
+  tests/magicblocks_l1_descriptor_ring_test.cpp
   # 2026-11-13：L1 shader 反射契约对账 —— 表 ↔ CPU 结构体(offsetof 逐字段)、
   # 表 ↔ L1 布局、以及校验器"真的会响"。钉住 48B/36B 顶点不能混用这一历史事故。
   tests/magicblocks_l1_shader_reflection_test.cpp

@@ -124,12 +124,36 @@ class UiOverlayPass {
   static constexpr std::uint32_t kIndexCarrierStride = 8;   // 2 × uint32
   static constexpr std::uint32_t kUiVertexCount = 4;        // 每条 UI 图元 4 个顶点
   device::Status ensure_index_carrier(std::uint32_t instance_count);
+  // t15:描述符环的槽位数与"本次录制用哪一份"。
+  std::uint32_t descriptor_ring_slots() const;
+  std::uint32_t descriptor_ring_slot_for_current_frame() const;
+  VkDescriptorSet descriptor_set_for_slot(std::uint32_t slot) const;
   VkRenderPass render_pass_ = VK_NULL_HANDLE;
   VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline pipeline_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
-  VkDescriptorSet desc_set_ = VK_NULL_HANDLE;
+  // t15:与 VulkanPipeline 同一形态的 bug,同一形态的修法。
+  //
+  // 【改前】只有一份 VkDescriptorSet(dpci.maxSets = 1),却在**录制期**直接
+  // vkUpdateDescriptorSets 把实例 SSBO 写进去。只要这份 set 可能正被 GPU 读,
+  // 这次写入就是未定义行为 —— 校验层不报,画面偶发串图元。
+  //
+  // 【现在】按设备的 in-flight 槽位数 N 建 N 份,写入与绑定都按槽位选。
+  // N 取自 VulkanSyncCore::slot_count()(= DeviceDesc::in_flight_frames)、
+  // 解析不到时按 1 —— 不新起常量。
+  //
+  // 【诚实说明】本 pass 当前是"提交并定向等待"(submit_and_wait_directed,
+  // 见 render_offscreen),即同一时刻最多一次提交在飞,单个槽位就够用。
+  // 所以这里修掉的不是"已经在出错的现网路径",而是**同一类 bug 的第二处**:
+  // 一旦哪天本通道改成不等(与场景通道对齐成异步多帧),单份 set 会立刻变成
+  // 真 UAF,而那种改动在代码里看不出"同时还得改这里"。分份把它变成结构性正确。
+  // 分份的代价是 N 份 SSBO 描述符 —— 同一根 instance_buffer_ 的多个视图,
+  // 不额外分配显存。
+  std::vector<VkDescriptorSet> desc_sets_;
+  // 本帧录制期写的是第几份(0 是合法槽位,所以另用 bool 区分"没写过")。
+  std::uint32_t desc_ring_slot_ = 0;
+  bool desc_ring_written_ = false;
   std::uint32_t draw_calls_ = 0;
   // uiOverlayVS 反射出的 push 块字节数（0 = 该入口不声明 push）。
   // 布局建 range 与下面 vkCmdPushConstants 推数据**两端都读这一个数**：
