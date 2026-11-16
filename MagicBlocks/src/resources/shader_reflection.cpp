@@ -492,11 +492,27 @@ device::Result<VertexLayout> make_vertex_layout(const VertexInputSpec& spec) {
                                " 与烘焙的 size_bytes " + num(param.size_bytes) + " 不一致");
       }
       VertexAttribute a;
+      // 名字照抄反射值，**只用于诊断**（见 pipeline.h VertexAttribute::name 的
+      // 禁令）。刻意不在这里拿它做任何比对/查表：顶点输入的身份是 location。
+      // 反射名在 `-obfuscate` 下会整体消失（实测见 .probe-tmp/t28/FACTS.txt），
+      // 依赖它的逻辑会在那个编译形态下静默失效。
+      a.name = param.name;
       a.location = param.location;
       a.binding = stream.binding;
       a.format = fmt.value();
       a.offset = param.offset_in_vertex;
       layout.attributes.push_back(a);
+      {
+        const VertexAttribute& dbg = layout.attributes[layout.attributes.size() - 1];
+        std::fprintf(stderr,
+                     "[T27-FMT] p=%u vk_format=%u fmt.value()=%u | a.format=%u dbg.format=%u "
+                     "w(a)=%u w(dbg)=%u size=%zu idx=%zu\n",
+                     static_cast<unsigned>(p), param.vk_format, static_cast<unsigned>(fmt.value()),
+                     static_cast<unsigned>(a.format), static_cast<unsigned>(dbg.format),
+                     static_cast<unsigned>(vertex_format_size(a.format)),
+                     static_cast<unsigned>(vertex_format_size(dbg.format)),
+                     layout.attributes.size(), layout.attributes.size() - 1);
+      }
     }
   }
 
@@ -629,6 +645,104 @@ device::Result<u32> check_push_constants(const EntryKey& key, u32 expected_bytes
                            num(actual) + " 字节");
   }
   return actual;
+}
+
+// ---------------------------------------------------------------- struct 布局声明对账
+//
+// 设计说明与实测依据全在 shader_reflection.h 的 StructBlockDecl 上方；
+// 这是 set() 声明在反射侧的**唯一**职责，所以这里的检查必须一条不省。
+
+namespace {
+
+// 声明自洽：每个成员的 [offset, offset+size) 都要落在 total_bytes 里。
+// 不自洽的声明本身就是错的，且它会**掩盖**真正的不匹配 —— 例如
+// total=112 / 一个字段在 +0 宽 200，总大小恰好对上而几何上不可能。
+Status validate_block_decl_shape(const StructBlockDecl& d, const std::string& ctx) {
+  for (u32 i = 0; i < d.field_count; ++i) {
+    const StructBlockField& f = d.fields[i];
+    const u64 end = static_cast<u64>(f.offset) + f.size;
+    if (end > static_cast<u64>(d.total_bytes)) {
+      return Status::Invalid(ctx + ": 声明自相矛盾 —— 成员 '" +
+                             (f.name == nullptr ? "<null>" : f.name) + "' 占 [" +
+                             num(f.offset) + ", " + num(end) + ")，越出声明的块大小 " +
+                             num(d.total_bytes) + " 字节");
+    }
+  }
+  return Status::Ok_();
+}
+
+// 两个入口名重载共用的主体。
+Status finish_block_decl_check(const std::string& ctx, u32 reflected_bytes, u32 declared_bytes) {
+  if (reflected_bytes != declared_bytes) {
+    return Status::Invalid(ctx + ": set() 声明 " + num(declared_bytes) +
+                           " 字节，shader 反射出 " + num(reflected_bytes) +
+                           " 字节 —— 声明的 struct 布局与 shader 里的块不是同一份内存。"
+                           "少了会让 shader 后半段读到残留值（静默错值），多了会越界写坏"
+                           "紧随其后的数据；两种情况校验层都不会报。");
+  }
+  return Status::Ok_();
+}
+
+}  // namespace
+
+device::Result<u32> check_struct_block_decl(const EntryKey& key, const StructBlockDecl& decl) {
+  const std::string ctx = "reflect::check_struct_block_decl(" + describe_key(key) + ")";
+  // 空块名无法认领：跳过它等于让这条检查对"最该管的情况"（没填名字）失效。
+  if (decl.block == nullptr || decl.block[0] == '\0') {
+    return Status::Invalid(ctx + ": StructBlockDecl::block 为空 —— 块名是声明与反射"
+                                 "对上的唯一凭据（填 .slang 里那个 push constant 变量名，"
+                                 "例如 \"l3SceneVSpc\"）");
+  }
+  const Status shape = validate_block_decl_shape(decl, ctx + " 块 '" + decl.block + "'");
+  if (!shape.ok()) return shape;
+
+  auto spec = find_push_constants(key);
+  if (!spec.ok()) {
+    return Status(spec.status().code, ctx + " 块 '" + decl.block + "': " + spec.status().message);
+  }
+  const PushConstantSpec& pc = *spec.value();
+  if (pc.size_bytes == 0) {
+    return Status::Invalid(ctx + ": 入口 " + describe_key(key) +
+                           " 没有 push constant 块，却用 set() 声明了块 '" + decl.block + "'（" +
+                           num(decl.total_bytes) +
+                           " 字节）—— 声明了一个不存在的东西，说明入口或块名写错了");
+  }
+  const Status eq = finish_block_decl_check(ctx + " 块 '" + decl.block + "'", pc.size_bytes,
+                                            decl.total_bytes);
+  if (!eq.ok()) return eq;
+  return decl.total_bytes;
+}
+
+device::Result<u32> check_struct_block_decl_by_entry(const char* entry_name,
+                                                     const StructBlockDecl& decl) {
+  if (entry_name == nullptr || entry_name[0] == '\0') {
+    return Status::Invalid(
+        "reflect::check_struct_block_decl_by_entry: entry_name 为空（应是 OpEntryPoint 名，"
+        "如 \"l3SceneVS\"）");
+  }
+  const std::string ctx = std::string("reflect::check_struct_block_decl_by_entry(") + entry_name + ")";
+  if (decl.block == nullptr || decl.block[0] == '\0') {
+    return Status::Invalid(ctx + ": StructBlockDecl::block 为空 —— 块名是声明与反射"
+                                 "对上的唯一凭据");
+  }
+  const Status shape = validate_block_decl_shape(decl, ctx + " 块 '" + decl.block + "'");
+  if (!shape.ok()) return shape;
+
+  auto spec = find_push_constants_by_entry(entry_name);
+  if (!spec.ok()) {
+    return Status(spec.status().code, ctx + " 块 '" + decl.block + "': " +
+                                          spec.status().message);
+  }
+  const PushConstantSpec& pc = *spec.value();
+  if (pc.size_bytes == 0) {
+    return Status::Invalid(ctx + ": 入口 '" + std::string(entry_name) +
+                           "' 没有 push constant 块，却用 set() 声明了块 '" + decl.block + "'（" +
+                           num(decl.total_bytes) + " 字节）");
+  }
+  const Status eq = finish_block_decl_check(ctx + " 块 '" + decl.block + "'", pc.size_bytes,
+                                            decl.total_bytes);
+  if (!eq.ok()) return eq;
+  return decl.total_bytes;
 }
 
 // ---------------------------------------------------------------- 校验器

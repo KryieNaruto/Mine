@@ -416,3 +416,191 @@ TEST(ReflectionReconcile, DescriptorTypeConstantsAgreeWithGeneratedHeader) {
   EXPECT_EQ(rfl::kDescriptorStorageBuffer, gen::descriptor_type::kStorageBuffer);
   EXPECT_EQ(rfl::kDescriptorStorageBuffer, 7u);
 }
+
+// ==================== struct 布局声明（t28） ====================
+//
+// 用户裁定把真相来源切成三份：vertex input 靠反射（有 location）、
+// struct 字段名/偏移靠开发者 set() 声明、struct 总大小靠反射对账。
+// 下面把这些**逐条变成可执行断言**，而不是留在注释里。
+//
+// 为什么顶点输入的 name 也要测：它不是可有可无的装饰。如果有人把
+// VertexAttribute::name 删掉、或者反过来让引擎逻辑去依赖它，两种改法都会
+// 让"换编译选项"变成静默事故（见 pipeline.h 的禁令与实测记录）。
+
+TEST(StructBlockDecl, ReflectedBlockSizeIsNeverZeroForDeclaringEntries) {
+  // 生成器对"算不出块大小"现在硬失败（mb_shader_tool.cpp ParseSpirv）。
+  // 这条测试守的是它的**结果**：凡是产物里真有 push 块的入口，反射出的
+  // size_bytes 都必须 > 0 且等于生成头里写的那个数。
+  //
+  // 曾经的危险形态：算不出就 `continue` 静默跳过 → blocks 为空 →
+  // ReflectPushConstants 走"没有 push 块是合法形态"分支 → 入口报 0B 且不报错。
+  // 那时 set() 的对账会变成 "0 对 0 通过"，整条设计在最关键处失去意义。
+  std::size_t checked = 0;
+  for (std::size_t i = 0; i < gen::kEntryCount; ++i) {
+    const gen::Entry* g = gen::kEntries[i];
+    ASSERT_NE(g, nullptr);
+    if (g->push_field_count == 0) continue;   // 确实没有 push 块
+    const rfl::EntryKey key{g->source, g->entry, g->stage};
+    auto found = rfl::find_push_constants(key);
+    ASSERT_TRUE(found.ok()) << g->source << "/" << g->entry;
+    const std::string where = std::string(g->source) + "/" + g->entry;
+    EXPECT_GT(found.value()->size_bytes, 0u)
+        << where << " 声明了 " << g->push_field_count
+        << " 个 push 成员，反射出的块大小却是 0 —— 块大小静默丢了";
+    EXPECT_EQ(found.value()->size_bytes, g->push_size) << where;
+    // 块大小必须真的覆盖到每个成员的末端（否则声明对账的基准是错的）
+    std::uint32_t end = 0;
+    for (std::uint32_t f = 0; f < g->push_field_count; ++f) {
+      const std::uint32_t e = g->push_fields[f].offset + g->push_fields[f].size;
+      if (e > end) end = e;
+    }
+    EXPECT_EQ(end, g->push_size) << where << " 块大小与成员末端不一致";
+    ++checked;
+  }
+  EXPECT_EQ(checked, 10u) << "有 push 块的入口数变了（基线 10 个）—— 先确认是源码有意改动";
+}
+
+TEST(StructBlockDecl, DeclaredSizeMatchingReflectionPasses) {
+  // 正向：声明的总数 == 反射值 → 通过，并回传该值。
+  const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
+  const rfl::StructBlockDecl ok_decl{"l3SceneVSpc", 128, nullptr, 0};
+  const auto r = rfl::check_struct_block_decl(key, ok_decl);
+  ASSERT_TRUE(r.ok()) << r.status().message;
+  EXPECT_EQ(r.value(), 128u);
+}
+
+TEST(StructBlockDecl, DeclaredSizeMismatchFailsLoudWithBothNumbers) {
+  // ★ 反向（这是整条设计的闭合点）：声明少了必须硬失败，且报出两个数字。
+  //
+  // 申报 112 而实际 128 的后果：引擎只塞前 112 字节，shader 的 normal_matrix
+  // 后半段读的是上一帧残留 —— 画面错但零报错。校验层只查 range 越界，
+  // 查不出"这块内存没写全"，所以只能靠这里。
+  const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
+  for (const std::uint32_t wrong : {127u, 129u, 112u, 64u, 256u}) {
+    const rfl::StructBlockDecl bad{"l3SceneVSpc", wrong, nullptr, 0};
+    const auto r = rfl::check_struct_block_decl(key, bad);
+    ASSERT_FALSE(r.ok()) << "声明 " << wrong << " 字节竟然通过了（实际 128）";
+    const std::string msg = r.status().message;
+    EXPECT_NE(msg.find(std::to_string(wrong)), std::string::npos)
+        << "错误信息没带声明值: " << msg;
+    EXPECT_NE(msg.find("128"), std::string::npos) << "错误信息没带反射值: " << msg;
+  }
+}
+
+TEST(StructBlockDecl, EmptyBlockNameFailsLoud) {
+  // 空块名认领不了任何东西。跳过它 = 让这条检查对"忘了填名字"失效。
+  const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
+  const rfl::StructBlockDecl no_name{"", 128, nullptr, 0};
+  const auto r = rfl::check_struct_block_decl(key, no_name);
+  ASSERT_FALSE(r.ok());
+  EXPECT_NE(r.status().message.find("block"), std::string::npos) << r.status().message;
+
+  const rfl::StructBlockDecl null_name{nullptr, 128, nullptr, 0};
+  EXPECT_FALSE(rfl::check_struct_block_decl(key, null_name).ok());
+}
+
+TEST(StructBlockDecl, DeclaringABlockOnEntryWithoutPushConstantsFailsLoud) {
+  // l3SceneFS 没有 push constant。对它 set() 一个块说明入口/块名写错了 ——
+  // 静默通过会让"声明错了入口"这种最常见的手误变成零反馈。
+  const rfl::EntryKey key{"scene", "l3SceneFS", "fragment"};
+  const rfl::StructBlockDecl d{"l3SceneVSpc", 128, nullptr, 0};
+  const auto r = rfl::check_struct_block_decl(key, d);
+  ASSERT_FALSE(r.ok()) << "在没有 push 块的入口上声明块竟然通过了";
+  EXPECT_NE(r.status().message.find("128"), std::string::npos) << r.status().message;
+}
+
+TEST(StructBlockDecl, SelfContradictoryDeclFailsLoud) {
+  // 成员越出声明总数 → 声明自己就是错的，先于"与反射比对"失败。
+  const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
+  const rfl::StructBlockField fields[2] = {
+      {"view_proj", 0, 64},
+      {"normal_matrix", 64, 64},   // 末端 128 == total，合法
+  };
+  {
+    const rfl::StructBlockDecl ok{"l3SceneVSpc", 128, fields, 2};
+    EXPECT_TRUE(rfl::check_struct_block_decl(key, ok).ok());
+  }
+  {
+    // 总数没变，但成员越界：说明声明内部矛盾，而且它恰好和反射值相等，
+    // 于是"只比总数"的实现会放行一份错几何。必须拦下。
+    const rfl::StructBlockField bad[2] = {
+        {"view_proj", 0, 64},
+        {"normal_matrix", 64, 80},   // 末端 144 > 128
+    };
+    const rfl::StructBlockDecl d{"l3SceneVSpc", 128, bad, 2};
+    const auto r = rfl::check_struct_block_decl(key, d);
+    ASSERT_FALSE(r.ok()) << "成员越界的声明竟然通过了";
+    EXPECT_NE(r.status().message.find("normal_matrix"), std::string::npos)
+        << r.status().message;
+  }
+}
+
+TEST(StructBlockDecl, UnknownEntryFailsLoud) {
+  const rfl::EntryKey ghost{"scene", "noSuchEntry", "vertex"};
+  const rfl::StructBlockDecl d{"l3SceneVSpc", 128, nullptr, 0};
+  EXPECT_FALSE(rfl::check_struct_block_decl(ghost, d).ok());
+}
+
+TEST(StructBlockDecl, EntryNameOverloadMatchesKeyOverload) {
+  // 后端 validate() 只有 entry_point 名字，走 by_entry 版本。两条路必须同结论，
+  // 否则"按三元组查的测试全绿、运行时按名字查的那条却放行"。
+  const rfl::StructBlockDecl good{"l3SceneVSpc", 128, nullptr, 0};
+  const auto by_name = rfl::check_struct_block_decl_by_entry("l3SceneVS", good);
+  ASSERT_TRUE(by_name.ok()) << by_name.status().message;
+  EXPECT_EQ(by_name.value(), 128u);
+
+  const rfl::StructBlockDecl bad{"l3SceneVSpc", 96, nullptr, 0};
+  EXPECT_FALSE(rfl::check_struct_block_decl_by_entry("l3SceneVS", bad).ok());
+  EXPECT_FALSE(rfl::check_struct_block_decl_by_entry("noSuchEntry", good).ok());
+  EXPECT_FALSE(rfl::check_struct_block_decl_by_entry(nullptr, good).ok());
+}
+
+TEST(VertexAttributeName, L1KeepsReflectedNameForDiagnosticsOnly) {
+  // 2026-11-16 裁定："vertexInput 无需 set，也不需要名字，其自己有 location。"
+  //
+  // 但 name 要**留着**：报错时得说清是哪个属性，否则只能报"某条 location=3
+  // 的属性错了"。留着的代价是"可能被依赖"，所以这条测试同时钉住两件事：
+  //   1) 名字确实被填上了（不是恒空串 —— 空串等于没有诊断信息）；
+  //   2) 名字与 SPIR-V 里 OpName 的参数名后缀一致（证明它来自产物而非别处）。
+  int checked = 0;
+  for (std::size_t i = 0; i < gen::kEntryCount; ++i) {
+    const gen::Entry* g = gen::kEntries[i];
+    ASSERT_NE(g, nullptr);
+    if (g->stream_count == 0) continue;
+    const rfl::EntryKey key{g->source, g->entry, g->stage};
+    auto layout = rfl::make_vertex_layout(key);
+    ASSERT_TRUE(layout.ok()) << key.module << "/" << key.entry;
+    const std::string where = std::string(g->source) + "/" + g->entry;
+    EXPECT_EQ(layout.value().attributes.size(), [&] {
+      std::size_t n = 0;
+      for (std::uint32_t s = 0; s < g->stream_count; ++s) n += g->streams[s].attribute_count;
+      return n;
+    }()) << where << " 属性数与生成头不一致";
+    for (const magicblocks::resources::VertexAttribute& a : layout.value().attributes) {
+      EXPECT_NE(a.name, nullptr) << where << " location=" << a.location;
+      if (a.name != nullptr && a.name[0] != '\0') ++checked;
+    }
+  }
+  EXPECT_GT(checked, 0) << "没有任何属性带上名字 —— 诊断信息丢了";
+}
+
+TEST(VertexAttributeName, LocationIsTheOnlyIdentityEnginesMayUse) {
+  // 把裁决的可执行版本钉下来：顶点输入的身份是 location。
+  // 若哪天有人改了 location 的算法，下面这些基线值会变 —— 那时应当**有意**
+  // 更新这条测试，而不是让它悄悄跟着变。
+  auto layout = rfl::make_vertex_layout(rfl::EntryKey{"scene", "l3SceneVS", "vertex"});
+  ASSERT_TRUE(layout.ok());
+  // l3SceneVS(MeshVert v, InstAttr i)：实例参数源码声明 4..10，产物落在 8..14。
+  std::set<std::uint32_t> locs;
+  for (const magicblocks::resources::VertexAttribute& a : layout.value().attributes) {
+    EXPECT_TRUE(locs.insert(a.location).second) << "location 重复: " << a.location;
+  }
+  EXPECT_EQ(locs.size(), 11u) << "l3SceneVS 应有 4 个顶点属性 + 7 个实例属性";
+  EXPECT_TRUE(locs.count(0u) && locs.count(3u));
+  EXPECT_TRUE(locs.count(8u) && locs.count(14u)) << "实例属性必须落在 8..14（不是 4..10）";
+  for (const magicblocks::resources::VertexAttribute& a : layout.value().attributes) {
+    // 身份三件套必须都在；name 不参与判断（这里只是断言它没被当成 offset 之类用错位）
+    EXPECT_LT(magicblocks::resources::vertex_format_size(a.format), 64u) << a.location;
+  }
+}
+

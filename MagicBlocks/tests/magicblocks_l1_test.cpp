@@ -1320,7 +1320,8 @@ TEST(DrawIndexed, FirstInstanceDoesNotLeakIntoVertexOffset) {
     pd.stages.push_back(s);
   }
   pd.vertexLayout.bindings.push_back({0, 8, false});
-  pd.vertexLayout.attributes.push_back({0, 0, res::VertexFormat::Float2, 0});
+  // t28：VertexAttribute 新增 name（诊断用）—— 这里是手搓布局，名字留空。
+  pd.vertexLayout.attributes.push_back({nullptr, 0, 0, res::VertexFormat::Float2, 0});
   // 深度开关必须与目标同口径：目标没有深度附件，管线也不能要。
   pd.depth.depthTest = false;
   pd.depth.depthWrite = false;

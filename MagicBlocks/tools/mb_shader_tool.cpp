@@ -879,7 +879,17 @@ constexpr unsigned kStorageClassPushConstant = 9u;
 // SPIR-V 产物里的一个 push constant 块。
 // name 来自 OpName（slang 里那个 `pc` 变量名），是跨"产物 ↔ 反射"认领的行身份。
 struct SpirvPushBlock {
+  // 块的 OpName（= slang 里那个 `pc` 变量名）。**只用于诊断输出**。
+  //
+  // t28 起它不再是任何判断的依据：字段名与偏移的真相来源交给了开发者的
+  // `set()` 声明（见 include/magicblocks/resources/pipeline.h 的 StructBlockDecl
+  // 与 shaders/CONVENTIONS.md §4.1），本工具只需要 `size`。
+  // 名字仍然要收集，是因为出错信息里没有它就只能报"某块 8 字节"。
   std::string name;
+  // 块的**末端字节数**（最后一个成员的 offset + 宽度，不向上取 16 对齐）。
+  // 这是 struct 布局契约里唯一由反射提供的数字，也是最不可替代的那一个：
+  // 字段名在 `-obfuscate` 下会消失（实测，见 CONVENTIONS.md §4.2），
+  // 而块大小就是 Offset 装饰的直接推论，任何编译模式下都在。
   unsigned size = 0;
 };
 
@@ -1162,8 +1172,30 @@ bool ParseSpirv(const std::vector<unsigned>& words, SpirvModule* out, std::strin
       // pops = [result id, storage class, pointee]（类型指令没有 result type 字段）
       if (pops.size() >= 3) type_id = pops[2];
     }
+    // ★ 块大小必须是**算出来的**，不能是"缺省掉下去"的。t28 加。
+    //
+    // 老实现是 `if (sz == type_bytes_local.end()) continue;` —— 算不出来就
+    // **静默跳过这块**。后果分两种，第二种更毒：
+    //   · 模块里只有这一块 push → blocks 为空 → ReflectPushConstants 走
+    //     `if (blocks.empty()) return true;`（"产物里没有 push 块"是合法形态，
+    //     那时是对的）→ 入口被报成 push=0B，一个错都不报；
+    //   · 模块里另有一块能算出来 → blocks.size()==1，但名字对不上 →
+    //     报"反射对不上"，把**本工具算不出大小**伪装成"shader 与反射分歧"，
+    //     排查方向直接指错。
+    // 块大小是 struct 布局契约里**唯一由反射提供**的那一半（字段名/偏移交给
+    // 开发者的 set 声明，见 pipeline.h 的 StructBlockDecl），它一旦静默变 0，
+    // `set()` 声明的对账就变成"0 对 0 通过"。所以这里必须硬失败。
     const auto sz = type_bytes_local.find(type_id);
-    if (sz == type_bytes_local.end()) continue;
+    if (sz == type_bytes_local.end()) {
+      const auto nm_it = out->names.find(kv.first);
+      *error = std::string("算不出 push constant 块的字节数：产物里的块是 `") +
+               (nm_it != out->names.end() ? nm_it->second : std::string("<无 OpName>")) +
+               "`（变量 id=" + std::to_string(kv.first) + "，块类型 id=" +
+               std::to_string(type_id) +
+               "）。块内至少有一个成员没有 Offset 装饰、或其类型宽度推导不出来 ——"
+               "而这正是 `set()` 声明要对账的那个总数，不能当 0 处理。";
+      return false;
+    }
     // ★ 不要向上对齐到 16。
     //
     // 踩过的坑（2026-11-13）：这里曾写成 `(extent + 15) & ~15`，理由是

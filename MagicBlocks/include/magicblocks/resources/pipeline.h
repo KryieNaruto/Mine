@@ -110,6 +110,27 @@ inline u32 vertex_format_size(VertexFormat f) {
 //   2026-11-14 的"画面全空"事故里，错位正是靠 v1 之外的另一层（手写反射表
 //   说 4..10、SPIR-V 实际 8..14）发生的，症状是零报错。
 struct VertexAttribute {
+  // 顶点输入成员名（诊断/日志用），形如 "inPosition"、"input.vNdc"。
+  //
+  // ★★ 引擎逻辑**禁止**依赖这个字段做任何判断。t28 定。
+  //
+  //   顶点输入的真相来源是 **location**（它有自己的编号，不靠名字），
+  //   引擎按 location + format + offset 喂数据即可。名字只在两处出现：
+  //     1) 出错信息里指明"是哪个属性"，否则只能报"某条 location=3 的属性"；
+  //     2) 人读生成头时对得上 .slang 源码。
+  //
+  //   为什么必须写死这条禁令：名字是**可被编译选项抹掉**的产物。实测
+  //   （slangc 2026.13.1，`.probe-tmp/t28/FACTS.txt`）：
+  //     -O2                      → OpName %v_inPosition "v.inPosition" 仍存在
+  //     -O2 -obfuscate           → **一个 OpName 都不剩**，但 Location 装饰全在
+  //   也就是说 `-obfuscate`（"Remove all source file information from outputs"，
+  //   正是高性能/发布形态会开的那个）下，任何"按名字认路"的逻辑都会当场失效，
+  //   而且失效方式通常是**静默**（字符串比较不上的分支多半走"跳过"）。
+  //   同一份实测也证明 location 不受影响，所以只依赖 location 是安全的。
+  //
+  //   struct 块的**字段**则连 -O2 都不能保证（见 StructBlockDecl），
+  //   所以那里连诊断都不能用反射名 —— 由开发者 set() 声明。
+  const char* name = "";                 // 仅用于日志；不许参与任何逻辑判断
   u32 location = 0;
   u32 binding = 0;                       // 属于哪个 VertexInputBinding
   VertexFormat format = VertexFormat::Float3;

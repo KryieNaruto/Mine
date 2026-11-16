@@ -304,7 +304,10 @@ res::VertexLayout steady_state_manual_layout() {
   L.bindings.push_back(res::VertexInputBinding{0, 48, false});   // sizeof(primitives::Vertex)
   L.bindings.push_back(res::VertexInputBinding{1, 112, true});   // sizeof(InstanceAttribs)
   auto attr = [&L](res::u32 loc, res::u32 b, res::VertexFormat f, res::u32 off) {
-    L.attributes.push_back(res::VertexAttribute{loc, b, f, off});
+    // t28 起 VertexAttribute 多了 name 字段（诊断用），聚合初始化必须一起给。
+    // 顶点输入的**身份是 location**，名字在这里刻意留空：这段代码模拟的是
+    // "引擎不知道也不关心 shader 里字段叫什么"的情形。
+    L.attributes.push_back(res::VertexAttribute{nullptr, loc, b, f, off});
   };
   // 顶点流 0：MeshVert → inPosition/inNormal/inColor/inUv
   attr(0, 0, res::VertexFormat::Float3, 0);

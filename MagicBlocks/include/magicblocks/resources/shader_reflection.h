@@ -245,6 +245,101 @@ struct ShaderEntrySpec {
   const PushConstantSpec push_constants{};
 };
 
+// ================================================================ struct 布局声明
+//
+// 用户裁定（2026-11-16，不可再议）：
+//
+//   「最核心的机制，在于将 vertex input 布局和 struct 布局，从 shader 中反射出来，
+//     然后 CPU 侧动态塞入数据。既然都给 set 的接口可以设置 struct 的成员名称，
+//     理论上应该把布局的声明交给开发者，而**不是**让引擎反射字段名称，因为我怕
+//     slang 需要字段反射，就不能用高性能编译模式了，其会把字段压成 `_0`、`_1`
+//     这种名称。vertexInput 无需 set，也不需要名字，其自己有 location。」
+//
+// 于是"真相来源"被切成三份，**每份都有明确归属**：
+//
+//   ① vertex input（location / format / offset / stride）—— 反射。
+//      它有 location，不靠名字；实测 `-O2 -obfuscate` 下 OpName 全消失而
+//      Location 装饰全在，所以这份反射是任何编译形态下都成立的。
+//
+//   ② struct 字段名 / 字段偏移 —— 开发者 set() 声明。
+//      名字经不起编译选项（下面的实测），偏移是"开发者想怎么摆就怎么摆"的
+//      主观决定，两者都不该由一个可能被抹掉的产物来定。
+//
+//   ③ struct 块**总大小** —— 反射。
+//      它是 ② 的对账基准：开发者声明了多少字节，shader 就必须真占多少字节。
+//      块大小是 Offset 装饰的直接推论，不需要名字，所以它留在反射侧是安全的
+//      ——但**前提是它真的被算出来了**，所以本工具对"算不出来"硬失败
+//      （见 mb_shader_tool.cpp ParseSpirv 里 push 块那段的 t28 说明）。
+//
+// ---- 实测依据（不要凭印象，也不要凭任务描述；原始记录 .probe-tmp/t28/FACTS.txt）
+// slangc 2026.13.1，-matrix-layout-column-major，spirv_1_3：
+//
+//   · push 块字段名在 **-O2** 下完好（连只被读了一半成员的结构体也是），
+//     所以"反射字段名"今天其实还能用；
+//   · 但 `-O2 -obfuscate`（slangc 自述 "Remove all source file information
+//     from outputs"，发布形态会开的那个）会抹掉**全部** OpName/OpMemberName，
+//     只剩 `_std430` 这种类型名 + Offset 装饰；
+//   · 而整块 push 完全不被读取时，-O2 会把**整块**消掉（产物里一个
+//     PushConstant 变量都不剩）—— 也就是说"反射出来的块大小"这件事本身
+//     也不是无条件存在的，它依赖"这个入口真的用了这块钱"。这正是声明式
+//     set() 存在的第二个理由：shader 侧的存在性不该由优化器决定。
+//
+// 结论：② 必须由开发者声明。① ③ 留在反射，且 ③ 只做对账。
+
+// 一个 struct 块里**由开发者声明**的一个成员。
+//
+// 字段顺序即内存顺序；`offset` 是显式字节偏移（不做任何自动对齐推导 ——
+// 对齐规则是 shader 侧 std430/cbuffer 的事实，由开发者按所需布局写死，
+// 引擎不猜）。`size` 是成员宽度。
+struct StructBlockField {
+  const char* name = "";   // 成员名（引擎侧 CPU 结构体里的名字，日志用）
+  u32 offset = 0;          // 块内字节偏移
+  u32 size = 0;            // 成员字节宽度
+};
+
+// 一个 struct 块的**开发者声明**（set() 接口的产物，纯数据）。
+//
+// 形状就是裁决里的那两行：
+//
+//     Shader("xxx.slang")
+//         ->set("ubo_0_0", /*offset*/ 0,  /*size*/ sizeof(glm::vec3), "a")
+//         ->set("ubo_0_0", /*offset*/ 12, /*size*/ sizeof(float),      "b");
+//     Shader("xxx.slang")->set("ubo_0_0", sizeof(ubo_0_0));   // 整块
+//
+// 反射侧与它的**唯一**交集是 check_struct_block_decl()：声明的 total_bytes
+// 必须等于反射出来的块大小，否则 fail-loud。除此之外反射不碰它。
+struct StructBlockDecl {
+  // 块名，与 .slang 里那个 push constant 变量名一致（如 "l3SceneVSpc"）。
+  // 用它把声明和反射出来的块对上号 —— 注意这**不是**字段反射：
+  // 变量级 OpName 是本工具自己写死路径的一部分，字段名才是被抹掉的那个。
+  const char* block = "";
+  // 开发者声明的块总字节数。可以由 `sizeof(T)` 直接给出，也可以由各成员
+  // 的 offset+size 累加给出 —— 两种都行，本类型只认这个总数。
+  u32 total_bytes = 0;
+  const StructBlockField* fields = nullptr;   // 可空：只声明总数也是合法形态
+  u32 field_count = 0;
+};
+
+// 把一份声明与反射出来的块大小对账。
+//
+// 这是 `set()` 在反射侧**唯一**的职责，也是这层设计的"闭合点"：
+//   声明少了 → 引擎只塞前 N 字节，shader 后半段读到的是上一帧的残留（静默错值）；
+//   声明多了 → memcpy 越界（可能直接崩，也可能踩坏别的常量）；
+//   两者都不会被校验层发现（它只查 range 越界，不查语义）。
+// 所以这里必须硬失败，并且报出**两个数字**，让人一眼看出往哪边改。
+//
+// 返回声明值（= 反射值）。以下全部 → Invalid，不做任何兜底：
+//   · 入口不存在 / 该入口没有 push constant；
+//   · decl.block 为空（空块名无法认领，静默跳过等于让检查最该管的情况失效）；
+//   · 声明的 total_bytes 与反射值不等；
+//   · 声明了字段但 offset+size 越出 total_bytes（自相矛盾的声明）。
+device::Result<u32> check_struct_block_decl(const EntryKey& key, const StructBlockDecl& decl);
+
+// 按入口名（OpEntryPoint 名，如 "l3SceneVS"）的版本。
+// 后端的 validate() 手里只有 ShaderModule::entry_point，拿不到 (module, stage)。
+device::Result<u32> check_struct_block_decl_by_entry(const char* entry_name,
+                                                     const StructBlockDecl& decl);
+
 // ---------------------------------------------------------------- 查询入口
 //
 // 全部按**三元组**查，不留单字符串重载。

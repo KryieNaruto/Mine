@@ -221,6 +221,64 @@ struct MbVertexIndexAttributes {
 > 实测 12 个 `.frag` 里只有 `pbr_scene.frag` 和 `sky.frag` 有 push constant，其余 10 个**零声明**。
 > 「VS/FS 相等」既不成立，也没有必要作为规则。
 
+### 4.1 真相来源三份归属（t28，用户 2026-11-16 裁定）
+
+| | 真相来源 | 为什么 |
+|---|---|---|
+| vertex input（location/format/offset/stride） | **反射** | 有 `Location` 装饰，不靠名字 |
+| struct 字段名 / 字段偏移 | **开发者 `set()` 声明** | 名字经不起编译选项；偏移是主观决定 |
+| struct 块**总大小** | **反射**（只用于对账） | Offset 装饰的直接推论，不需要名字 |
+
+`set()` 的形状：
+
+```cpp
+Shader("xxx.slang")
+    ->set("ubo_0_0", /*offset*/ 0,  /*size*/ sizeof(glm::vec3), "a")
+    ->set("ubo_0_0", /*offset*/ 12, /*size*/ sizeof(float),      "b");
+Shader("xxx.slang")->set("ubo_0_0", sizeof(ubo_0_0));   // 整块
+```
+
+反射侧与它的**唯一**交集是 `reflect::check_struct_block_decl()`：
+声明的 `total_bytes` 必须等于反射出的块大小，不等就 fail-loud 并报出两个数字。
+
+**为什么必须硬失败**：声明少了 → shader 后半段读到上一帧残留（静默错值）；
+多了 → memcpy 越界写坏紧随其后的数据。**两种情况校验层都不报**（它只查 range 越界，不查语义）。
+
+**为什么"算不出块大小"也必须硬失败**：生成器旧实现在算不出时静默 `continue`，
+于是 `blocks` 为空 → 走「产物里没有 push 块是合法形态」分支 → 入口报 0B 且零报错。
+那时 `set()` 的对账会变成「0 对 0 通过」，整条设计在最关键处失去意义。
+
+### 4.2 `-O2` **不**抹字段名，`-obfuscate` 才抹（实测推翻了一个前提）
+
+用户裁定的**事实依据**是「怕 slang 需要字段反射，就不能用高性能编译模式了，
+其会把字段压成 `_0`、`_1`」。实测（slangc 2026.13.1，`-matrix-layout-column-major`，
+`spirv_1_3`；原始记录 `MagicBlocks/.probe-tmp/t28/FACTS.txt`）：
+
+| 编译选项 | `OpMemberName`（push 块字段名） | `OpMemberDecorate ... Offset` | `OpName`（vertex input） | `Location` 装饰 |
+|---|---|---|---|---|
+| `-O0` | 完好 | 在 | 完好 | 在 |
+| `-O2` | **完好**（连只读一半成员的结构体也是） | 在 | 完好 | 在 |
+| `-O2 -obfuscate` | **全部消失** | **在** | **全部消失** | **在** |
+
+也就是说：**`-O2` 本身不动字段名**，`-obfuscate`（slangc 自述
+"Remove all source file information from outputs"，发布形态会开）才抹。
+而 `Offset` 装饰与 `Location` 装饰在任何模式下都在。
+
+⇒ 裁决的**方向不变**（甚至更该做），但理由要换成实测能支撑的三条：
+
+1. **名字经不起编译选项，偏移经不起优化器**。`-O2` 已经会把**完全没被读取**的
+   push 块整块消掉（实测：产物里一个 `PushConstant` 变量都不剩）。块的存在性
+   不该由优化器决定 —— 这是声明式 `set()` 的第一个硬理由。
+2. **偏移是开发者的主观决定，不该由产物反推**。`misc` 摆 80 还是 96 是设计选择，
+   反射只能告诉你"当前是这样"，说不出"应该这样"。
+3. **`-obfuscate` 下字段名真的会消失**（上表已验证）。今天没开不代表明天不开；
+   把正确性押在一个"目前恰好没开的选项"上，正是本项目反复吃过的那种亏
+   （见第十节：测错了对象的绿灯比红灯危险）。
+
+与此配套：`res::VertexAttribute::name` **保留**（诊断用），但引擎逻辑
+**禁止**依赖它 —— 顶点输入的身份是 `location`。这条禁令写在
+`include/magicblocks/resources/pipeline.h` 的 `VertexAttribute` 上方。
+
 ---
 
 ## 五、格式与 stride 来自**显式流契约**，不是纯反射，也不是属性累加
