@@ -58,6 +58,14 @@
 #include "magicblocks/primitives/material_presets.h"
 #include "magicblocks/primitives/model_catalog.h"
 
+// t31：真实建管线那条用例要按 AttachmentShape 建管线，而
+// create_pipeline_for_shape 是 backend 的能力（公共 IRenderDevice 上不暴露，
+// G3 规定公共头不许出现 backend 类型）。与 magicblocks_msaa_test.cpp 同做法，
+// 只在 Windows 上引 backend 头，非 Windows 构建里那条用例整段不编译。
+#if defined(_WIN32)
+#include "backend/vulkan/vulkan_render_device.h"
+#endif
+
 namespace mba = magicblocks::android;
 namespace mbp = magicblocks::primitives;
 namespace res = magicblocks::resources;
@@ -123,14 +131,34 @@ TEST(SceneRendererModelPipeline, ModelLayoutMatchesMeshVertexLayout) {
   const res::PipelineDesc desc = mba::model_pipeline_desc(1, true);
   const res::VertexLayout expected = mbp::mesh_vertex_layout();
 
-  ASSERT_EQ(desc.vertexLayout.bindings.size(), expected.bindings.size())
-      << "binding 数量不一致: " << describe(desc.vertexLayout) << " vs " << describe(expected);
-  EXPECT_EQ(desc.vertexLayout.bindings[0].stride, expected.bindings[0].stride)
+  // 【t31：只比 binding 0 那一段，不再比整份布局】
+  //
+  // 模型管线现在**有两条流**：binding 0（48B primitives::Vertex）+ binding 1
+  // （112B primitives::InstanceAttribs）。后者是 kL3SceneVS 硬性要求的 ——
+  // 它无条件用 i.*，SPIR-V 声明了 location 8..14。少了它建管线就报
+  // VUID-VkGraphicsPipelineCreateInfo-Input-07904。
+  //
+  // 而 mesh_vertex_layout() 描述的是**网格顶点流**本身（只有 binding 0）。
+  // 所以这里比的是"模型管线的逐顶点那段 == 网格顶点流"，不是整份相等 ——
+  // 整份相等只在那条管线不声明实例流时才成立，那正是 t31 修掉的错误状态。
+  std::vector<res::VertexInputBinding> vb0;
+  for (const auto& b : desc.vertexLayout.bindings) {
+    if (b.binding == 0) vb0.push_back(b);
+  }
+  std::vector<res::VertexAttribute> at0;
+  for (const auto& a : desc.vertexLayout.attributes) {
+    if (a.binding == 0) at0.push_back(a);
+  }
+
+  ASSERT_EQ(vb0.size(), expected.bindings.size())
+      << "binding 0 的流数量不一致: " << describe(desc.vertexLayout) << " vs "
+      << describe(expected);
+  EXPECT_EQ(vb0[0].stride, expected.bindings[0].stride)
       << "stride 不一致（模型顶点是 48 字节，不是立方体的 36 字节）: "
       << describe(desc.vertexLayout) << " vs " << describe(expected);
-  EXPECT_EQ(desc.vertexLayout.bindings[0].stride, sizeof(mbp::Vertex));
-  EXPECT_EQ(desc.vertexLayout.bindings[0].binding, 0u);
-  EXPECT_EQ(desc.vertexLayout.bindings[0].instanced, expected.bindings[0].instanced);
+  EXPECT_EQ(vb0[0].stride, sizeof(mbp::Vertex));
+  EXPECT_EQ(vb0[0].binding, 0u);
+  EXPECT_EQ(vb0[0].instanced, expected.bindings[0].instanced);
 
   // 模型管线必须**铺满** L3 声明的全部顶点属性（position/normal/color/uv）。
   //
@@ -139,14 +167,14 @@ TEST(SceneRendererModelPipeline, ModelLayoutMatchesMeshVertexLayout) {
   // 共用这一份布局**，而 pbr_scene.vert 声明了 inUv(location=3)。少了它，
   // location 就从 2 跳到 4，L1 的"不允许跳号"校验会把整条 PBR 管线拒建。
   // 所以这里改为与 mesh_vertex_layout() 逐项对齐，而不是写死数量。
-  ASSERT_EQ(desc.vertexLayout.attributes.size(), expected.attributes.size())
-      << "属性数量必须与 L3 的 mesh_vertex_layout() 一致: "
+  ASSERT_EQ(at0.size(), expected.attributes.size())
+      << "binding 0 的属性数量必须与 L3 的 mesh_vertex_layout() 一致: "
       << describe(desc.vertexLayout) << " vs " << describe(expected);
-  for (std::size_t i = 0; i < desc.vertexLayout.attributes.size(); ++i) {
-    EXPECT_EQ(desc.vertexLayout.attributes[i].location, i) << "location 必须从 0 连续";
+  for (std::size_t i = 0; i < at0.size(); ++i) {
+    EXPECT_EQ(at0[i].location, i) << "binding 0 的 location 必须从 0 连续";
   }
 
-  for (const auto& got : desc.vertexLayout.attributes) {
+  for (const auto& got : at0) {
     const res::VertexAttribute* want = find_location(expected, got.location);
     ASSERT_NE(want, nullptr) << "模型/网格布局里没有 location " << got.location;
     EXPECT_EQ(got.format, want->format)
@@ -155,6 +183,15 @@ TEST(SceneRendererModelPipeline, ModelLayoutMatchesMeshVertexLayout) {
         << "location " << got.location << " 的偏移不一致: " << describe(desc.vertexLayout);
     EXPECT_EQ(got.binding, 0u);
   }
+
+  // 实例流必须真的在：这是 07904 不再复发的守门人。
+  std::size_t inst_bindings = 0;
+  for (const auto& b : desc.vertexLayout.bindings) {
+    if (b.binding == 1) ++inst_bindings;
+  }
+  EXPECT_EQ(inst_bindings, 1u)
+      << "模型管线缺少 binding 1（实例流）。kL3SceneVS 无条件使用 i.*，"
+         "SPIR-V 声明了 location 8..14；布局不含它们就会逐条报 VUID-Input-07904";
 
   // 四个字段的真实偏移摊开写一遍，让"期望值"在测试里可读。
   EXPECT_EQ(offsetof(mbp::Vertex, position), 0u);
@@ -287,10 +324,31 @@ TEST(SceneRendererModelPipeline, CubeAndModelUseDifferentVertexFormats) {
   EXPECT_EQ(cube.vertexLayout.bindings[0].stride, 36u);
   ASSERT_EQ(cube.vertexLayout.attributes.size(), 3u);
 
-  // 模型：48B / 4 属性（l3SceneVS，binding 0 逐顶点那条）。
+  // 模型：48B / 4 属性（l3SceneVS，binding 0 逐顶点那条）+ binding 1 实例流。
+  //
+  // t31 起模型管线是**两条流**：逐顶点 48B（本条断言）+ 逐实例 112B（见下）。
+  // 实例流不是可选项 —— kL3SceneVS 无条件用 i.*，SPIR-V 声明 8..14。
   ASSERT_FALSE(model.vertexLayout.bindings.empty());
   EXPECT_EQ(model.vertexLayout.bindings[0].stride, 48u);
-  ASSERT_EQ(model.vertexLayout.attributes.size(), 4u);
+  {
+    // 只数 binding 0 的属性（binding 1 那 7 个实例属性不在此列）。
+    std::size_t at0 = 0;
+    for (const auto& a : model.vertexLayout.attributes) {
+      if (a.binding == 0) ++at0;
+    }
+    EXPECT_EQ(at0, 4u) << "逐顶点流必须铺满 location 0..3（position/normal/color/uv）: "
+                       << describe(model.vertexLayout);
+  }
+  // 实例流必须在：这条是 VUID-Input-07904 不再复发的守门人。
+  {
+    std::size_t inst = 0;
+    for (const auto& b : model.vertexLayout.bindings) {
+      if (b.binding == 1) ++inst;
+    }
+    EXPECT_EQ(inst, 1u)
+        << "模型管线缺少 binding 1 实例流 —— kL3SceneVS 声明了 location 8..14，"
+           "布局不含它们会逐条报 VUID-Input-07904";
+  }
 
   // 两条布局必须**不同** —— 相同说明有人又想把两种格式捏成一种，
   // 而那必然要牺牲其中一侧 shader 的输入契约。
@@ -304,15 +362,38 @@ TEST(SceneRendererModelPipeline, CubeAndModelUseDifferentVertexFormats) {
   EXPECT_EQ(model.vertexLayout.attributes[2].format, res::VertexFormat::UByte4Norm)
       << "l3SceneVS 的 inColor 是 R8G8B8A8_UNORM（4 字节）";
 
-  // 布局之外其余字段必须一致：同一份着色器、同样的采样数、同样的 push constant。
-  ASSERT_EQ(cube.stages.size(), model.stages.size());
+  // 布局之外其余字段必须一致：同样的采样数、同样的 push constant 尺寸。
+  //
+  // 【t31 改掉了这里的旧断言】
+  //
+  // 旧断言是 `cube.stages[i].spirv == model.stages[i].spirv`，注释写着"两条管线
+  // 目前共用 cube.vert / cube.frag 的 SPIR-V"。那句话陈述的是 bug 本身：模型
+  // 管线的布局已经换成 l3SceneVS（48B/4 属性），字节码却还是 cube 的（36B/3
+  // 属性），于是 shader 要读 location 3 而管线布局没有它 → 逐管线报
+  // VUID-VkGraphicsPipelineCreateInfo-Input-07904。
+  //
+  // 现在反过来钉住：**布局与字节码必须指向同一个 shader 入口**。这才是不会
+  // 再退回去的写法 —— 只删掉旧断言的话，"共用同一份 SPIR-V"随时可能被当成
+  // 优化再加回来。
   ASSERT_EQ(cube.stages.size(), 2u) << "必须恰好是 Vertex + Fragment 两个阶段";
+  ASSERT_EQ(model.stages.size(), 2u);
   for (std::size_t i = 0; i < cube.stages.size(); ++i) {
     EXPECT_EQ(cube.stages[i].stage, model.stages[i].stage);
-    EXPECT_EQ(cube.stages[i].spirv, model.stages[i].spirv)
-        << "两条管线目前共用 cube.vert / cube.frag 的 SPIR-V";
-    EXPECT_EQ(cube.stages[i].size_bytes, model.stages[i].size_bytes);
+    EXPECT_NE(cube.stages[i].spirv, model.stages[i].spirv)
+        << "阶段 " << i
+        << "：cube 走 kCubeVS/kCubeFS，model 走 kL3SceneVS/kL3SceneFS。"
+           "两份 SPIR-V 相同意味着 model 又在用 cube 的字节码 —— 它声明 3 个属性，"
+           "而 model 的布局是 4 个，建管线必报 VUID-Input-07904";
   }
+  // 直接把"哪份字节码"钉死，不看相等关系也知道各自该是谁。
+  EXPECT_EQ(cube.stages[0].spirv,
+            reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeVS));
+  EXPECT_EQ(cube.stages[1].spirv,
+            reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kCubeFS));
+  EXPECT_EQ(model.stages[0].spirv,
+            reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneVS));
+  EXPECT_EQ(model.stages[1].spirv,
+            reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneFS));
   EXPECT_EQ(cube.samples, model.samples);
   EXPECT_EQ(cube.push_constant_bytes, model.push_constant_bytes);
   EXPECT_EQ(cube.depth.depthTest, model.depth.depthTest);
@@ -320,6 +401,8 @@ TEST(SceneRendererModelPipeline, CubeAndModelUseDifferentVertexFormats) {
   EXPECT_EQ(cube.primitive, model.primitive);
   EXPECT_EQ(sizeof(mba::PushConstants), 128u) << "push constant 是两个 mat4";
   EXPECT_EQ(cube.push_constant_bytes, 128u);
+  EXPECT_EQ(model.push_constant_bytes, 128u)
+      << "kL3SceneVS 的 push 是 view_proj + normal_matrix，同样是两个 mat4";
 }
 
 // 采样数必须原样传到两条管线。
@@ -407,7 +490,13 @@ TEST(SceneRendererPbrPipeline, VertexLayoutMatchesModelPipeline) {
   EXPECT_FALSE(pbr_v.instanced) << "顶点那一路不能标记为 instanced";
 
   // 顶点属性必须逐项相同（location / offset / format）。
+  //
+  // t31：**只比 binding 0 那一段**。模型管线现在也有 binding 1 实例流了
+  // （kL3SceneVS 要求），而 location 8..14 那批实例属性在两条管线里的
+  // binding 都是 1 —— 拿它们去断言 "binding == 0" 必然红，且那条断言
+  // 本来想说的是"顶点那一路走 binding 0"，与实例流无关。
   for (const auto& want : model.vertexLayout.attributes) {
+    if (want.binding != 0) continue;
     const res::VertexAttribute* got = find_location(pbr.vertexLayout, want.location);
     ASSERT_NE(got, nullptr) << "PBR 管线缺少 location " << want.location;
     EXPECT_EQ(got->offset, want.offset) << "location " << want.location << " 偏移漂移";
@@ -1864,3 +1953,69 @@ TEST(SceneRendererInstanceUpload, ProbeStartsAtZeroAndIsReadOnly) {
 }
 
 
+
+// ---------------------------------------------------------------- t31:真实建管线
+//
+// 【为什么必须有这条用例】
+//
+// 上面所有 SceneRenderer*Pipeline 用例都只调 *_pipeline_desc() 拿一个 PipelineDesc
+// 结构体来比对字段。那条路**根本不会调用 vkCreateGraphicsPipelines**，所以它对
+// VUID-VkGraphicsPipelineCreateInfo-Input-07904 完全无感 —— 07904 是驱动/校验层
+// 在建管线时才发现的：shader 声明了 location 3（uv），而管线布局里只有 0..2。
+//
+// 这正是 t31 修的 bug 能活下来的原因：24 条结构体断言全绿，管线却建不出来/建出来
+// 是错的。所以这里必须**真的调 create_pipeline_for_shape**，让校验层有机会说话。
+//
+// create_pipeline_for_shape 是 backend 的能力（不在公共 IRenderDevice 上，见
+// G3：公共头不许出现 Vk* 与 backend 类型），所以这里按 msaa 测试的既有做法
+// dynamic_cast 到 VulkanRenderDevice。拿不到就 SKIP —— 那是构建配置问题，
+// 不是被测行为失败。
+#if defined(_WIN32)
+TEST(SceneRendererPipelines, ModelPipelineActuallyBuildsOnDevice) {
+  auto dev = require_sw_device();
+  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  auto* vkdev = dynamic_cast<mb::backend::VulkanRenderDevice*>(dev.get());
+  if (vkdev == nullptr) GTEST_SKIP() << "需要 VulkanRenderDevice 才能按形状建管线";
+
+  // 与 scene_renderer.cpp 的 rebuild_pipeline 同口径：离屏 RGBA8、无深度。
+  mb::backend::AttachmentShape shape;
+  shape.color_format = mb::device::Format::RGBA8_UNORM;
+  shape.has_depth = false;
+  shape.samples = 1;
+  shape.from_swapchain = false;
+
+  // ---- 模型管线：t31 的修复点 ----
+  {
+    const res::PipelineDesc desc = mba::model_pipeline_desc(1, false);
+
+    // (1) 先确认 CPU 侧自洽：布局覆盖了 kL3SceneVS 声明的全部 location。
+    //     这一条是 07904 的等价物 —— 缺一个 location 就是 07904。
+    //     直接按反射入口三元组取，不依赖 scene_renderer.cpp 内部的 EntryKey
+    //     （那是 .cpp 里的 static，测试看不到，也就不会被"改实现顺便改常量"糊弄）。
+    std::set<res::u32> layout_locs;
+    for (const auto& a : desc.vertexLayout.attributes) layout_locs.insert(a.location);
+    const res::reflect::EntryKey l3_vs{"scene", "l3SceneVS", "vertex"};
+    auto reflected = res::reflect::make_vertex_layout(l3_vs);
+    ASSERT_TRUE(reflected.ok()) << reflected.status().message;
+    for (const auto& a : reflected.value().attributes) {
+      if (a.binding != 0) continue;  // 实例流由 PBR 接管，见 single_binding_only
+      EXPECT_TRUE(layout_locs.count(a.location))
+          << "管线布局缺少 location " << a.location
+          << " —— 绑上去的 l3SceneVS 会读它，这正是 VUID-Input-07904";
+    }
+
+    // (2) 真的建一次。建不出来就是红，不再用"结构体对得上"代替。
+    auto pr = vkdev->create_pipeline_for_shape(desc, shape);
+    ASSERT_TRUE(pr.ok()) << "模型管线在设备上建不出来: " << pr.message();
+    EXPECT_NE(pr.value().get(), nullptr);
+  }
+
+  // ---- 立方体管线：同一路径也要建得出来（回归保护）----
+  {
+    const res::PipelineDesc desc = mba::cube_pipeline_desc(1, false);
+    auto pr = vkdev->create_pipeline_for_shape(desc, shape);
+    ASSERT_TRUE(pr.ok()) << "立方体管线在设备上建不出来: " << pr.message();
+    EXPECT_NE(pr.value().get(), nullptr);
+  }
+}
+#endif  // _WIN32

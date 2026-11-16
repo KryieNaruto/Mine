@@ -40,11 +40,26 @@ namespace dev = magicblocks::device;
 namespace res = magicblocks::resources;
 namespace prim = magicblocks::primitives;
 
-// 与 shaders/cube.vert 的 push_constant 块一一对应（128 字节 = 两个 mat4）。
+// 立方体/模型两条管线共用的 push constant 布局（128 字节 = 两个 mat4）。
+//
+// 【字段必须同时满足两个 shader，不能只满足一个】
+//
+//   kCubeVS    : +0 view_proj : float4x4 / +64 world         : float4x4
+//   kL3SceneVS : +0 view_proj : float4x4 / +64 normal_matrix : float4x4
+//
+// 两条 shader 的**字节形状完全一致**（0/64 各 64B），只有第二个字段的语义不同。
+// 所以这里不能叫 world，也不能叫 normal_matrix —— 叫任何一个名字都会让只读
+// 另一条管线的人以为那是它的字段。按语义它是"作用到顶点/法线上的那个矩阵"：
+// 立方体拿它算 pos*M，模型拿它算 n*M（MBMat3From 取左上 3×3）。
+//
+// 曾经这里是 view_proj + world，而 model_pipeline_desc 继承的是 cube 的字节码
+// （kCubeVS/kCubeFS），所以两个字段都对得上 —— 那种"对得上"是巧合，代价是
+// 模型管线压根没跑 l3SceneVS。详见 model_pipeline_desc 处关于 07904 的说明。
 struct PushConstants {
-  float view_proj[16];  // offset 0
-  float world[16];      // offset 64
+  float view_proj[16];     // offset 0：两条 shader 都有，语义相同
+  float vertex_xform[16];  // offset 64：kCubeVS=world / kL3SceneVS=normal_matrix
 };
+static_assert(sizeof(PushConstants) == 128, "push constant 必须是 128 字节");
 
 // PBR 管线的 push constant 布局（与 shaders/pbr_scene.frag 的声明逐字段对应）。
 //
@@ -548,6 +563,10 @@ class SceneRenderer {
   // 把场景 item 的材质参数写进实例属性缓冲。每帧在提交前调用，但只有
   // 场景/材质变化后（pbr_instance_dirty_）才真正上传。
   bool upload_material_instance(std::string* err);
+  // 建/重传模型管线的实例流（t31）。内容恒为"单位阵 + 默认材质"，建一次即可；
+  // 设备重建后 model_instance_buffer_ 会失效，那时重传。
+  // **只能在已持 mutex_ 时**调用。
+  bool ensure_model_instance(std::string* err);
   // 校验一个 item 的顶点流与它材质所用 shader 的反射要求是否一致。
   // 走 ShaderKey → 反射入口 → validate_vertex_layout 的完整链路，见 .cpp 里的说明。
   bool check_item_vertex_contract(const SceneItem& item, std::string* err) const;
@@ -700,6 +719,28 @@ class SceneRenderer {
   // instance_upload_count() 背后的计数器：只在 upload_material_instance
   // **真正写完缓冲之后**加一（不是进入函数就算），见那里的注释。
   std::uint64_t instance_upload_count_ = 0;
+
+  // ---------------------------------------------------------------- 模型管线的实例流（t31）
+  //
+  // 只有一个实例（用户选中的预设模型），内容恒为"单位阵 + 默认材质"，建一次
+  // 就不再变 —— 每帧重传纯属浪费（与 pbr_instance_buffer_ 的按需重传不同）。
+  //
+  // 【为什么非有不可】
+  //
+  // l3SceneVS(MeshVert v, InstAttr i) **无条件**用 i.* 拼 model 矩阵、算颜色
+  // （scene.slang:42-54）。只要绑 kL3SceneVS，SPIR-V 就必然声明 location 8..14。
+  // 而管线布局若不含这些 location，校验层逐条报
+  //   VUID-VkGraphicsPipelineCreateInfo-Input-07904
+  // 反过来，布局若声明了 8..14 却没有真绑实例缓冲，draw 时驱动读未定义内存。
+  //
+  // 两条路都错，所以结论是唯一的：**声明就必须绑**。t31 之前这里用
+  // single_binding_only=true 把实例流从布局里剥掉，同时又（错着）用 kCubeVS
+  // 的字节码 —— 两者互相掩护，07904 只在顶点流那 4 个 location 上报出来。
+  //
+  // 为什么不是"给 model 单独写一个不用实例参数的 shader"：那要改 .slang，
+  // 而用户裁定 shader 是权威。这里复用的是 PBR 已经在用的同一份
+  // prim::InstanceAttribs（112B）与同一条 bind_vertex_buffer(…, 1, 0)。
+  std::unique_ptr<res::IBuffer> model_instance_buffer_;
 
   // 场景：几何 + 材质 + 变换。空 = 没有 PBR 物体可画（**不回落任何默认材质**）。
   std::vector<SceneItem> scene_items_;

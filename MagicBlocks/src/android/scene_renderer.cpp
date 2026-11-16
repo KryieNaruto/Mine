@@ -310,6 +310,7 @@ res::reflect::StructDecl cube_struct_decl() {
 const res::reflect::EntryKey kCubeVSKey{"debug", "cubeVS", "vertex"};
 // l3SceneVS / pbrSceneVS 在反射表里各自属于 scene / pbr 模块,已逐条核对存在。
 const res::reflect::EntryKey kL3SceneVSKey{"scene", "l3SceneVS", "vertex"};
+const res::reflect::EntryKey kL3SceneFSKey{"scene", "l3SceneFS", "fragment"};
 const res::reflect::EntryKey kPbrSceneVSKey{"pbr", "pbrSceneVS", "vertex"};
 
 // 从 shader 反射拿顶点布局，并**当场**用调用方声明的结构体真值对账。
@@ -478,10 +479,84 @@ res::PipelineDesc model_pipeline_desc(res::u32 samples, bool with_depth) {
   // 48B 的 primitives::Vertex，与 cube 那份 36B 草稿是两种格式，各自与自己的
   // shader 对账。谁被改坏了就报谁，不会互相掩护。
   //
-  // single_binding_only=true：模型的绘制路径只绑 binding 0（逐顶点），实例流
-  // 是 PBR 的职责。把 binding 1 也写进这条管线的声明，会让管线要求一个从未
-  // 绑定的逐实例输入。
-  desc.vertexLayout = reflected_vertex_layout(kL3SceneVSKey, 0, vertex_struct_decl(), true);
+  // 【不再过滤 binding（t31）】这里曾经传 single_binding_only=true，理由是
+  // "模型的绘制路径只绑 binding 0，实例流是 PBR 的职责"。那个理由在
+  // **换字节码之后**就不成立了：l3SceneVS 无条件使用 i.*，实例流 8..14 是它
+  // SPIR-V 的一部分。剥掉它 = 布局不覆盖 shader 声明的 location = 07904。
+  //
+  // 所以现在 binding 0 与 binding 1 都留在布局里，record_into 的 model 分支
+  // 也必须真绑两块（见那里的 model_instance_buffer_）。
+  desc.vertexLayout = reflected_vertex_layout(kL3SceneVSKey, 0, vertex_struct_decl());
+
+  // ---- 字节码必须跟着布局一起换 ----
+  //
+  // 【t31 修的缺陷：VUID-VkGraphicsPipelineCreateInfo-Input-07904】
+  //
+  // 上面这一行把布局换成了 l3SceneVS 的反射产物（48B / 4 个属性 / location 0..3），
+  // 但**字节码还是 cube_pipeline_desc 留下的 kCubeVS/kCubeFS**（36B / 3 个属性）。
+  // 于是管线布局只声明了 location 0..2，而绑上去的顶点着色器要读 location 3（uv）：
+  // 校验层逐管线报 07904「顶点着色器使用了管线布局未声明的 location」。
+  //
+  // 这一行以前是缺的，而且缺得很隐蔽 —— 因为模型**画得出来**。kCubeVS 只读
+  // pos/normal/color 前三个位置，步长又由反射出的布局给（48B，是对的），
+  // 所以前三个字段恰好读对，只有 uv 没人要。画面正常、帧率正常，唯一症状
+  // 就是验证层那一串 07904。这正是"布局与字节码各说各话"能安静活下去的原因。
+  //
+  // 【为什么不是反过来把布局压成 3 属性/36B】
+  //
+  // 那条路是错的，且是历史事故的重演：这条管线画的是 mesh->vertex_buffer()，
+  // 数据是 primitives::Vertex，**48 字节**（mesh_vertex_layout() 的 stride）。
+  // 布局写成 36B，就是从第二个顶点起每个字段都错位 —— "兔子三角形爆炸乱飞"。
+  // 按"管线跟着 .slang 走"的规矩，shader 早就声明了 4 个属性 48B，要改的是
+  // 引擎侧绑错的那份字节码，不是把声明削到与错误字节码一致。
+  //
+  // pbr_pipeline_desc 在它自己那一段里已经 stages.clear() 后重推，所以这里
+  // 换完不会影响 PBR —— 它本来就会覆盖。
+  desc.stages.clear();
+  {
+    res::ShaderModule vs{};
+    vs.stage = res::ShaderStage::Vertex;
+    vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneVS);
+    vs.size_bytes = magicblocks::shaders::kL3SceneVSSize;
+    vs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneVS");
+    desc.stages.push_back(vs);
+  }
+  {
+    res::ShaderModule fs{};
+    fs.stage = res::ShaderStage::Fragment;
+    fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneFS);
+    fs.size_bytes = magicblocks::shaders::kL3SceneFSSize;
+    fs.entry_point = magicblocks::resources::reflect::entry_point_name_for_symbol("kL3SceneFS");
+    desc.stages.push_back(fs);
+  }
+
+  // ---- push constant 大小也由反射决定，不沿用 cube 那一份 ----
+  //
+  // 两条 shader 恰好都是 128B（view_proj + 第二个 mat4），但那是**当前**的巧合，
+  // 不是契约。沿用继承来的 sizeof(PushConstants) 等于让"cube 的 push 有多大"
+  // 去决定"l3SceneVS 的 push 有多大"——将来 cubeVS 多一个字段，模型管线就会
+  // 因为 push 装不下而建管线失败，报错却指向模型。改成按反射逐入口对账。
+  {
+    // 返回值对账（Result<u32> 没有到 Status 的隐式转换，取 .status() 判断）。
+    const res::Status vs_push = res::reflect::check_push_constants(
+        kL3SceneVSKey, static_cast<res::u32>(sizeof(PushConstants))).status();
+    if (!vs_push.ok()) {
+      std::fprintf(stderr,
+                   "[MB][model_pipeline_desc] l3SceneVS 的 push constant 与 PushConstants 不一致: %s\n",
+                   vs_push.message.c_str());
+      std::abort();
+    }
+    // 片元侧必须**没有** push 块：录制侧用的是 push_constant_stage_mask()，
+    // 只在 FS 真声明了块时才带上 FRAGMENT 位（否则会触发 01795，历史上吃过 54 次）。
+    const res::Status fs_push = res::reflect::check_push_constants(kL3SceneFSKey, 0).status();
+    if (!fs_push.ok()) {
+      std::fprintf(stderr,
+                   "[MB][model_pipeline_desc] l3SceneFS 不应声明 push constant: %s\n",
+                   fs_push.message.c_str());
+      std::abort();
+    }
+  }
+  desc.push_constant_bytes = static_cast<res::u32>(sizeof(PushConstants));
   return desc;
 }
 
@@ -1145,7 +1220,14 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
 
   PushConstants pc{};
   std::memcpy(pc.view_proj, view_proj.m, sizeof(pc.view_proj));
-  std::memcpy(pc.world, world.m, sizeof(pc.world));
+  // 第二个字段：立方体按 kCubeVS 当 world 用，模型按 kL3SceneVS 当 normal_matrix 用。
+  //
+  // 两者**同源**：world 恒为单位阵（见上），单位阵也就是模型的法线矩阵
+  // （模型加载时已等比归一化，没有非均匀缩放）。所以一个值同时喂两条管线
+  // 是对的，不是"凑巧都能跑"。哪天真给模型加上非均匀缩放，这里就要拆成
+  // 两个字段 —— 那时 push 会从 128B 变成 192B，超移动端上限，得改走实例流。
+  static_assert(sizeof(pc.vertex_xform) == sizeof(world.m), "字段宽度必须一致");
+  std::memcpy(pc.vertex_xform, world.m, sizeof(pc.vertex_xform));
 
   // 【已废弃：跳过整屏清除】
   //
@@ -1260,12 +1342,17 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
     }
   }
 
+  // 模型绘制前必须确保实例缓冲就绪：kL3SceneVS 的 SPIR-V 声明了实例流
+  // location 8..14，管线布局里有 binding 1，下面会真绑它。
+  // 放在 bind_pipeline 之前：它是一次设备上传（可能创建缓冲），不该夹在
+  // 录制中途；失败也要在绑定任何东西之前就退出去。
+  if (drawing_model && !ensure_model_instance(err)) return false;
+
   res::IPipeline* pipe = drawing_model ? model_pipeline_.get() : pipeline_.get();
   const std::uint64_t pipe_hash = drawing_model ? model_pipeline_hash_ : pipeline_hash_;
   if (auto s = cmd->bind_pipeline(pipe, pipe_hash); !s.ok()) {
     return fail("bind_pipeline: " + s.message);
   }
-
   // stage 位取自当前绑定管线真实声明的 push 块（见 VulkanCommandList::push_constants）。
   if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc);
       !s.ok()) {
@@ -1273,6 +1360,20 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   }
   if (auto s = cmd->bind_vertex_buffer(vb->id(), 0, 0); !s.ok()) {
     return fail("bind_vertex_buffer: " + s.message);
+  }
+  // 模型管线还要绑实例流（binding 1）：kL3SceneVS 无条件使用 i.*，
+  // 它的 SPIR-V 声明了 location 8..14，所以布局里有这条流，
+  // **声明就必须真绑** —— 否则驱动读到未定义内存。
+  //
+  // 立方体管线（kCubeVS）没有实例流，布局里也没有 binding 1，
+  // 对它调 bind_vertex_buffer(…, 1, …) 会因"管线未声明该 binding"被拒。
+  if (drawing_model) {
+    if (model_instance_buffer_ == nullptr) {
+      return fail("bind_vertex_buffer: 模型实例缓冲未就绪（kL3SceneVS 声明了实例流 8..14，不能不绑）");
+    }
+    if (auto s = cmd->bind_vertex_buffer(model_instance_buffer_->id(), 1, 0); !s.ok()) {
+      return fail("bind_vertex_buffer(model instances): " + s.message);
+    }
   }
   if (auto s = cmd->bind_index_buffer(ib->id(), res::IndexFormat::UInt32, 0); !s.ok()) {
     return fail("bind_index_buffer: " + s.message);
@@ -2369,6 +2470,57 @@ std::size_t SceneRenderer::transparent_item_count() const {
 // 实例数下限 1：设备帧在**单实例**时不绑实例缓冲（见 sketch_session.cpp 的
 // kMinInstances 注释），缓冲不能是 0 字节。上限见 kMaxPbrInstances。
 constexpr std::size_t kPbrInstanceCapacityMin = 1;
+
+// 模型管线的实例流（t31）。**一条**，内容是"单位阵 + 默认材质"。
+//
+// 为什么要它：kL3SceneVS 无条件用 i.*（见 model_pipeline_desc 的说明），
+// 它的 SPIR-V 声明了 location 8..14。布局里有这些 location，就必须真绑一块
+// 实例缓冲，否则 draw 时驱动读未定义内存。
+//
+// 为什么内容恒定：模型通路的相机绕物体转、物体自己不动（world 恒为单位阵），
+// 且只有一个模型、没有逐实例材质。所以建一次就够，不像 PBR 那样需要按
+// 场景/材质变化重传。
+bool SceneRenderer::ensure_model_instance(std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (!device_) return fail("ensure_model_instance: 设备未初始化");
+  if (model_instance_buffer_ != nullptr) return true;  // 建过就不动
+
+  prim::InstanceAttribs ia{};
+  // 单位阵（列主序）。写死而不是从 Mat4::identity() 拷：这里要的就是"不变"，
+  // 任何依赖当前相机/模型状态的值都会让这条缓冲需要跟着重传。
+  const float kIdentity[16] = {1.f, 0.f, 0.f, 0.f,
+                               0.f, 1.f, 0.f, 0.f,
+                               0.f, 0.f, 1.f, 0.f,
+                               0.f, 0.f, 0.f, 1.f};
+  for (int k = 0; k < 16; ++k) ia.model[k] = kIdentity[k];
+  // 默认材质：不透明白、无自发光、粗糙。与 prim::default_material_preset() 的
+  // 基线一致，保证模型在未选材质时与 PBR 通路的观感一致。
+  ia.base_color[0] = 1.0f;
+  ia.base_color[1] = 1.0f;
+  ia.base_color[2] = 1.0f;
+  ia.base_color[3] = 1.0f;
+  ia.emissive[0] = 0.0f;
+  ia.emissive[1] = 0.0f;
+  ia.emissive[2] = 0.0f;
+  ia.roughness = 0.5f;
+  ia.metallic = 0.0f;
+
+  res::BufferDesc bd{};
+  bd.size = sizeof(prim::InstanceAttribs);
+  bd.usage = res::BufferUsage::Vertex;
+  auto br = device_->create_buffer(bd);
+  if (!br.ok()) return fail("ensure_model_instance: 建实例缓冲失败: " + br.message());
+  model_instance_buffer_ = br.take();
+  if (auto s = model_instance_buffer_->upload(&ia, sizeof(ia)); !s.ok()) {
+    return fail("ensure_model_instance: 写实例缓冲失败: " + s.message);
+  }
+  model_instance_buffer_->flush_pending();
+  return true;
+}
 
 bool SceneRenderer::upload_material_instance(std::string* err) {
   auto fail = [&](const std::string& m) {
