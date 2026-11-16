@@ -37,6 +37,10 @@ namespace mbp = magicblocks::primitives;
 
 namespace {
 
+// t34 B：solidVS 的 view_proj 迁到 UBO 后落在 set=0 / binding=0
+// （solidVS 在此之前没有任何描述符槽位，0 号不会被占用）。
+constexpr res::u32 kSolidUboBinding = 0;
+
 void print_usage() {
   std::fprintf(stderr,
                "用法:\n"
@@ -279,7 +283,35 @@ res::PipelineDesc solid_pipeline_desc(int samples) {
   d.depth.depthWrite = false;
   d.raster.cull = res::CullMode::None;
   d.samples = static_cast<res::u32>(samples > 1 ? samples : 1);
-  d.push_constant_bytes = 64;  // view_proj
+  // 【t34 B：view_proj 从 push constant 迁到 UBO】
+  // solidVS 的块由 shader 的 `[[vk::binding(0,0)]] ConstantBuffer<...>` 声明，
+  // 槽位表直出反射（binding 号、块大小都不手写）。
+  //
+  // push_constant_bytes 必须归零：产物里已经没有 push 块了，留着 64 只会
+  // 声明一个没人推的 range，而 vkCmdPushConstants 一旦还旧着就报 01795。
+  d.push_constant_bytes = 0;
+  {
+    auto slots = res::reflect::make_descriptor_slots(res::reflect::EntryKey{"debug", "solidVS", "vertex"});
+    if (!slots.ok()) {
+      std::fprintf(stderr, "solid 管线: 反射取槽位失败: %s\n", slots.status().message.c_str());
+      std::abort();
+    }
+    d.descriptorSlots = slots.take();
+    const res::DescriptorSlot* ubo =
+        res::find_descriptor_slot_in_set(d.descriptorSlots, 0, kSolidUboBinding);
+    if (ubo == nullptr || ubo->kind != res::DescriptorKind::UniformBuffer) {
+      std::fprintf(stderr, "solid 管线: 反射里 binding %u 不是 uniform buffer 槽位\n",
+                   kSolidUboBinding);
+      std::abort();
+    }
+    // 块必须正好是一个 mat4：写入量与声明量必须由同一处（反射）决定，
+    // 否则"shader 改了但 C++ 还在写 64"会写不足或越界，后者是踩内存。
+    if (ubo->uniform_block_bytes != sizeof(float) * 16) {
+      std::fprintf(stderr, "solid 管线: UBO 块大小 %u != 64（一个 mat4）\n",
+                   ubo->uniform_block_bytes);
+      std::abort();
+    }
+  }
   return d;
 }
 
@@ -415,6 +447,11 @@ int main(int argc, char** argv) {
   // 这里把它们提到与 cmd 同级的生命周期,submit 之后再析构。
   std::unique_ptr<mbp::ISkyPass> sky;             // 延迟到 submit 之后析构
   std::unique_ptr<res::IPipeline> solid_pipeline;  // 同上
+  // t34 B：实体的 view_proj 现在住这块 Uniform 缓冲（原先走 push constant）。
+  // 必须活得比命令列表长：缓冲在 submit 之前析构 = 描述符指向已释放内存。
+  std::unique_ptr<res::IBuffer> solid_ubo;
+  // 同上：顶点缓冲也被录进了命令流，必须活到 submit 之后。
+  std::unique_ptr<res::IBuffer> solid_vertex_buffer;
   // 天空通道**先于**实体录制(它是背景层),且不清屏(上面已经清过)。
   if (args.sky) {
     // 天空通道放在本 pass 里录制:不自己开 pass(clear 全关),避免嵌套 pass。
@@ -464,19 +501,57 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "创建实体管线失败: %s\n", pl.message().c_str());
       return 1;
     }
-    if (auto s = cmd.value()->bind_pipeline(pl.value().get(), pl.value()->hash()); !s.ok()) {
+    // 【t34 B 顺带修】管线与顶点缓冲**必须**移进上面那两个长生命周期的 owner。
+    //
+    // 原来这里是 `auto pl = ...` / `auto vb = ...` 的块内局部量，块一结束就析构，
+    // 而 bind_pipeline/bind_vertex_buffer 只把**地址**录进命令流，
+    // 真正的 vkCmdBindPipeline 发生在 submit 回放时 —— 于是回放阶段动态转换
+    // 拿到的是已析构对象，表现为 vkCmdEndRenderPass/vkEndCommandBuffer
+    // "commandBuffer 不在 recording 状态"（VUID-...-recording / -00059）。
+    // 那段注释（见上面 solid_pipeline 的声明处）本来就写明了这个坑，
+    // 但两个 owner 声明了却没被赋值，等于没接上。t34 一并接上。
+    solid_pipeline = pl.take();
+    solid_vertex_buffer = std::move(vb.value());
+    if (auto s = cmd.value()->bind_pipeline(solid_pipeline.get(), solid_pipeline->hash()); !s.ok()) {
       std::fprintf(stderr, "绑定实体管线失败: %s\n", s.message.c_str());
       return 1;
     }
-    // Vertex | Fragment 两个 stage 的位(VkShaderStageFlagBits 同值)。
-    constexpr dev::u32 kStageVertexFragment = 0x1u | 0x10u;
-    if (auto s = cmd.value()->push_constants(cmd.value()->push_constant_stage_mask(), 0, sizeof(float) * 16,
-                                             view_proj.m);
-        !s.ok()) {
-      std::fprintf(stderr, "实体 push_constants 失败: %s\n", s.message.c_str());
-      return 1;
+    // 【t34 B】view_proj 从 push constant 改成 UBO。
+    //
+    // 写入时机没变（仍然在 draw 之前、每帧一次），搬的只是载体。
+    // 这里只画一次实体，所以"每帧一次"成立 —— UBO 的写入落在当前 in-flight
+    // 帧共享的那份描述符集上，逐 draw 变化会被静默覆盖。
+    {
+      res::IMemoryAllocator* alloc = device.memory_allocator();
+      if (alloc == nullptr) {
+        std::fprintf(stderr, "实体 UBO: 设备没有内存分配器\n");
+        return 1;
+      }
+      // Uniform 与 Vertex 是**分开的桶**，给 Vertex 预取过页不算数。
+      if (auto st = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !st.ok()) {
+        std::fprintf(stderr, "实体 UBO: 预取 Uniform 页失败: %s\n", st.message.c_str());
+        return 1;
+      }
+      res::BufferDesc ubd;
+      ubd.size = sizeof(float) * 16;
+      ubd.usage = res::BufferUsage::Uniform;
+      auto ub = device.create_buffer(ubd);
+      if (!ub.ok()) {
+        std::fprintf(stderr, "创建实体 UBO 失败: %s\n", ub.message().c_str());
+        return 1;
+      }
+      if (auto st = ub.value()->upload(view_proj.m, sizeof(float) * 16); !st.ok()) {
+        std::fprintf(stderr, "上传实体 UBO 失败: %s\n", st.message.c_str());
+        return 1;
+      }
+      ub.value()->flush_pending();
+      if (auto st = cmd.value()->bind_uniform_buffer(ub.value()->id(), kSolidUboBinding); !st.ok()) {
+        std::fprintf(stderr, "绑定实体 UBO 失败: %s\n", st.message.c_str());
+        return 1;
+      }
+      solid_ubo = std::move(ub.value());
     }
-    if (auto s = cmd.value()->bind_vertex_buffer(vb.value()->id(), 0, 0); !s.ok()) {
+    if (auto s = cmd.value()->bind_vertex_buffer(solid_vertex_buffer->id(), 0, 0); !s.ok()) {
       std::fprintf(stderr, "绑定顶点缓冲失败: %s\n", s.message.c_str());
       return 1;
     }
