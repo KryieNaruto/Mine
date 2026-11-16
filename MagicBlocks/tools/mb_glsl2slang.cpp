@@ -569,6 +569,20 @@ struct PushBlock {
   };
   std::vector<Field> fields;
   int line = 0;
+  // t26:普通 uniform 块（UBO）而不是 push constant。
+  //
+  // 为什么要分出来:用户裁定 #3 规定**参数类常数禁止放 push constant**
+  // (随场景/材质/配置变化的 view_proj / normal_matrix / lighting 都必须搬走),
+  // 而搬走的目的地就是这里。GLSL 侧两者写法几乎一样,差别只在
+  // `layout(push_constant)` 与 `layout(std140, binding=N)`;
+  // Slang 侧差别是 `[[vk::push_constant]] ConstantBuffer<T>` 与
+  // `[[vk::binding(N, set)]] ConstantBuffer<T>`。
+  //
+  // 注意与 ResourceVar(SSBO)分开:UBO 走 ConstantBuffer<T>,SSBO 走
+  // StructuredBuffer<T>,反射出来的 VkDescriptorType 分别是 6 和 7。
+  bool is_ubo = false;
+  int ubo_set = 0;
+  int ubo_binding = 0;
 };
 
 struct Function {
@@ -731,6 +745,10 @@ class Parser {
     bool is_push_constant = false;
     bool flat = false;
     bool std430 = false;
+    // t26:UBO 的布局口径。以前 std140 被**静默忽略**(见下面 ParseLayout 原实现),
+    // 而 UBO 的对齐规则与 std430 不同 —— 静默接受等于让 C++ 侧写进去的字节与
+    // 着色器读到的错位,表现为"数据全错但不报错"。所以必须记住它再显式校验。
+    bool std140 = false;
   };
 
   // ---- 顶层
@@ -747,8 +765,8 @@ class Parser {
       ++pos_;
     }
 
-    // push constant uniform
-    if (IsIdent("uniform") && (layout.is_push_constant || IsPunct("{"  , 2) || Peek(2).kind == Token::Kind::Ident)) {
+    // push constant uniform / UBO(t26: 普通 uniform 块,带 binding)
+    if (IsIdent("uniform") && (layout.is_push_constant || layout.has_binding || IsPunct("{"  , 2) || Peek(2).kind == Token::Kind::Ident)) {
       // 只有带 { 的块才是 push constant / uniform block
       // 先看形态：uniform NAME { ... } inst ;
       size_t probe = pos_ + 1;
@@ -805,7 +823,7 @@ class Parser {
       if (IsPunct(",")) { ++pos_; continue; }
       const std::string key = Peek().text;
       if (key == "std430") { out->std430 = true; ++pos_; continue; }
-      if (key == "std140") { ++pos_; continue; }
+      if (key == "std140") { out->std140 = true; ++pos_; continue; }
       if (key == "readonly" || key == "writeonly" || key == "coherent") { ++pos_; continue; }
       if (key == "set") {
         ++pos_;
@@ -887,8 +905,27 @@ class Parser {
     if (!Expect(";", "块声明结尾")) return false;
 
     if (!layout.is_push_constant) {
-      Fail(Peek(0), "普通 uniform 块（UBO）本工具不支持，本项目只用 push constant 与 SSBO");
-      return false;
+      // t26:普通 uniform 块 = UBO。以前这里直接 HardFail("本项目只用 push constant
+      // 与 SSBO")—— 那句话在当时是对的,但它**同时也是用户裁定 #3 无法落地的原因**:
+      // 参数类常数不许放 push constant,而又没有别的出口。
+      //
+      // UBO 必须带 binding:Vulkan 的 descriptor 没有 binding 号就没法绑,
+      // 而"补一个默认 0"会让两支 shader 抢同一个槽位(且不报错)。
+      if (!layout.has_binding) {
+        Fail(Peek(0), "普通 uniform 块（UBO）必须带 layout(std140, binding = N)："
+                      "没有 binding 号无法建立描述符");
+        return false;
+      }
+      block.is_ubo = true;
+      block.ubo_set = layout.has_set ? layout.set : 0;
+      block.ubo_binding = layout.binding;
+      // std140 是本项目 UBO 的唯一布局口径。不校验它等于静默接受 std430 的块 ——
+      // 两者的数组/vec3 对齐规则不同,C++ 侧写进去的字节会与着色器读到的错位。
+      if (!layout.std140) {
+        Fail(Peek(0), "普通 uniform 块（UBO）必须声明 layout(std140)："
+                      "本项目 C++ 侧按 std140 打包常数,别的布局会让字段错位");
+        return false;
+      }
     }
     out_->push_blocks.push_back(block);
     return true;
@@ -1708,15 +1745,24 @@ class Emitter {
       for (const PushBlock::Field& field : block.fields) {
         std::string mapped;
         if (!MapType(field.type, &mapped)) {
-          SetError(block.line, "push constant 字段 '" + field.name + "' 的类型 '" + field.type +
-                                   "' 认不出");
+          SetError(block.line, std::string(block.is_ubo ? "uniform buffer" : "push constant") +
+                                   " 字段 '" + field.name + "' 的类型 '" + field.type + "' 认不出");
           return false;
         }
         out += "    " + mapped + " " + field.name + ";\n";
       }
       out += "};\n";
-      out += "[[vk::push_constant]] ConstantBuffer<" + PushStructName(block) + "> " +
-             PushInstName(block) + ";\n\n";
+      if (block.is_ubo) {
+        // t26:普通 uniform 块 → `[[vk::binding(N, set)]] ConstantBuffer<T>`
+        // (没有 [[vk::push_constant]] 就是 UBO)。反射工具会把它翻成
+        // descriptor_type=6(UNIFORM_BUFFER)。
+        out += "[[vk::binding(" + std::to_string(block.ubo_binding) + ", " +
+               std::to_string(block.ubo_set) + ")]] ConstantBuffer<" + PushStructName(block) + "> " +
+               PushInstName(block) + ";\n\n";
+      } else {
+        out += "[[vk::push_constant]] ConstantBuffer<" + PushStructName(block) + "> " +
+               PushInstName(block) + ";\n\n";
+      }
     }
 
     // 2) 描述符（uniform sampler / SSBO）
@@ -3701,6 +3747,13 @@ const std::vector<ModuleSpec>& ModuleSpecs() {
         {"pixel_regression.frag", "pixelRegressionFS"},
         {"solid.vert", "solidVS"},
         {"solid.frag", "solidFS"}}},
+      // t26:参数类常数走 uniform buffer 的通道探针。
+      //
+      // 单独一个模块而不是塞进 debug:它服务的是"UBO 通道成立"这一件事,
+      // 不是调试管线的一部分;混进去会让下一次读 debug.slang 的人以为
+      // 那里真有一支 UBO 渲染路径。
+      {"ubo_probe", "t26 探针:参数类常数经 uniform buffer 到达 GPU(零 push constant)",
+       {{"ubo_probe.vert", "uboProbeVS"}, {"ubo_probe.frag", "uboProbeFS"}}},
   };
   return specs;
 }

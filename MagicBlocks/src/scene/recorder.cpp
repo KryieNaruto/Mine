@@ -454,6 +454,11 @@ class RecorderImpl final : public IRecorder {
                                      resources::u32) override {
         return Status::Ok_();
       }
+      // t26:uniform buffer 绑定。同上 —— 空实现只重录命令流,不落设备;
+      // 真正的描述符写入由 VulkanCommandList 在提交时做。
+      Status bind_uniform_buffer(const resources::ResourceId&, resources::u32) override {
+        return Status::Ok_();
+      }
       // 空实现没有描述符集布局可查:如实返回 false(D8:查不到就是查不到,
       // 绝不猜一个 Texture2D 出去)。
       bool descriptor_slot_kind(resources::u32, resources::DescriptorKind*) override {

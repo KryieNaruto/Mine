@@ -140,6 +140,11 @@ class FakeCommandList final : public mb::resources::ICommandList {
     ui::u32 slot = 0;
   };
   std::vector<SampledBind> sampled_binds;
+  // t26:uniform buffer 绑定的替身记录。
+  struct UniformBind {
+    mb::resources::ResourceId buffer;
+    ui::u32 binding = 0;
+  };
   mb::resources::Status bind_sampled_texture(const mb::resources::ResourceId& texture,
                                              const mb::resources::ResourceId& sampler,
                                              ui::u32 slot) override {
@@ -179,8 +184,16 @@ class FakeCommandList final : public mb::resources::ICommandList {
   }
   // descriptor_slot_kind:替身没有描述符集布局 —— 如实返回 false(查不到就是查不到)。
   bool descriptor_slot_kind(ui::u32, mb::resources::DescriptorKind*) override { return false; }
+  // t26:uniform buffer 绑定。替身只记录被调用过。
+  mb::resources::Status bind_uniform_buffer(const mb::resources::ResourceId& buffer,
+                                            ui::u32 binding) override {
+    uniform_binds.push_back({buffer, binding});
+    ++commands;
+    return {};
+  }
   std::vector<SampledBind> cube_binds;
   std::vector<SampledBind> named_texture_binds;
+  std::vector<UniformBind> uniform_binds;
   mb::resources::Status begin_pass(const mb::resources::RenderPassDesc&) override { return {}; }
   mb::resources::Status end_pass() override { return {}; }
 };

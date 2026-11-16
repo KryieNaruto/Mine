@@ -292,6 +292,9 @@ u64 table_fingerprint() {
       mix_u32(d.count);
       mix_u32(d.stage_flags);
       mix_u32(d.is_cube ? 1u : 0u);
+      // t26:块大小进哈希。否则两份只差 UBO 块大小的管线描述会撞同一个哈希,
+      // 拿到同一份缓存管线 —— 而那正是 range 下限校验读的字段。
+      mix_u32(d.block_bytes);
     }
     mix_u32(e.push_constants.size_bytes);
     mix_u32(e.push_constants.stage_flags);
@@ -525,12 +528,14 @@ device::Result<std::vector<DescriptorSlot>> make_descriptor_slots(const Descript
     // set 就接受什么；唯一要守的是 Vulkan 真正的约束 —— pipeline layout 的
     // set 必须**连续且从 0 开始**（缺号建不出 layout）。那条检查在函数末尾
     // 对整张表统一做，不在逐条循环里。
-    // 只接受项目真正用到的两类：采样器（纹理/cube）与 storage buffer（SSBO）。
+    // 接受三类：采样器（纹理/cube）、storage buffer（SSBO）、uniform buffer（UBO）。
     if (d.descriptor_type != kDescriptorCombinedImageSampler &&
-        d.descriptor_type != kDescriptorStorageBuffer) {
+        d.descriptor_type != kDescriptorStorageBuffer &&
+        d.descriptor_type != kUniformBuffer) {
       return Status::Unsupported(std::string("reflect::make_descriptor_slots(") + entry +
                                  "): 绑定 " + d.name + " 是描述符类型 " + num(d.descriptor_type) +
-                                 "，L1 只支持 COMBINED_IMAGE_SAMPLER(1) / STORAGE_BUFFER(8)");
+                                 "，L1 只支持 COMBINED_IMAGE_SAMPLER(1) / UNIFORM_BUFFER(6) / "
+                                 "STORAGE_BUFFER(8)");
     }
     if (d.count == 0) {
       return Status::Invalid(std::string("reflect::make_descriptor_slots(") + entry + "): 绑定 " +
@@ -541,22 +546,36 @@ device::Result<std::vector<DescriptorSlot>> make_descriptor_slots(const Descript
                              d.name + " 的 stage_flags 为 0（没有任何阶段能看到的绑定是死代码）");
     }
     // ---------------------------------------------------------------
-    // SSBO：`StructuredBuffer<float4>` → DescriptorKind::StorageBuffer。
+    // Buffer 类（SSBO / UBO）：`StructuredBuffer<T>` / `ConstantBuffer<T>`
+    //   → DescriptorKind::StorageBuffer / DescriptorKind::UniformBuffer。
     //
     // 与采样器同为"1 binding = 1 个描述符"，只是种类不同；后端据此选
-    // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER，而不是 COMBINED_IMAGE_SAMPLER。
-    // 以前这里直接 Unsupported，于是 uiOverlayVS 那条管线建不出来；而如果
+    // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER / VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER，
+    // 而不是 COMBINED_IMAGE_SAMPLER。
+    //
+    // SSBO 以前这里直接 Unsupported，于是 uiOverlayVS 那条管线建不出来；而如果
     // 硬翻译成采样器，校验层会报 VUID-VkGraphicsPipelineCreateInfo-layout-07988,
     // vkCreateGraphicsPipelines 却依然返回成功 —— UI 面板画出来是空的。
     //
+    // UBO 是 t26 补的（用户裁定 #3：参数类常数禁止放 push constant）：Slang 里
+    // 去掉 `[[vk::push_constant]]` 的 `ConstantBuffer<T>` 就是这个类型，反射侧
+    // mb_shader_tool 早就翻成 descriptor_type=6，一直卡在这个函数。
+    //
+    // 两条共用一个分支：**它们对 L1 是同一件事**（一个 buffer 描述符 + 一个数组
+    // 长度），差别只在 kind，由后端翻译成不同的 VkDescriptorType。
+    //
     // 数组用 count 表达（与采样器同一条规则），不展开成多个 binding。
-    if (d.descriptor_type == kDescriptorStorageBuffer) {
+    if (d.descriptor_type == kDescriptorStorageBuffer || d.descriptor_type == kUniformBuffer) {
       DescriptorSlot slot;
       slot.set = d.set;
       slot.binding = d.binding;
-      slot.kind = DescriptorKind::StorageBuffer;
+      slot.kind = d.descriptor_type == kUniformBuffer ? DescriptorKind::UniformBuffer
+                                                      : DescriptorKind::StorageBuffer;
       slot.stage_mask = d.stage_flags;
       slot.count = d.count;  // 数组长度照抄反射事实
+      // t26:UBO 的块大小随槽位一起走,后端拿它做 range 下限校验。
+      // 非 UBO 保持 0（反射侧也只对 UBO 填它）。
+      slot.uniform_block_bytes = d.block_bytes;
       slots.push_back(slot);
       continue;
     }
@@ -1205,6 +1224,11 @@ void BuildTable() {
       d.count = gb.count;
       d.stage_flags = gb.stage_flags;
       d.is_cube = gb.is_cube;
+      // t26:别漏这个字段。适配层是逐个字段搬运的,少搬一个就静默回落成默认值 0,
+      // 而 0 会让后端 write_uniform_buffer 的 range 下限校验整段跳过(见那里的
+      // `uniform_block_bytes != 0` 判断)—— 于是防线还在、但永远不生效。
+      // 这条漏搬正是 t26 第一次跑测试时 s.uniform_block_bytes==0 的原因。
+      d.block_bytes = gb.block_bytes;
       e.bindings.push_back(d);
     }
 

@@ -108,6 +108,7 @@ set(MB_TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools")
 #   overlay.slang : UI 叠加层 / 2D 叠加 / 描边条      6 入口
 #   screen.slang  : 全屏三角形 / L2 场景              4 入口
 #   debug.slang   : 立方体 / 像素回归 / 纯色          6 入口
+#   ubo_probe.slang: 参数类常数走 UBO 的通道探针       2 入口 (t26)
 set(MB_SHADER_SPECS
   "scene.slang:vertex:l3SceneVS"
   "scene.slang:fragment:l3SceneFS"
@@ -138,6 +139,12 @@ set(MB_SHADER_SPECS
   "debug.slang:fragment:pixelRegressionFS"
   "debug.slang:vertex:solidVS"
   "debug.slang:fragment:solidFS"
+
+  # t26:参数类常数走 uniform buffer 的**通道探针**(用户裁定 #3)。
+  # 不服务任何真实渲染路径 —— 它存在的唯一理由是让"参数 → UBO → GPU"这条路
+  # 有一支可以被像素值断言的 shader,而不是只证明"layout 能建出来"。
+  "ubo_probe.slang:vertex:uboProbeVS"
+  "ubo_probe.slang:fragment:uboProbeFS"
 )
 
 # 转换器产物模式，必须与 MB_SHADER_SPECS 指向的那一代产物一致：

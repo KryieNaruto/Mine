@@ -80,10 +80,29 @@ using device::u32;
 //
 // 三条约束照旧适用于它:仍然只有 1 个 set;每个 binding 只用 1 个缓冲描述符
 // (不做 bindless / 不做数组);绑定时种类必须一致(见 ICommandList 的绑定入口)。
+// UniformBuffer 为什么在这里（t26）：
+//
+//   用户裁定 #3：**只允许频繁更改的数据使用 pushConstant，参数类禁止**。
+//   参数类（view_proj / normal_matrix / lighting 这类随场景、材质、配置变化的
+//   常数）必须搬进 uniform buffer。而"搬进去"这件事在语言层早就成立 ——
+//   Slang 的 `ConstantBuffer<T>` 去掉 `[[vk::push_constant]]` 就是一个普通 UBO，
+//   字段一个都不用动；反射工具也已经把它翻成 descriptor_type=6。
+//
+//   卡住的**只有 L1 这一个枚举**：没有 UniformBuffer 这一项，
+//   make_descriptor_slots 就只能回 Unsupported，整条链路到此为止。
+//
+//   与 StorageBuffer 的关键差别（实现时容易踩）：
+//     - SSBO 是**只读结构化缓冲**，写入走 `StructuredBuffer<T>` 的原始字节；
+//     - UBO 是 `ConstantBuffer<T>`，其大小必须 >= 着色器里块的大小，
+//       且绑定时 `VkBuffer` 的 offset 必须满足 minUniformBufferOffsetAlignment。
+//
+// 三条约束照旧适用于它：仍然只有 1 个 set；每个 binding 只用 1 个缓冲描述符
+// （不做 bindless / 不做数组）；绑定时种类必须一致（见 ICommandList 的绑定入口）。
 enum class DescriptorKind : std::uint8_t {
   Texture2D = 0,      // ITexture(Sampled 用途)
   Cube = 1,           // ICubeMap(六面立方体)
   StorageBuffer = 2,  // IBuffer(Storage 用途,只读结构化缓冲)
+  UniformBuffer = 3,  // IBuffer(Uniform 用途,ConstantBuffer<T>)
 };
 
 // 着色器阶段位。取值与 device 层的 ShaderStage 位掩码同口径:
@@ -129,13 +148,27 @@ struct DescriptorSlot {
   //     * 跨数组越界 = InvalidArgument(不同 binding 的元素不能互相顶替)。
   u32 count = 1;
 
+  // t26:UniformBuffer 槽位的**着色器块大小**(字节),来自反射。
+  //
+  // 为什么必须带着它一起走:UBO 与采样器最大的不同是"buffer 是有长度的"。
+  // 绑一块比块大小还短的 buffer,着色器读到块尾之外 —— **不报错**,只是值不对,
+  // 于是表现为"物体位置偏了半格"或"颜色不对",极难反推到"buffer 开小了"。
+  // 所以后端在写描述符时拿它做 range 的下限校验(见 VulkanPipeline::write_uniform_buffer)。
+  //
+  // 非 UniformBuffer 槽一律为 0(不参与比较,见下面的 operator==)。
+  u32 uniform_block_bytes = 0;
+
   // 五个字段全部参与比较。set 一旦漏掉，set0.b0 与 set1.b0 会被判等，
   // 而它们指向不同的资源 —— 这种"看起来相等"是最难查的一类。
   // count 也一样：`Cube[1]` 与 `Cube[5]` 建出来的 layout 不同，
   // 漏掉它会让两份不同布局算出同一个键。
+  //
+  // t26 加入 uniform_block_bytes 后是**六个**:同样是"两份不同布局不能算出同一个键"
+  // —— 块大小 64 与块大小 256 的 UBO 槽建出来的驱动侧要求不同。
   bool operator==(const DescriptorSlot& o) const {
     return set == o.set && binding == o.binding && kind == o.kind &&
-           stage_mask == o.stage_mask && count == o.count;
+           stage_mask == o.stage_mask && count == o.count &&
+           uniform_block_bytes == o.uniform_block_bytes;
   }
   bool operator!=(const DescriptorSlot& o) const { return !(*this == o); }
 };

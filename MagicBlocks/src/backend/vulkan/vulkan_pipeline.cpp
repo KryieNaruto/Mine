@@ -635,6 +635,10 @@ Status VulkanPipeline::create_descriptor_objects() {
       case resources::DescriptorKind::StorageBuffer:
         dtype = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         break;
+      case resources::DescriptorKind::UniformBuffer:
+        // t26: 参数的 ConstantBuffer<T>(用户裁定 #3 —— 参数类禁止放 push constant)。
+        dtype = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        break;
     }
     if (dtype == VK_DESCRIPTOR_TYPE_MAX_ENUM) {
       return Status::Invalid("VulkanPipeline: 槽位种类 " +
@@ -667,14 +671,17 @@ Status VulkanPipeline::create_descriptor_objects() {
   //    像是"池太小"，而实际是池里根本没有那个类型。
   u32 sampler_elements = 0;
   u32 storage_elements = 0;
+  u32 uniform_elements = 0;
   for (const VkDescriptorSetLayoutBinding& b : bindings) {
     if (b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
       storage_elements += b.descriptorCount;
+    } else if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+      uniform_elements += b.descriptorCount;
     } else {
       sampler_elements += b.descriptorCount;
     }
   }
-  VkDescriptorPoolSize pss[2]{};
+  VkDescriptorPoolSize pss[3]{};
   u32 ps_count = 0;
   if (sampler_elements != 0) {
     pss[ps_count].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -684,6 +691,11 @@ Status VulkanPipeline::create_descriptor_objects() {
   if (storage_elements != 0) {
     pss[ps_count].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     pss[ps_count].descriptorCount = storage_elements;
+    ++ps_count;
+  }
+  if (uniform_elements != 0) {
+    pss[ps_count].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    pss[ps_count].descriptorCount = uniform_elements;
     ++ps_count;
   }
   // ★ t15:池与集按 in-flight 槽位建 **N 份**,不是 1 份。
@@ -884,8 +896,124 @@ Status VulkanPipeline::write_sampled_texture(u32 slot, VkImageView view, VkSampl
   return Status::Ok_();
 }
 
-void VulkanPipeline::mark_descriptor_slot_submitted(u32 slot) {
-  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return;
+u32 VulkanPipeline::uniform_block_bytes(u32 binding) const {
+  const resources::DescriptorSlot* ds = descriptor_slot(binding);
+  if (ds == nullptr) return 0;
+  if (ds->kind != resources::DescriptorKind::UniformBuffer) return 0;
+  // 块大小来自反射(DescriptorSlot::uniform_block_bytes,由 make_descriptor_slots 填入)。
+  return ds->uniform_block_bytes;
+}
+
+Status VulkanPipeline::write_uniform_buffer(u32 slot, VkBuffer buffer, std::uint64_t data_offset,
+                                            std::uint64_t bytes_used, u32 ring_slot) {
+  if (set_layouts_ == VK_NULL_HANDLE || desc_sets_.empty()) {
+    return Status::Invalid(
+        "VulkanPipeline::write_uniform_buffer: 该管线没有任何描述符槽位(descriptorSlots 为空)");
+  }
+  if (buffer == VK_NULL_HANDLE) {
+    return Status::Invalid("VulkanPipeline::write_uniform_buffer: VkBuffer 为空");
+  }
+  // ---- 与 write_sampled_texture 逐条对齐的 t15 槽位闸 ----
+  //
+  // 两条独立理由,任何一条都不许夹到 0:
+  //   ① 越界 = 调用方带着上一帧的槽位号 / 或管线只建了 1 份 —— 夹到 0 会让在飞的
+  //      N 帧同时改写同一份 set,这正是 t15 修的"偶发一帧串色"。
+  //   ② 该槽仍被在飞帧持有 = 改写一份 GPU 正在读的描述符,校验层完全不报。
+  if (ring_slot >= desc_sets_.size()) {
+    ++desc_write_failures_;
+    return Status::Invalid("VulkanPipeline::write_uniform_buffer: 描述符集槽位 " +
+                           std::to_string(ring_slot) + " 越界(本管线按 in-flight 分了 " +
+                           std::to_string(desc_sets_.size()) + " 份;不夹到 0 号)");
+  }
+  if (descriptor_slot_held(ring_slot)) {
+    ++desc_write_failures_;
+    return Status::Invalid("VulkanPipeline::write_uniform_buffer: 第 " +
+                           std::to_string(ring_slot) +
+                           " 份描述符集仍在被在飞帧持有(fence 尚未确认)");
+  }
+  VkDescriptorSet target_set = desc_sets_[ring_slot];
+  if (target_set == VK_NULL_HANDLE) {
+    ++desc_write_failures_;
+    return Status::Invalid("VulkanPipeline::write_uniform_buffer: 第 " + std::to_string(ring_slot) +
+                           " 份描述符集为空(分配失败?)");
+  }
+
+  // slot 是 binding 号:uniform buffer 只在命名槽位表模型下成立(旧模型的合成槽位
+  // 全是 Texture2D),所以这里不做 legacy 分支。
+  const resources::DescriptorSlot* ds = descriptor_slot(slot);
+  if (ds == nullptr) {
+    return Status::Invalid("VulkanPipeline::write_uniform_buffer: binding " +
+                           std::to_string(slot) + " 没有在本管线声明过");
+  }
+  if (ds->kind != resources::DescriptorKind::UniformBuffer) {
+    return Status::Invalid(
+        "VulkanPipeline::write_uniform_buffer: binding " + std::to_string(slot) + " 声明为 " +
+        std::to_string(static_cast<int>(ds->kind)) +
+        "(非 UniformBuffer),用缓冲写它 = VUID-VkWriteDescriptorSet-descriptorType-00324"
+        "(描述符类型与 layout 不符)");
+  }
+
+  // ---- 偏移对齐:Vulkan 规范要求 (offset % minUniformBufferOffsetAlignment) == 0 ----
+  //
+  // 这条**必须**在写描述符之前拦:违反时是校验层 ERROR,而某些驱动照样接受、
+  // 读出来的却是错位的常数 —— 表现为"模型位置错了半格",无从反推。
+  //
+  // 注意这里**不允许**用"无条件取整"来容错:静默把 100 改成 0 等于把调用方的 bug
+  // 变成一次错误的正确渲染,比崩溃更难查。
+  const u64 min_align = ctx_.props.limits.minUniformBufferOffsetAlignment;
+  if (min_align != 0 && (data_offset % min_align) != 0) {
+    return Status::Invalid("VulkanPipeline::write_uniform_buffer: offset " +
+                           std::to_string(data_offset) + " 不是 minUniformBufferOffsetAlignment(" +
+                           std::to_string(min_align) + ") 的整数倍");
+  }
+
+  // ---- range 下限:>= 着色器块大小 ----
+  //
+  // 小于块大小时着色器读越界部分是**未定义值**,而这不是"崩溃"而是"颜色/位置不对",
+  // 最难从画面反推 —— 所以硬失败并带上两个数字。
+  // bytes_used == 0 表示"整块 buffer",形状上无害,但块大小仍要能容纳得下。
+  const u64 block_bytes = ds->uniform_block_bytes;
+  if (block_bytes != 0) {
+    if (bytes_used == 0) {
+      return Status::Invalid(
+          "VulkanPipeline::write_uniform_buffer: binding " + std::to_string(slot) +
+          " 的着色器块有 " + std::to_string(block_bytes) +
+          " 字节,但 range 传 0(整块)—— 必须在描述符里写明 range,"
+          "VK_WHOLE_SIZE 会让着色器块下限失去约束");
+    }
+    if (bytes_used < block_bytes) {
+      return Status::Invalid("VulkanPipeline::write_uniform_buffer: binding " +
+                             std::to_string(slot) + " 的 range " + std::to_string(bytes_used) +
+                             " 字节 < 着色器块 " + std::to_string(block_bytes) +
+                             " 字节 —— 着色器读到块尾之外是未定义值(画面只是颜色不对,不报错)");
+    }
+  }
+
+  VkDescriptorBufferInfo dbi{};
+  dbi.buffer = buffer;
+  dbi.offset = static_cast<VkDeviceSize>(data_offset);
+  dbi.range = static_cast<VkDeviceSize>(bytes_used);
+
+  VkWriteDescriptorSet w{};
+  w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  w.dstSet = target_set;
+  w.dstBinding = slot;
+
+  VkDescriptorType want_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  // t26 变异证明用:把 uniform 写成 storage(类型不匹配)→ 对照见测试。
+  if (uniform_write_uses_storage_type_) {
+    want_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  }
+  w.dstArrayElement = 0;
+  w.descriptorType = want_type;
+  w.descriptorCount = 1;
+  w.pBufferInfo = &dbi;
+  vkUpdateDescriptorSets(ctx_.device, 1, &w, 0, nullptr);
+  last_written_slot_ = static_cast<std::int32_t>(ring_slot);
+  return Status::Ok_();
+}
+
+void VulkanPipeline::mark_descriptor_slot_submitted(u32 slot) {  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return;
   VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
   if (core == nullptr || !core->ready()) return;
   if (slot >= core->slot_count()) return;

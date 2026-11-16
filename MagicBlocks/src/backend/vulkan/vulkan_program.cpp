@@ -337,6 +337,10 @@ class VulkanShaderPipeline final : public resources::IPipeline {
         case DescriptorKind::StorageBuffer:
           type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
           break;
+        case DescriptorKind::UniformBuffer:
+          // t26: 参数类 ConstantBuffer<T> —— 用户裁定 #3 要求参数禁止走 push constant。
+          type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+          break;
       }
       if (type == VK_DESCRIPTOR_TYPE_MAX_ENUM) {
         return Status::Invalid("VulkanShaderPipeline: 槽位种类 " +
@@ -382,14 +386,17 @@ class VulkanShaderPipeline final : public resources::IPipeline {
     // VK_ERROR_OUT_OF_POOL_MEMORY,而错误信息看起来像是"池太小"。
     u32 sampler_elements = 0;
     u32 storage_elements = 0;
+    u32 uniform_elements = 0;
     for (const Group& g : groups) {
       if (g.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
         storage_elements += g.count;
+      } else if (g.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+        uniform_elements += g.count;
       } else {
         sampler_elements += g.count;
       }
     }
-    VkDescriptorPoolSize pss[2]{};
+    VkDescriptorPoolSize pss[3]{};
     u32 ps_count = 0;
     if (sampler_elements != 0) {
       pss[ps_count].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -399,6 +406,11 @@ class VulkanShaderPipeline final : public resources::IPipeline {
     if (storage_elements != 0) {
       pss[ps_count].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       pss[ps_count].descriptorCount = storage_elements * count;
+      ++ps_count;
+    }
+    if (uniform_elements != 0) {
+      pss[ps_count].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      pss[ps_count].descriptorCount = uniform_elements * count;
       ++ps_count;
     }
     VkDescriptorPoolCreateInfo dpci{};

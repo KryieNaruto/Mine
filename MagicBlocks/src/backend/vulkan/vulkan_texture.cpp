@@ -361,6 +361,23 @@ Status VulkanTexture::submit_pending() {
   std::vector<PendingUpload> batch = pending_;
   const u64 batch_bytes = pending_bytes_;
 
+  // 临时 VkBuffer 必须活到**提交完成之后**。
+  //
+  // 这里曾经在 for 循环体内录完 vkCmdCopyBufferToImage 就立刻 vkDestroyBuffer：
+  // 那时命令缓冲还在 recording 状态，而它刚引用了这个 buffer。验证层当场报
+  //   vkEndCommandBuffer(): ... because the following objects bound to the
+  //   command buffer were invalidated / VkBuffer ... was destroyed
+  //   (VUID-vkEndCommandBuffer-commandBuffer-00059)
+  // 并且这条错误会**污染整个命令缓冲**，导致紧随其后的 begin_pass 也报
+  // vkCmdPipelineBarrier-commandBuffer-recording。
+  //
+  // 之所以长期没暴露：submit_pending() 在 t25 之前**没有任何调用点**（见
+  // texture.h 里 flush() 的说明），整条上传提交路径从未被执行过。
+  //
+  // 现在的做法：录制期只把句柄收进 vector，submit_once_sync 返回（内部已
+  // vkWaitForFences，GPU 肯定用完了）之后再统一销毁。
+  std::vector<VkBuffer> temp_buffers;
+
   Status s = submit_once_sync(ctx_, "VulkanTexture::submit_pending", [&](VkCommandBuffer cmd) {
     VkImageAspectFlags aspect =
         is_depth_format(fmt) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -406,16 +423,16 @@ Status VulkanTexture::submit_pending() {
         VkBuffer page_buf = VK_NULL_HANDLE;
         VkResult vr = vkCreateBuffer(ctx_.device, &bci, nullptr, &page_buf);
         if (vr != VK_SUCCESS) return Status::OOM(fmt_err("vkCreateBuffer(暂存页)", vr));
-
+        // 一经创建就登记，后面的**任何**提前 return 都会由外层统一销毁，
+        // 不会漏（漏 = 每上传一次泄漏一个 VkBuffer）。
+        temp_buffers.push_back(page_buf);
         PageBinding pb{};
         if (!page_binding(up.staging.page_id, &pb) || pb.memory == VK_NULL_HANDLE) {
-          vkDestroyBuffer(ctx_.device, page_buf, nullptr);
           return Status::Invalid("submit_pending: 暂存页未登记 VkDeviceMemory(先 reserve_pages)");
         }
         vr = vkBindBufferMemory(ctx_.device, page_buf, pb.memory,
                                 pb.offset + static_cast<VkDeviceSize>(up.offset));
         if (vr != VK_SUCCESS) {
-          vkDestroyBuffer(ctx_.device, page_buf, nullptr);
           return Status::InitFailed(fmt_err("vkBindBufferMemory(暂存页)", vr));
         }
 
@@ -430,7 +447,8 @@ Status VulkanTexture::submit_pending() {
         region.imageExtent = {(std::max)(1u, w >> up.level), (std::max)(1u, h >> up.level), 1};
         vkCmdCopyBufferToImage(cmd, page_buf, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                                &region);
-        vkDestroyBuffer(ctx_.device, page_buf, nullptr);
+        // 这里**不能** vkDestroyBuffer：命令缓冲还在录制，GPU 还没执行。
+        // 销毁推迟到 submit_once_sync 返回之后（见外层 temp_buffers）。
       }
 
       // 回读/采样用的末态:SHADER_READ_ONLY(readback_device 的 oldLayout 就是它)。
@@ -451,6 +469,11 @@ Status VulkanTexture::submit_pending() {
     return Status::Ok_();
   });
 
+  // 临时 VkBuffer 到此才可以销毁：submit_once_sync 内部已经 vkWaitForFences，
+  // 提交要么执行完、要么压根没提交（录制期出错）。两条路径都必须销毁 ——
+  // 否则每 flush 一次泄漏一个 VkBuffer。
+  for (VkBuffer b : temp_buffers) vkDestroyBuffer(ctx_.device, b, nullptr);
+
   if (s.ok()) {
     uploaded_bytes_total_ += batch_bytes;
     commit_error_.clear();
@@ -462,6 +485,20 @@ Status VulkanTexture::submit_pending() {
   pending_bytes_ = 0;
   return s;
 }
+
+// ITexture::flush() —— 与 ICubeMap::flush() 同名同义。
+//
+// 上层持有的是 ITexture*，够不到后端的 submit_pending()。
+// t25 之前它全仓**调用点 0**，2D 纹理的 VkImage 恒停在 UNDEFINED，
+// 第一次被采样就是 VUID-vkCmdDraw-None-09600。
+//
+// 为什么不在 upload() 里自动提交：见 texture.h 的 flush() 注释。
+//
+// 与在飞帧的关系(R2/R1)：submit_once_sync 用**它自己的** fence 等一次，
+// 不是 vkDeviceWaitIdle，也不动 N 槽 fence 环。所以「上传落地」既不要求
+// 零在飞帧，也不会把已在飞的帧 drain 掉。代价是资源准备阶段的一次 fence
+// 往返，而不是稳态帧的每一帧。
+Status VulkanTexture::flush() { return submit_pending(); }
 
 // ---------------------------------------------------------------- 纹理:读回(§5.4)
 
@@ -541,7 +578,19 @@ Status VulkanTexture::readback_device(std::uint8_t* out, std::size_t size_bytes)
   Status s = submit_once_sync(ctx_, "VulkanTexture::readback", [&](VkCommandBuffer cmd) {
     VkImageMemoryBarrier to_src{};
     to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    to_src.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    // oldLayout 用 UNDEFINED：**不假设**调用前图像停在哪个布局。
+    //
+    // 以前这里写的是 SHADER_READ_ONLY_OPTIMAL —— 恰好等于 submit_pending()
+    // 的末态。于是「上传后没人提交」这个缺陷被回读悄悄补偿掉了：
+    // 回读自己发一条「从 SHADER_READ_ONLY 出发」的屏障，验证层看到的是
+    // 一条自洽的链，不报错；而真正采样这张图的绘制照样炸。表现就是
+    // 「回读用例全绿、实际渲染 09600」。
+    //
+    // UNDEFINED 对任何前一布局都合法，所以它不再隐含「上传路径必须把
+    // 布局留在某处」。内容不会因此丢失：接受 UNDEFINED 只意味着「丢弃历史
+    // 内容」，而这里随后的 vkCmdCopyImageToBuffer 拷的是**当前实际存储的
+    // 像素**，与布局无关。
+    to_src.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;

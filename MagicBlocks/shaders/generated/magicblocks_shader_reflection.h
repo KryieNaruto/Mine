@@ -106,6 +106,7 @@ struct DescriptorBinding {
   std::uint32_t count;            // 数组元素数（非数组 = 1）
   std::uint32_t stage_flags;      // 见 namespace stage
   bool is_cube;                   // 立方体贴图（shader 里的 SamplerCube）
+  std::uint32_t block_bytes;      // t26:UNIFORM_BUFFER 的着色器块字节数；其它类型为 0
 };
 
 struct PushConstantField {
@@ -215,9 +216,9 @@ inline constexpr VertexStream kL3SceneTexturedVSStreams[] = {
     {0, 48, false, kL3SceneTexturedVSStream0Attributes, 4},
     {1, 112, true, kL3SceneTexturedVSStream1Attributes, 7},
 };
-//   set=0 binding=0 l3SceneTexturedVSuStampTex COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x1
+//   set=0 binding=0 l3SceneTexturedVSuStampTex COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
 inline constexpr DescriptorBinding kL3SceneTexturedVSBindings[] = {
-    {"l3SceneTexturedVSuStampTex", 0, 0, 1, 1, 1, false},
+    {"l3SceneTexturedVSuStampTex", 0, 0, 1, 1, 17, false, 0},
 };
 // push constant：128 字节，stageFlags=0x1
 //   +0 view_proj : float4x4（64 字节）
@@ -238,9 +239,9 @@ inline constexpr Entry kL3SceneTexturedVS{
 
 // ===== scene（fragment）
 // 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
-//   set=0 binding=0 l3SceneTexturedFSuStampTex COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+//   set=0 binding=0 l3SceneTexturedFSuStampTex COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
 inline constexpr DescriptorBinding kL3SceneTexturedFSBindings[] = {
-    {"l3SceneTexturedFSuStampTex", 0, 0, 1, 1, 16, false},
+    {"l3SceneTexturedFSuStampTex", 0, 0, 1, 1, 17, false, 0},
 };
 // push constant：无
 inline constexpr Entry kL3SceneTexturedFS{
@@ -303,9 +304,9 @@ inline constexpr Entry kPbrSceneVS{
 //   set=0 binding=1 pbrSceneFSuPrefiltered COMBINED_IMAGE_SAMPLER count=5 stageFlags=0x10
 //   set=0 binding=6 pbrSceneFSuBrdfLut COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
 inline constexpr DescriptorBinding kPbrSceneFSBindings[] = {
-    {"pbrSceneFSuIrradiance", 0, 0, 1, 1, 16, true},
-    {"pbrSceneFSuPrefiltered", 0, 1, 1, 5, 16, true},
-    {"pbrSceneFSuBrdfLut", 0, 6, 1, 1, 16, false},
+    {"pbrSceneFSuIrradiance", 0, 0, 1, 1, 16, true, 0},
+    {"pbrSceneFSuPrefiltered", 0, 1, 1, 5, 16, true, 0},
+    {"pbrSceneFSuBrdfLut", 0, 6, 1, 1, 16, false, 0},
 };
 // push constant：112 字节，stageFlags=0x10
 //   +0 view_proj : float4x4（64 字节）
@@ -352,7 +353,7 @@ inline constexpr Entry kSkyVS{
 // 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
 //   set=0 binding=0 skyFSuSkyCube COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
 inline constexpr DescriptorBinding kSkyFSBindings[] = {
-    {"skyFSuSkyCube", 0, 0, 1, 1, 16, true},
+    {"skyFSuSkyCube", 0, 0, 1, 1, 16, true, 0},
 };
 // push constant：64 字节，stageFlags=0x10
 //   +0 inv_proj_rot : float4x4（64 字节）
@@ -380,7 +381,7 @@ inline constexpr VertexStream kUiOverlayVSStreams[] = {
 };
 //   set=0 binding=0 uiOverlayVSkInstances STORAGE_BUFFER count=1 stageFlags=0x1
 inline constexpr DescriptorBinding kUiOverlayVSBindings[] = {
-    {"uiOverlayVSkInstances", 0, 0, 7, 1, 1, false},
+    {"uiOverlayVSkInstances", 0, 0, 7, 1, 1, false, 0},
 };
 // push constant：8 字节，stageFlags=0x1
 //   +0 viewport : float2（8 字节）
@@ -676,6 +677,46 @@ inline constexpr Entry kSolidFS{
     nullptr, 0,
 };
 
+// ===== ubo_probe（vertex）
+// 顶点流 0：stride = 8 字节
+inline constexpr VertexAttribute kUboProbeVSStream0Attributes[] = {
+    {"inPosition", 0, 103, 0, 8},
+};
+inline constexpr VertexStream kUboProbeVSStreams[] = {
+    {0, 8, false, kUboProbeVSStream0Attributes, 1},
+};
+//   set=0 binding=0 uboProbeVSparams UNIFORM_BUFFER count=1 stageFlags=0x11
+inline constexpr DescriptorBinding kUboProbeVSBindings[] = {
+    {"uboProbeVSparams", 0, 0, 6, 1, 17, false, 32},
+};
+// push constant：无
+inline constexpr Entry kUboProbeVS{
+    "ubo_probe", "kUboProbeVS", "uboProbeVS", "vertex",
+    ::magicblocks::shaders::kUboProbeVS,
+    sizeof(::magicblocks::shaders::kUboProbeVS) / sizeof(std::uint32_t),
+    kUboProbeVSStreams, 1,
+    kUboProbeVSBindings, 1,
+    0, 0,
+    nullptr, 0,
+};
+
+// ===== ubo_probe（fragment）
+// 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
+//   set=0 binding=0 uboProbeFSparams UNIFORM_BUFFER count=1 stageFlags=0x11
+inline constexpr DescriptorBinding kUboProbeFSBindings[] = {
+    {"uboProbeFSparams", 0, 0, 6, 1, 17, false, 32},
+};
+// push constant：无
+inline constexpr Entry kUboProbeFS{
+    "ubo_probe", "kUboProbeFS", "uboProbeFS", "fragment",
+    ::magicblocks::shaders::kUboProbeFS,
+    sizeof(::magicblocks::shaders::kUboProbeFS) / sizeof(std::uint32_t),
+    nullptr, 0,
+    kUboProbeFSBindings, 1,
+    0, 0,
+    nullptr, 0,
+};
+
 // ---------------------------------------------------------------- 入口全表
 //
 // 顺序与 CMake 的 MB_SHADER_NAMES 一致；调用方**不应**依赖次序，只当"不许漏"的
@@ -705,6 +746,8 @@ inline constexpr const Entry* kEntries[] = {
     &kPixelRegressionFS,
     &kSolidVS,
     &kSolidFS,
+    &kUboProbeVS,
+    &kUboProbeFS,
 };
 inline constexpr std::size_t kEntryCount = sizeof(kEntries) / sizeof(kEntries[0]);
 
@@ -722,7 +765,7 @@ inline const Entry* find_entry(const char* source) {
 }
 
 // 编译期自检：入口数量必须是 24（12 对 VS/FS）。漏迁移一个 shader 会在这里断。
-static_assert(kEntryCount == 24, "shader 入口应当是 24 条（12 对 VS/FS），数量变化必须是有意的");
+static_assert(kEntryCount == 26, "shader 入口应当是 26 条（12 对 VS/FS），数量变化必须是有意的");
 
 static_assert(kEntries[0] != nullptr, "入口表不能为空");
 

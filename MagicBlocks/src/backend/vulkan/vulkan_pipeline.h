@@ -212,6 +212,27 @@ class VulkanPipeline final : public IPipeline {
   device::Status write_sampled_texture(u32 slot, VkImageView view, VkSampler sampler,
                                        bool cube_compatible = false, u32 ring_slot = 0);
 
+  // t26:把一个 VkBuffer 写成 binding 上的 uniform buffer 描述符。
+  //
+  // 契约:
+  //   - binding 声明必须是 DescriptorKind::UniformBuffer,否则 InvalidArgument
+  //     (写到采样器/SSBO 槽上 = VUID-VkWriteDescriptorSet-descriptorType-00324);
+  //   - offset 必须是 minUniformBufferOffsetAlignment 的整数倍。这条**必须在这里
+  //     校验**:不满足时是校验层 ERROR(VUID-VkWriteDescriptorSet-descriptorType-00315
+  //     系列的 offset 要求),而某些驱动会照样接受并读错位置;
+  //   - range 必须 >= 该 binding 着色器块的大小(block_bytes_for_binding)。小于块大小时
+  //     着色器读越界部分是未定义值,**画面只是"颜色不对"**,极难反推 —— 所以硬失败;
+  //   - range == 0 表示"用整块 buffer",此时按 buffer 大小判上一条。
+  //
+  // data_offset_in_buffer / bytes_used 的命名保持直白:前者是描述符里写的 offset,
+  // 后者是描述符里写的 range。两者分离是为了让"写错偏移"这种注入能被单独打靶。
+  device::Status write_uniform_buffer(u32 slot, VkBuffer buffer, std::uint64_t data_offset,
+                                      std::uint64_t bytes_used, u32 ring_slot = 0);
+
+  // 该 binding 的着色器**块大小**(字节),由反射带来。非 UniformBuffer 槽返回 0。
+  // 用于上面 range 下限校验,以及给调用方一个"buffer 该开多大"的真源。
+  u32 uniform_block_bytes(u32 binding) const;
+
   // t15:一次描述符写入的**目标槽位**登记(供 VulkanCommandList 在写入前后
   // 做一致性断言,见 mark_descriptor_slot_held / confirm_descriptor_slot_released)。
   //
@@ -293,6 +314,21 @@ class VulkanPipeline final : public IPipeline {
   //   - 否则按 sampled_texture_slots 合成 N 个 Texture2D 槽(binding=i, stage=VF)。
   // 空 = 本管线不声明任何描述符(不建 set)。
   std::vector<resources::DescriptorSlot> descriptor_slots_;
+
+  // t26 变异证明支撑:把 UBO 描述符的 descriptorType 故意写成 STORAGE_BUFFER。
+  //
+  // 为什么以成员形式存在而不是让测试改源码:阴性对照要能**单独跑一次**、
+  // 每次都留下原始输出,而不是改一处源码、重建、再改回来 —— 那种做法里
+  // "到底跑的是哪个版本"无法自证。
+  //
+  // 默认 false,正常路径一字不差;仅测试显式打开。
+  bool uniform_write_uses_storage_type_ = false;
+
+ public:
+  // 仅供测试的注入点(见上一条成员的说明)。生产代码不得调用。
+  void set_uniform_write_uses_storage_type_for_test(bool v) { uniform_write_uses_storage_type_ = v; }
+
+ private:
   // 建描述符集的对象(顺序与销毁相反)。
   device::Status create_descriptor_objects();
   // 描述符环的槽位数 N(= 设备的 in-flight 槽位数,取自 VulkanSyncCore 这个真源)。

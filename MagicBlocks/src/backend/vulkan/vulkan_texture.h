@@ -71,8 +71,11 @@ class VulkanTexture final : public ITexture {
   u64 size() const override { return id_.size; }
   MemoryKind allocation_kind() const override { return MemoryKind::Texture; }
 
-  // R5:像素进 Staging 桶暂存子块;真正 GPU 拷贝在 submit_pending() 里发生。
+  // R5:像素进 Staging 桶暂存子块;真正 GPU 拷贝在 flush() 里发生。
   device::Status upload(const void* data, u64 size_bytes, u32 level = 0) override;
+  // 把待提交上传落地:一次 vkCmdCopyBufferToImage + UNDEFINED → TRANSFER_DST →
+  // SHADER_READ_ONLY。与 ICubeMap::flush() 同名同义(见 resources/texture.h 的说明)。
+  device::Status flush() override;
   // 纹理 → CPU。行序自左上、RGBA8;深度格式 → Unsupported。
   device::Status readback_rgba8(std::uint8_t* out, std::size_t size_bytes) const override;
 

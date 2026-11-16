@@ -9,6 +9,25 @@
 //     自然扩展加进来(纹理是逐 draw 的,塞进 RenderPassDesc 会埋坑)。
 //     除这 12 个之外,多余的便捷命令一律不加 —— 每多一条就要在 L2 命令流
 //     格式里多一个 op 编号。
+//
+//   ★ t26 起了第 13 个:bind_uniform_buffer(见该方法的契约注释)。这个文件
+//     自己的"一律不加"和"参数类禁止 push constant"(用户裁定 #3)撞上了 ——
+//     不加,参数类数据就没有合法的上传通道。加的时候做了两个选择,下一个人
+//     必须知道:
+//
+//     1) **按资源种类各一条**,不是一条通用的 bind_buffer(binding, usage)。
+//        理由:这一轮要证明的是"参数能经 UBO 到 GPU",不是设计 descriptor
+//        通用模型;通用模型需要真实第二个消费者的形状才能设计对,而 UBO 是
+//        第一个。SSBO 虽然已有描述符种类,却没有任何公开绑定入口
+//        (vulkan_ui_overlay.cpp:689 是手写的 VkDescriptorBufferInfo,绕过去)
+//        —— 也就是说 "通用抽象" 的真需求今天还不成形。
+//     2) 因此**留下了明确的债**:SSBO 绑定入口若将来要加,现在是"复制
+//        bind_uniform_buffer 改一个 DescriptorKind + 一个 CommandOp",不是
+//        复用。复制到第二条时就该抽象了:届时把两条合并成
+//        bind_buffer(binding) + 由管线声明的 DescriptorKind 决定语义(调用方
+//        本来就不需要知道种类 —— 种类是 shader 的属性,不是绑定方的选择)。
+//        判据:什么时候调用方会因为"我拿到的是 IBuffer 但不确定它该当 UBO 还是
+//        SSBO"而写分支,什么时候就该抽象。
 //   - **命令流记录偏移而不是指针(M3 / spec §5.2)**:每个接受资源的命令都收
 //     ResourceId(值语义),录制层把它压成紧凑整数存进命令流,回放时同一
 //     page_id/offset 指向同一片内存。
@@ -183,6 +202,28 @@ class ICommandList {
                                    u32 binding) = 0;
   virtual Status bind_sampled_texture_at(const ResourceId& texture, const ResourceId& sampler,
                                          u32 binding) = 0;
+  // ---------------------------------------------------------------- t26:uniform buffer
+  //
+  // 把参数类常数送进 GPU 的那条路。用户裁定 #3:**只允许频繁更改的数据用 push
+  // constant,参数类禁止** —— 于是 view_proj / normal_matrix / lighting 这类
+  // 随场景·材质·配置变化的常数必须走 uniform buffer,由这条命令绑定。
+  //
+  // 为什么长成这个形状(而不是一条通用的 bind_buffer(binding, usage)):
+  // 见本文件末尾"第 13 个"的说明 —— 这一轮按**资源种类各设一条入口**的既有做法
+  // 追加,不引入通用抽象。将来加 SSBO 绑定入口时,这里是第一个该被重新考虑的点。
+  //
+  // 契约:
+  //   - 当前管线在 `binding` 上**声明为 DescriptorKind::UniformBuffer** 才成立,
+  //     否则 → InvalidArgument。绑到采样器/SSBO 槽位上,描述符类型与 layout 不符
+  //     (VUID-VkWriteDescriptorSet-descriptorType-00324),而 vkCmdBindDescriptorSets
+  //     常常照样"成功",读出来是垃圾 —— 这类错最难从画面反推。
+  //   - 未 bind_pipeline 就调用 → InvalidArgument;不在 pass 内 → InvalidArgument。
+  //   - buffer 必须是 BufferUsage::Uniform 的句柄;句柄非法/用途不符 → InvalidArgument。
+  //   - buffer 的大小必须 >= 该槽位着色器块的大小。小块**不报错**,着色器读越界
+  //     部分是未定义值,所以后端在建 layout 时用反射出的块大小做下限校验。
+  //   - **计入 command_count()**(与 bind_sampled_texture 同口径)。
+  //   - 描述符集固定 set=0 / binding=该 binding 号。
+  virtual Status bind_uniform_buffer(const ResourceId& buffer, u32 binding) = 0;
   // 形状表的查询(录制期校验 + 测试断言用):该管线是否声明了 binding。
   // 未 bind_pipeline 或未声明 → false 且不写 kind_out。
   virtual bool descriptor_slot_kind(u32 binding, DescriptorKind* kind_out) = 0;

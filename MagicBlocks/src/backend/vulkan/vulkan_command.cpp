@@ -6,6 +6,7 @@
 #include <string>
 
 #include "backend/vulkan/vulkan_cubemap.h"
+#include "backend/vulkan/vulkan_buffer.h"  // t26:buffer_at() 反查后要 dynamic_cast 到它
 #include "backend/vulkan/vulkan_pipeline.h"
 #include "backend/vulkan/vulkan_resource_common.h"
 #include "backend/vulkan/vulkan_sync_core.h"  // t15:current_slot()(描述符环的槽位真源)
@@ -74,6 +75,8 @@ const char* command_op_name(CommandOp op) {
       return "bind_sampled_texture";
     case CommandOp::BindSampledCube:
       return "bind_sampled_cube";
+    case CommandOp::BindUniformBuffer:
+      return "bind_uniform_buffer";
   }
   return "?";
 }
@@ -995,6 +998,121 @@ Status VulkanCommandList::bind_sampled_texture_at(const ResourceId& texture,
                                                   const ResourceId& sampler, u32 binding) {
   return record_sampled_binding(CommandOp::BindSampledTexture, "bind_sampled_texture_at",
                                 texture, "texture", sampler, binding, BindSide::Texture);
+}
+
+// ---------------------------------------------------------------- t26:uniform buffer
+
+Status VulkanCommandList::bind_uniform_buffer(const ResourceId& buffer, u32 binding) {
+  const char* what = "bind_uniform_buffer";
+  if (!in_pass_) return Status::Invalid(std::string("ICommandList::") + what + ": 不在 pass 内");
+  if (bound_.pipeline == nullptr) {
+    return Status::Invalid(std::string("ICommandList::") + what + ": 未绑定管线");
+  }
+
+  // ---- 布局契约先于设备态:binding 必须是声明的 UniformBuffer 槽 ----
+  //
+  // 绝不允许"没声明也绑"或"声明成别的种类也绑":描述符类型与 layout 不符时
+  // (VUID-VkWriteDescriptorSet-descriptorType-00324 / 00315)校验层会报,但
+  // vkCmdBindDescriptorSets 往往照样"成功",着色器读到的是一块被当成 UBO 解释的
+  // 别的资源 —— 表现为"数据全错但不崩溃",最难反推的一类。
+  const std::vector<DescriptorSlot>& slots = bound_.pipeline->desc().descriptorSlots;
+  if (slots.empty()) {
+    return Status::Invalid(std::string("ICommandList::") + what +
+                           ": 当前管线没有声明命名槽位表(PipelineDesc::descriptorSlots),"
+                           "uniform buffer 只能绑到按形状声明的槽位上");
+  }
+  // TODO(set1): 此调用点需按 (set,binding) 二元组重审(现在全表只有 set0)。
+  const DescriptorSlot* slot_desc = resources::find_descriptor_slot_in_set(slots, /*set=*/0, binding);
+  if (slot_desc == nullptr) {
+    return Status::Invalid(std::string("ICommandList::") + what + ": binding " +
+                           std::to_string(binding) + " 没有在 PipelineDesc::descriptorSlots 里声明");
+  }
+  if (slot_desc->kind != DescriptorKind::UniformBuffer) {
+    // 说清楚"声明的是什么",而不是只说"不匹配" —— 绑错种类的人第一时间需要知道
+    // 目标槽位其实是采样器还是 SSBO。
+    const char* declared = "其它种类";
+    switch (slot_desc->kind) {
+      case DescriptorKind::Texture2D: declared = "Texture2D(二维采样纹理)"; break;
+      case DescriptorKind::Cube: declared = "Cube(立方体贴图)"; break;
+      case DescriptorKind::StorageBuffer: declared = "StorageBuffer(只读结构化缓冲)"; break;
+      case DescriptorKind::UniformBuffer: declared = "UniformBuffer"; break;
+    }
+    return Status::Invalid(std::string("ICommandList::") + what + ": binding " +
+                           std::to_string(binding) + " 声明为 " + declared +
+                           ",而这里绑的是 uniform buffer(描述符类型与 layout 不符 = "
+                           "VUID-VkWriteDescriptorSet-descriptorType-00324)");
+  }
+
+  // 旧模型的"槽位"是合成出来的采样器槽,不含 UBO —— 上面 slots.empty() 已经拦住。
+
+  if (!buffer.valid()) {
+    return Status::Invalid(std::string("ICommandList::") + what + ": buffer 句柄无效");
+  }
+
+  // ---- 设备态:此刻就把描述符写进去并绑定 ----
+  IBuffer* buf = nullptr;
+  if (vk_recording_ && has_ctx_) {
+    auto* vk_pipeline = dynamic_cast<VulkanPipeline*>(bound_.pipeline);
+    if (vk_pipeline == nullptr) {
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 设备态只支持 VulkanPipeline 实现");
+    }
+    if (!vk_pipeline->has_descriptor_set()) {
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 该管线没有设备态描述符集");
+    }
+    (void)sync_resources();
+    // 公共接口只给 ResourceId(M3 值语义),设备态必须能反查到真实 IBuffer*。
+    IBuffer* buf = buffer_at(buffer);
+    if (buf == nullptr) {
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 未登记该缓冲对象(设备态需要真实 IBuffer*)");
+    }
+    // 用途必须是 Uniform。把 Vertex/Index/Staging 缓冲当 UBO 绑上去,
+    // 校验层可能不报(usage 位不影响描述符合法性),但内容根本不是常数;
+    // 而 staging 缓冲还可能在写入后被复用 —— 读到的数据会随帧变化。
+    if (buf->desc().usage != resources::BufferUsage::Uniform) {
+      return Status::Invalid(std::string("ICommandList::") + what + ": 句柄的 BufferUsage 是 " +
+                             std::to_string(static_cast<int>(buf->desc().usage)) +
+                             ",不是 Uniform(=2)。uniform buffer 只能绑 Uniform 用途的缓冲");
+    }
+    auto* vk_buf = dynamic_cast<VulkanBuffer*>(buf);
+    if (vk_buf == nullptr || !vk_buf->has_vk_buffer()) {
+      return Status::Unsupported(std::string("ICommandList::") + what +
+                                 ": 缓冲不是设备态创建的(无 VkBuffer)");
+    }
+
+    // t15:写入与绑定都按**当前 in-flight 槽位**选那一份描述符集。
+    // 与 record_sampled_binding 用的是同一条规则(同一个真源),不是各算一遍。
+    const u32 ring_slot = descriptor_ring_slot_for_current_frame();
+    // 整块缓冲作为一个 UBO:offset=0,range=buffer 实际分配大小。
+    // 块的**下限**由 write_uniform_buffer 按反射出的块大小校验 —— 这里不重复判。
+    const Status ws = vk_pipeline->write_uniform_buffer(binding, vk_buf->vk_buffer(),
+                                                       /*data_offset=*/0,
+                                                       /*bytes_used=*/buf->size(), ring_slot);
+    if (!ws.ok()) return ws;
+    descriptor_ring_slot_ = ring_slot;
+    descriptor_ring_written_ = true;
+    // 绑**同一份**:写入落在哪一份就绑哪一份,理由同 record_sampled_binding
+    // (写对了绑错了 = 一次静默的画错图,校验层不报)。
+    const VkDescriptorSet ds = vk_pipeline->descriptor_set_for_slot(ring_slot);
+    if (ds == VK_NULL_HANDLE) {
+      return Status::Invalid(std::string("ICommandList::") + what + ": 第 " +
+                             std::to_string(ring_slot) + " 份描述符集为空(管线没建出 N 份?)");
+    }
+    vkCmdBindDescriptorSets(vk_cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline->vk_pipeline_layout(), 0, 1, &ds, 0, nullptr);
+  }
+
+  RecordedCommand cmd;
+  cmd.op = CommandOp::BindUniformBuffer;
+  set_resource(&cmd, buffer);  // resource = 缓冲句柄(M3:命令流只记偏移)
+  cmd.a = binding;             // binding 号
+  append(cmd);
+  // 回放侧(vulkan_device_frame.cpp)要按句柄反查到 IBuffer* 才能重放写入,
+  // 所以这里把句柄 → 指针登记进旁路表(与 bind_vertex_buffer 同一套机制)。
+  remember_buffer(buffer, buf);
+  return Status::Ok_();
 }
 
 bool VulkanCommandList::descriptor_slot_kind(u32 binding, DescriptorKind* kind_out) {

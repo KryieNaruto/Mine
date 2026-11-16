@@ -25,7 +25,7 @@ bool validate_descriptor_slots(const std::vector<DescriptorSlot>& slots, std::st
                   std::to_string(kMaxDescriptorSlotsPerSet));
     }
     if (s.kind != DescriptorKind::Texture2D && s.kind != DescriptorKind::Cube &&
-        s.kind != DescriptorKind::StorageBuffer) {
+        s.kind != DescriptorKind::StorageBuffer && s.kind != DescriptorKind::UniformBuffer) {
       return fail("descriptorSlots[" + std::to_string(i) + "].kind 不是合法枚举值(" +
                   std::to_string(static_cast<int>(s.kind)) + ")");
     }

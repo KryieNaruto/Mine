@@ -55,6 +55,33 @@ class ITexture {
 
   // CPU → 纹理上传(走 staging 批处理,R5)。level 越界 → InvalidArgument。
   virtual Status upload(const void* data, u64 size_bytes, u32 level = 0) = 0;
+
+  // CPU → GPU 真正提交(走与 ICubeMap::flush() 完全同一条 staging 批量通路)。
+  //
+  // 【为什么 ITexture 也必须有这个方法 —— 这是修一个"测试绿、功能坏"的缺口】
+  //   以前 upload() 只把像素 memcpy 进纹理子块的 CPU 映射并把 (level, 字节)
+  //   记入"待提交"队列,真正产生 vkCmdCopyBufferToImage + 布局转换的那一步
+  //   (UNDEFINED → TRANSFER_DST → SHADER_READ_ONLY)在 VulkanTexture 的**具体类**
+  //   方法 submit_pending() 里。可上层持有的是 ITexture*,接口上够不到 —— 于是
+  //   实测 submit_pending() 全仓**调用点 0**:所有 2D 纹理的 VkImage 恒停在
+  //   UNDEFINED,而写描述符时声明 SHADER_READ_ONLY_OPTIMAL。渲染时校验层抛
+  //   VUID-vkCmdDraw-None-09600(layout 是 UNDEFINED)。
+  //
+  //   ICubeMap 早就有对称的 flush(),所以立方体贴图那条路是通的 —— 缺口只在
+  //   2D 纹理。现在两边**同名同义**:upload 入队,flush 落地。
+  //
+  // 为什么不在 upload() 里自动提交(那样调用方根本不会忘记):
+  //   upload() 是"整级替换"语义,一个 mip 链要多次 upload。每次 upload 都自动
+  //   提交 = N 次 vkQueueSubmit + N 次 fence 等待,与 R1(除 teardown 外不排空)
+  //   相冲突,也丢掉了批量提交的意义。ICubeMap 的用户注释已经写明同样的取舍
+  //   ("这里不做自动 flush,避免每面一次提交"),2D 纹理与之保持一致。
+  //
+  // 语义:
+  //   - 幂等:没有待提交内容时返回 Ok。
+  //   - 提交后纹理处于 SHADER_READ_ONLY_OPTIMAL(可被采样/写进描述符)。
+  //   - **不调用就绑定到描述符 = 未定义布局**,这正是本接口要消灭的静默错误。
+  virtual Status flush() = 0;
+
   // 纹理 → CPU,行序自左上、逐像素 R,G,B,A(与 IRenderTarget 同口径)。
   // out 长度必须 >= width*height*4;深度格式或不可读回 → Unsupported(明确报错)。
   virtual Status readback_rgba8(std::uint8_t* out, std::size_t size_bytes) const = 0;

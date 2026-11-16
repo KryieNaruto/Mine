@@ -83,6 +83,9 @@ enum class CommandOp : std::uint8_t {
   // "要 CUBE_COMPATIBLE 采样器",而不是靠"猜这个句柄是不是立方体贴图"。
   // 同样追加在末尾,既有编号一个不动。
   BindSampledCube = 12,
+  // t26:把 IBuffer(Uniform 用途)绑成 uniform buffer(参数类常数,用户裁定 #3)。
+  // 同样追加在末尾,既有编号一个不动。
+  BindUniformBuffer = 13,
 };
 
 const char* command_op_name(CommandOp op);
@@ -169,6 +172,20 @@ class VulkanCommandList final : public ICommandList {
                                    u32 binding) override;
   device::Status bind_sampled_texture_at(const ResourceId& texture, const ResourceId& sampler,
                                          u32 binding) override;
+  // ------------------------------------------------------------ t26:uniform buffer 绑定
+  //
+  // 把 `buffer` 作为 uniform buffer 绑到该管线在 `binding` 号上**声明为
+  // DescriptorKind::UniformBuffer** 的槽位。
+  //
+  // 契约(与 bind_sampled_texture_at 同口径,只换了资源种类):
+  //   - 管线没声明该 binding / 声明的不是 UniformBuffer → InvalidArgument
+  //     (绑到采样器槽位上,描述符类型与 layout 不符 = VUID-...-descriptorType-00324,
+  //      而 vkCmdBindDescriptorSets 往往照样"成功",读出来是垃圾);
+  //   - 未 bind_pipeline / 不在 pass 内 → InvalidArgument;
+  //   - buffer 必须是 BufferUsage::Uniform 的句柄,否则 InvalidArgument;
+  //   - offset 必须是 minUniformBufferOffsetAlignment 的整数倍 → 交给后端在写入时校验;
+  //   - 计入 command_count()。
+  device::Status bind_uniform_buffer(const ResourceId& buffer, u32 binding) override;
   // 当前绑定管线的描述符槽位种类查询。管线没声明该 binding / 未绑管线 /
   // 非 VulkanPipeline 实现 → false(并把 *kind_out 置回默认值)。
   bool descriptor_slot_kind(u32 binding, DescriptorKind* kind_out) override;

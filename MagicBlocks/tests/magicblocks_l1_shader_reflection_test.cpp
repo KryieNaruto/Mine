@@ -206,8 +206,9 @@ bool name_ends_with(const char* actual, const char* bare_name) {
 // ============================ 第一层：表 ↔ CPU 结构体 ============================
 
 TEST(ShaderReflection, EntryCountMatchesShaderSourceCount) {
-  // 24 条 = 12 对 VS/FS。这个数字变了说明加了或漏了 shader，必须是有意的。
-  EXPECT_EQ(rfl::entry_count(), 24u);
+  // 26 条 = 13 对 VS/FS。这个数字变了说明加了或漏了 shader，必须是有意的。
+  // t26 加了 ubo_probe（一支只用于证明 UBO 通道的探针 shader），故 24 → 26。
+  EXPECT_EQ(rfl::entry_count(), 26u);
 }
 
 TEST(ShaderReflection, EveryEntryIsFindableByName) {
@@ -726,9 +727,21 @@ TEST(ShaderReflection, VertexStageTextureBindingIsNotMissed) {
   ASSERT_EQ(d.binding_count, 1u) << "顶点阶段也有 uStampTex，不能是零描述符";
   EXPECT_NAME_EQ(d.bindings[0].name, "uStampTex");
   EXPECT_EQ(d.bindings[0].binding, 0u);
-  // 0x01 = 顶点阶段。写成 0x10(片段) 就错了。
-  EXPECT_EQ(d.bindings[0].stage_flags, 0x01u)
-      << "uStampTex 在 .vert 里，stage 必须是顶点(0x1)而不是片段(0x10)";
+  // 0x11 = 顶点(0x01) + 片段(0x10)。
+  //
+  // 【t26 修正】原断言写的是 == 0x01，注释说"写成 0x10(片段) 就错了"。
+  // 那个判据只对了前半句：binding 0 在**两个阶段**里都声明了
+  // （l3_scene_textured.vert:46 与 l3_scene_textured.frag:26 都是
+  //   layout(set=0,binding=0) uniform sampler2D uStampTex），
+  // 所以 stageFlags 必须是 0x11。旧值 0x01 是错的 —— 它之所以能绿，
+  // 是因为生成器当时**按单条目**写 stageFlags，从不跨阶段合并；
+  // 而 Vulkan 要求 stageFlags 覆盖所有会读这个描述符的阶段，
+  // 少写就是 VUID-VkGraphicsPipelineCreateInfo-layout-07988（校验层报，
+  // vkCreateGraphicsPipelines 却照样返回成功）—— t26 加 UBO 时正是被这条撞上。
+  // 顶点阶段确实有采样这件事仍然由上面的 binding_count==1 守住。
+  EXPECT_EQ(d.bindings[0].stage_flags, 0x11u)
+      << "uStampTex 在 .vert 和 .frag 里都声明了，stage 必须是顶点+片段(0x11)；"
+         "只写 0x01 会漏掉片段阶段，触发 07988";
 }
 
 TEST(ShaderReflection, UiOverlayHasStorageBufferBinding) {
@@ -1005,8 +1018,13 @@ TEST(ShaderReflection, EveryEmbeddedShaderSymbolIsActuallyEmbedded) {
        sizeof(magicblocks::shaders::kUiOverlayFS)},
       {"kUiOverlayVS", magicblocks::shaders::kUiOverlayVS,
        sizeof(magicblocks::shaders::kUiOverlayVS)},
+      // t26:UBO 通道的探针 shader（ubo_probe.vert / .frag）。
+      {"kUboProbeFS", magicblocks::shaders::kUboProbeFS,
+       sizeof(magicblocks::shaders::kUboProbeFS)},
+      {"kUboProbeVS", magicblocks::shaders::kUboProbeVS,
+       sizeof(magicblocks::shaders::kUboProbeVS)},
   };
-  ASSERT_EQ(sizeof(embedded) / sizeof(embedded[0]), 24u) << "内嵌 shader 应当是 24 个";
+  ASSERT_EQ(sizeof(embedded) / sizeof(embedded[0]), 26u) << "内嵌 shader 应当是 26 个";
 
   // 表里每条 entry 的 symbol 都必须在这张内嵌表里找得到 —— 找不到就是漂移。
   for (std::uint32_t i = 0; i < rfl::entry_count(); ++i) {

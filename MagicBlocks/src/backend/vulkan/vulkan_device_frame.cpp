@@ -735,6 +735,47 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         }
         break;
       }
+      case CommandOp::BindUniformBuffer: {
+        // t26:参数类常数(uniform buffer)绑定的回放。
+        //
+        // 与 BindSampledTexture/Cube 的区别:那两条的描述符写入**在录制期**就走完了
+        // (record_sampled_binding 里直接 vkUpdateDescriptorSets),回放只负责
+        // vkCmdBindDescriptorSets。UBO 同理 —— 录制期 write_uniform_buffer 已写入,
+        // 回放这里只绑 set。
+        //
+        // 单独列一条而不是落进 default:default 是硬失败,不列就一定会炸;
+        // 列出来同时说明"这条 op 是被有意支持的"。
+        if (!in_pass) {
+          s = fail_cmd(idx, "bind_uniform_buffer", ": 不在 pass 内");
+          break;
+        }
+        VulkanPipeline* pipe = pipeline_before(idx);
+        if (pipe == nullptr || !pipe->has_vk_pipeline()) {
+          s = fail_cmd(idx, "bind_uniform_buffer", ": 此前没有绑定本设备的 VulkanPipeline");
+          break;
+        }
+        if (!pipe->has_descriptor_set()) {
+          s = fail_cmd(idx, "bind_uniform_buffer",
+                       ": 该管线没有描述符集(descriptorSlots 为空?),无法重放绑定");
+          break;
+        }
+        // t15:绑**本帧那一份** —— 录制期写入的也是这一份(两边同源规则)。
+        const VkDescriptorSet uds = pipe->descriptor_set_for_slot(ring_slot);
+        if (uds == VK_NULL_HANDLE) {
+          s = fail_cmd(idx, "bind_uniform_buffer",
+                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                           " 对应的描述符集为空(管线只建了 " +
+                           std::to_string(pipe->descriptor_ring_slots()) + " 份)");
+          break;
+        }
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
+                                1, &uds, 0, nullptr);
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+            desc_slots_bound.end()) {
+          desc_slots_bound.push_back(ring_slot);
+        }
+        break;
+      }
       default: {
         // D8:未知 op **硬失败**,绝不静默跳过。
         //

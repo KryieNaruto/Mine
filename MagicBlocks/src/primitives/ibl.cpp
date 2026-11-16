@@ -770,6 +770,15 @@ Result<std::unique_ptr<res::ITexture>> upload_ibl_texture(device::IRenderDevice&
   std::unique_ptr<res::ITexture> out = tr.take();
   Status us = out->upload(tex.pixels.data(), tex.pixels.size(), 0);
   if (!us.ok()) return us;
+  // ★ 必须 flush:upload() 只是把像素写进 CPU 映射并入队,不产生 GPU 侧的
+  //   vkCmdCopyBufferToImage,也不做 UNDEFINED → SHADER_READ_ONLY 的布局转换。
+  //   以前这里直接 return,于是 BRDF LUT 的 VkImage 永远停在 UNDEFINED,而
+  //   scene_renderer 把它绑进描述符时声明的是 SHADER_READ_ONLY_OPTIMAL ——
+  //   渲染时校验层抛 VUID-vkCmdDraw-None-09600。
+  //   上面 upload_ibl_cube() 一直在做 map->flush(),2D 纹理这条缺了同样的调用,
+  //   现在两条通路**结构上对称**。
+  Status fs = out->flush();
+  if (!fs.ok()) return fs;
   return std::unique_ptr<res::ITexture>(std::move(out));
 }
 
