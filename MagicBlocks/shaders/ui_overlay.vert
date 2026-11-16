@@ -21,8 +21,10 @@ layout(std430, binding = 0) readonly buffer UiInstances {
   vec4 kInstances[];  // 每实例 2 个 vec4:rect,color
 };
 
-// 屏幕尺寸(像素),由 push constant 传入(避免 UBO 与描述符更新)
-layout(push_constant) uniform UiPush {
+// t31 B：参数类常量禁止 push constant（用户裁定 #3），块改走 UBO。
+// binding 1：避开 binding 0 的实例 SSBO。块 8B，std140 下单个 vec2 成员
+// 不强制对齐到 16，与 push 版逐字节相同。
+layout(std140, binding = 1) uniform UiPush {
   vec2 viewport;
 } pc;
 

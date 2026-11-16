@@ -34,7 +34,7 @@ struct cubeVSPush {
     float4x4 view_proj;
     float4x4 world;
 };
-[[vk::push_constant]] ConstantBuffer<cubeVSPush> cubeVSpc;
+[[vk::binding(0, 0)]] ConstantBuffer<cubeVSPush> cubeVSpc;
 
 // ---- 入口：GLSL 的 main() → Slang 的 [shader("vertex")] cubeVS（源 cube.vert）
 [shader("vertex")]
@@ -108,7 +108,7 @@ struct solidVSMBVertexOutput {
 struct solidVSPushConstants {
     float4x4 view_proj;
 };
-[[vk::push_constant]] ConstantBuffer<solidVSPushConstants> solidVSpc;
+[[vk::binding(0, 0)]] ConstantBuffer<solidVSPushConstants> solidVSpc;
 
 // ---- 入口：GLSL 的 main() → Slang 的 [shader("vertex")] solidVS（源 solid.vert）
 [shader("vertex")]

@@ -33,8 +33,9 @@ layout(location = 4) flat out float vRoughness;
 layout(location = 5) flat out float vMetallic;
 layout(location = 6) out vec3 vEmissive;
 
-// R4 描述符策略：push constant 优先。128B 上限里只放两个矩阵（正好用满）。
-layout(push_constant) uniform PushConstants {
+// R4 描述符策略：t31 起参数类常量走 UBO（用户裁定 #3 禁止参数类放 push constant）。
+// 本块 128B，std140 与 push 版逐字节相同（{mat4,mat4} 在两种规则下一致）。
+layout(std140, binding = 0) uniform PushConstants {
   mat4 view_proj;   // 相机视图投影（已含 Y 翻转，见 ICamera）
   mat4 normal_matrix;  // 法线矩阵（model 的逆转置）
 } pc;

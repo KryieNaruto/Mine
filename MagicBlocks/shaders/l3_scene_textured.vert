@@ -45,8 +45,9 @@ layout(location = 6) out vec3 vEmissive;
 // 固定约定：binding 0 = 颜色+深度双通道贴图。
 layout(set = 0, binding = 0) uniform sampler2D uStampTex;
 
-// R4 描述符策略不变：push constant 只放矩阵，材质/位移幅度走实例属性。
-layout(push_constant) uniform PushConstants {
+// R4 描述符策略：t31 起参数类常量走 UBO（用户裁定 #3 禁止参数类放 push constant）。
+// binding 1：避开 binding 0 的采样贴图。块 128B，与 push 版逐字节相同。
+layout(std140, binding = 1) uniform PushConstants {
   mat4 view_proj;      // 相机视图投影（已含 Y 翻转，见 ICamera）
   mat4 normal_matrix;  // 法线矩阵（model 的逆转置）
 } pc;

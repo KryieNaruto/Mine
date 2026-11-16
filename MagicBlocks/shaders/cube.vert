@@ -17,7 +17,11 @@ layout(location = 2) in vec3 inColor;
 layout(location = 0) out vec3 vColor;
 layout(location = 1) out vec3 vNormal;
 
-layout(push_constant) uniform Push {
+// t31 B：参数类常量禁止 push constant（用户裁定 #3），块改走 UBO。
+// 布局口径必须是 std140 —— 转换器对它强校验（mb_glsl2slang.cpp:924）。
+// 块大小 128B 与 push 版逐字节相同（std140 与 std430 在 {mat4,mat4} 上一致），
+// 所以 C++ 侧 PushConstants 一字不改。
+layout(std140, binding = 0) uniform Push {
   mat4 view_proj;
   mat4 world;
 } pc;

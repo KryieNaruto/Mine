@@ -29,7 +29,10 @@ layout(location = 1) in vec4 inColor;      // RGBA8 归一化
 
 layout(location = 0) out vec4 vColor;
 
-layout(push_constant) uniform PushConstants {
+// t31 B：参数类常量禁止 push constant（用户裁定 #3），块改走 UBO。
+// 块 16B，std140 下 {vec2,vec2} 的第二个成员落在 offset 8（单个 vec2 成员
+// 不强制对齐到 16），与 push 版逐字节相同。
+layout(std140, binding = 0) uniform PushConstants {
   vec2 viewport_size;   // 像素宽高
   vec2 pad;
 } pc;

@@ -18,8 +18,9 @@ layout(location = 0) out vec4 outColor;
 // set 0 / binding 0:立方体贴图(P0 采样纹理通路,slot 0)。
 layout(set = 0, binding = 0) uniform samplerCube uSkyCube;
 
-// push constant:逆图投影(裁到面的 4x4 矩阵块,列主序)
-layout(push_constant) uniform PushConstants {
+// t31 B：参数类常量禁止 push constant（用户裁定 #3），块改走 UBO。
+// binding 1：避开 binding 0 的立方体贴图。块 64B，std140 与 push 版逐字节相同。
+layout(std140, binding = 1) uniform PushConstants {
   mat4 inv_proj_rot;  // 逆投影 × 视图旋转的逆(不含平移)
 } pc;
 

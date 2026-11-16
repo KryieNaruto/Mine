@@ -101,7 +101,13 @@ layout(set = 0, binding = 6) uniform sampler2D   uBrdfLut;
 //   可调参数（set_env_intensity，0..4 钳位），但在此之前**没有任何消费者** ——
 //   值是存进去了、getter 也读得到、测试也绿，画面却一动不动。把硬编码换成
 //   从 push constant 读，这个 API 才算真的接通。
-layout(push_constant) uniform PushConstants {
+// t31 B：参数类常量禁止 push constant（用户裁定 #3），块改走 UBO。
+//
+// binding 7：本 FS 已占 0..6（IBL 六张立方体 + BRDF LUT，见上），只剩 7。
+// VS 的**同名同形**块必须落在别的 binding（VS 用 0）—— descriptor set
+// layout 是管线级的，两阶段共用一份 set，同 binding 会被两份块抢走。
+// 块 112B，std140 与 push 版逐字节相同。
+layout(std140, binding = 7) uniform PushConstants {
   mat4 view_proj;
   vec4 viewport;   // xy = 像素宽高, zw 保留
   vec4 misc;       // xyz = 相机世界坐标, w = 曝光（1.0 = 不改）

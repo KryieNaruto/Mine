@@ -25,7 +25,7 @@ struct uiOverlayVSMBVertexOutput {
 struct uiOverlayVSUiPush {
     float2 viewport;
 };
-[[vk::push_constant]] ConstantBuffer<uiOverlayVSUiPush> uiOverlayVSpc;
+[[vk::binding(1, 0)]] ConstantBuffer<uiOverlayVSUiPush> uiOverlayVSpc;
 
 // GLSL: layout(std430, binding=0) readonly buffer { vec4 kInstances[]; }
 [[vk::binding(0, 0)]] StructuredBuffer<float4> uiOverlayVSkInstances;
@@ -76,7 +76,7 @@ struct overlay2dVSMBVertexOutput {
 struct overlay2dVSOverlayPush {
     float2 viewport_size;
 };
-[[vk::push_constant]] ConstantBuffer<overlay2dVSOverlayPush> overlay2dVSpc;
+[[vk::binding(0, 0)]] ConstantBuffer<overlay2dVSOverlayPush> overlay2dVSpc;
 
 // ---- 入口：GLSL 的 main() → Slang 的 [shader("vertex")] overlay2dVS（源 overlay2d.vert）
 [shader("vertex")]
@@ -118,7 +118,7 @@ struct strokeRibbonVSPushConstants {
     float2 viewport_size;
     float2 pad;
 };
-[[vk::push_constant]] ConstantBuffer<strokeRibbonVSPushConstants> strokeRibbonVSpc;
+[[vk::binding(0, 0)]] ConstantBuffer<strokeRibbonVSPushConstants> strokeRibbonVSpc;
 
 // ---- 入口：GLSL 的 main() → Slang 的 [shader("vertex")] strokeRibbonVS（源 stroke_ribbon.vert）
 [shader("vertex")]

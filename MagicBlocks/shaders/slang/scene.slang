@@ -20,6 +20,23 @@ float3x3 MBMat3From(float4x4 m) {
 }
 
 
+struct l3SceneVSMBVertexStream {
+    [[vk::location(0)]] float3 inPosition;
+    [[vk::location(1)]] float3 inNormal;
+    [[vk::location(2)]] float4 inColor;
+    [[vk::location(3)]] float2 inUv;
+};
+
+struct l3SceneVSMBInstanceStream {
+    [[vk::location(4)]] float4 inModel0;
+    [[vk::location(5)]] float4 inModel1;
+    [[vk::location(6)]] float4 inModel2;
+    [[vk::location(7)]] float4 inModel3;
+    [[vk::location(8)]] float4 inBaseColor;
+    [[vk::location(9)]] float4 inMaterial;
+    [[vk::location(10)]] float4 inMaterial2;
+};
+
 struct l3SceneVSMBVertexOutput {
     float4 position : SV_Position;
     [[vk::location(0)]] float3 vNormal;
@@ -35,11 +52,11 @@ struct l3SceneVSPushConstants {
     float4x4 view_proj;
     float4x4 normal_matrix;
 };
-[[vk::push_constant]] ConstantBuffer<l3SceneVSPushConstants> l3SceneVSpc;
+[[vk::binding(0, 0)]] ConstantBuffer<l3SceneVSPushConstants> l3SceneVSpc;
 
 // ---- 入口：GLSL 的 main() → Slang 的 [shader("vertex")] l3SceneVS（源 l3_scene.vert）
 [shader("vertex")]
-l3SceneVSMBVertexOutput l3SceneVS(MeshVert v, InstAttr i) {
+l3SceneVSMBVertexOutput l3SceneVS(l3SceneVSMBVertexStream v, l3SceneVSMBInstanceStream i) {
     l3SceneVSMBVertexOutput output;
     float4x4 model = float4x4(i.inModel0, i.inModel1, i.inModel2, i.inModel3);
     float4 world = mul(float4(v.inPosition, 1.0), model);
@@ -92,6 +109,23 @@ l3SceneFSMBFragmentOutput l3SceneFS(l3SceneFSMBFragmentInput input) {
     return output;
 }
 
+struct l3SceneTexturedVSMBVertexStream {
+    [[vk::location(0)]] float3 inPosition;
+    [[vk::location(1)]] float3 inNormal;
+    [[vk::location(2)]] float4 inColor;
+    [[vk::location(3)]] float2 inUv;
+};
+
+struct l3SceneTexturedVSMBInstanceStream {
+    [[vk::location(4)]] float4 inModel0;
+    [[vk::location(5)]] float4 inModel1;
+    [[vk::location(6)]] float4 inModel2;
+    [[vk::location(7)]] float4 inModel3;
+    [[vk::location(8)]] float4 inBaseColor;
+    [[vk::location(9)]] float4 inMaterial;
+    [[vk::location(10)]] float4 inMaterial2;
+};
+
 struct l3SceneTexturedVSMBVertexOutput {
     float4 position : SV_Position;
     [[vk::location(0)]] float3 vNormal;
@@ -107,13 +141,13 @@ struct l3SceneTexturedVSPushConstants {
     float4x4 view_proj;
     float4x4 normal_matrix;
 };
-[[vk::push_constant]] ConstantBuffer<l3SceneTexturedVSPushConstants> l3SceneTexturedVSpc;
+[[vk::binding(1, 0)]] ConstantBuffer<l3SceneTexturedVSPushConstants> l3SceneTexturedVSpc;
 
 [[vk::binding(0, 0)]] Sampler2D l3SceneTexturedVSuStampTex;
 
 // ---- 入口：GLSL 的 main() → Slang 的 [shader("vertex")] l3SceneTexturedVS（源 l3_scene_textured.vert）
 [shader("vertex")]
-l3SceneTexturedVSMBVertexOutput l3SceneTexturedVS(MeshVert v, InstAttr i) {
+l3SceneTexturedVSMBVertexOutput l3SceneTexturedVS(l3SceneTexturedVSMBVertexStream v, l3SceneTexturedVSMBInstanceStream i) {
     l3SceneTexturedVSMBVertexOutput output;
     float4x4 model = float4x4(i.inModel0, i.inModel1, i.inModel2, i.inModel3);
     float relief = l3SceneTexturedVSuStampTex.SampleLevel(v.inUv, 0.0).g * max(i.inMaterial2.y, 0.0);

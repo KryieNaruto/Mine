@@ -17,8 +17,9 @@ layout(location = 1) in vec4 inColor;     // RGBA8 归一化
 
 layout(location = 0) out vec4 vColor;
 
-// push constant：只有视口尺寸（8 字节，远低于 128 上限）
-layout(push_constant) uniform OverlayPush {
+// t31 B：参数类常量禁止 push constant（用户裁定 #3），块改走 UBO。
+// 块 8B，std140 下单个 vec2 成员不强制对齐到 16，与 push 版逐字节相同。
+layout(std140, binding = 0) uniform OverlayPush {
   vec2 viewport_size;
 } pc;
 

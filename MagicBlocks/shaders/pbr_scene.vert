@@ -60,7 +60,13 @@ layout(location = 9) flat out vec4 vBaseColor;
 // VkPipelineLayout 下共用一条 VkPushConstantRange，两阶段的结构体尺寸
 // 不一致会让 vkCmdPushConstants 的范围对不上（范围取两者并集，VS 端
 // 结构体偏小只会让验证层在写 lighting 时报越界）。
-layout(push_constant) uniform PushConstants {
+// t31 B：参数类常量禁止 push constant（用户裁定 #3），块改走 UBO。
+//
+// binding 0：VS 自己没有别的描述符，但**必须与 FS 用不同的 binding** ——
+// descriptor set layout 是管线级的，两阶段共用同一份 set。FS 已占 0..6
+// （IBL 六张立方体 + BRDF LUT），所以 FS 的块落 7，VS 的落 0。
+// 块 112B，std140 与 push 版逐字节相同（末成员是 vec4，尾部已对齐）。
+layout(std140, binding = 0) uniform PushConstants {
   mat4 view_proj;   // 相机视图投影（已含 Y 翻转，见 ICamera）
   vec4 viewport;    // xy = 像素宽高，zw 保留
   vec4 misc;        // xyz = 相机世界坐标，w = 曝光（VS 不用，但块必须与 FS 逐字段一致）

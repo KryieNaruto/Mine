@@ -162,22 +162,19 @@ inline constexpr VertexStream kL3SceneVSStreams[] = {
     {0, 48, false, kL3SceneVSStream0Attributes, 4},
     {1, 112, true, kL3SceneVSStream1Attributes, 7},
 };
-// 描述符：无
-// push constant：128 字节，stageFlags=0x1
-//   +0 view_proj : float4x4（64 字节）
-//   +64 normal_matrix : float4x4（64 字节）
-inline constexpr PushConstantField kL3SceneVSPushFields[] = {
-    {"view_proj", 0, 64},
-    {"normal_matrix", 64, 64},
+//   set=0 binding=0 l3SceneVSpc UNIFORM_BUFFER count=1 stageFlags=0x11
+inline constexpr DescriptorBinding kL3SceneVSBindings[] = {
+    {"l3SceneVSpc", 0, 0, 6, 1, 17, false, 128},
 };
+// push constant：无
 inline constexpr Entry kL3SceneVS{
     "scene", "kL3SceneVS", "l3SceneVS", "vertex",
     ::magicblocks::shaders::kL3SceneVS,
     sizeof(::magicblocks::shaders::kL3SceneVS) / sizeof(std::uint32_t),
     kL3SceneVSStreams, 2,
+    kL3SceneVSBindings, 1,
+    0, 0,
     nullptr, 0,
-    128, 1,
-    kL3SceneVSPushFields, 2,
 };
 
 // ===== scene（fragment）
@@ -216,25 +213,21 @@ inline constexpr VertexStream kL3SceneTexturedVSStreams[] = {
     {0, 48, false, kL3SceneTexturedVSStream0Attributes, 4},
     {1, 112, true, kL3SceneTexturedVSStream1Attributes, 7},
 };
+//   set=0 binding=1 l3SceneTexturedVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 //   set=0 binding=0 l3SceneTexturedVSuStampTex COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
 inline constexpr DescriptorBinding kL3SceneTexturedVSBindings[] = {
+    {"l3SceneTexturedVSpc", 0, 1, 6, 1, 1, false, 128},
     {"l3SceneTexturedVSuStampTex", 0, 0, 1, 1, 17, false, 0},
 };
-// push constant：128 字节，stageFlags=0x1
-//   +0 view_proj : float4x4（64 字节）
-//   +64 normal_matrix : float4x4（64 字节）
-inline constexpr PushConstantField kL3SceneTexturedVSPushFields[] = {
-    {"view_proj", 0, 64},
-    {"normal_matrix", 64, 64},
-};
+// push constant：无
 inline constexpr Entry kL3SceneTexturedVS{
     "scene", "kL3SceneTexturedVS", "l3SceneTexturedVS", "vertex",
     ::magicblocks::shaders::kL3SceneTexturedVS,
     sizeof(::magicblocks::shaders::kL3SceneTexturedVS) / sizeof(std::uint32_t),
     kL3SceneTexturedVSStreams, 2,
-    kL3SceneTexturedVSBindings, 1,
-    128, 1,
-    kL3SceneTexturedVSPushFields, 2,
+    kL3SceneTexturedVSBindings, 2,
+    0, 0,
+    nullptr, 0,
 };
 
 // ===== scene（fragment）
@@ -276,57 +269,42 @@ inline constexpr VertexStream kPbrSceneVSStreams[] = {
     {0, 48, false, kPbrSceneVSStream0Attributes, 4},
     {1, 112, true, kPbrSceneVSStream1Attributes, 7},
 };
-// 描述符：无
-// push constant：112 字节，stageFlags=0x1
-//   +0 view_proj : float4x4（64 字节）
-//   +64 viewport : float4（16 字节）
-//   +80 misc : float4（16 字节）
-//   +96 lighting : float4（16 字节）
-inline constexpr PushConstantField kPbrSceneVSPushFields[] = {
-    {"view_proj", 0, 64},
-    {"viewport", 64, 16},
-    {"misc", 80, 16},
-    {"lighting", 96, 16},
+//   set=0 binding=0 pbrSceneVSpc UNIFORM_BUFFER count=1 stageFlags=0x11
+inline constexpr DescriptorBinding kPbrSceneVSBindings[] = {
+    {"pbrSceneVSpc", 0, 0, 6, 1, 17, false, 112},
 };
+// push constant：无
 inline constexpr Entry kPbrSceneVS{
     "pbr", "kPbrSceneVS", "pbrSceneVS", "vertex",
     ::magicblocks::shaders::kPbrSceneVS,
     sizeof(::magicblocks::shaders::kPbrSceneVS) / sizeof(std::uint32_t),
     kPbrSceneVSStreams, 2,
+    kPbrSceneVSBindings, 1,
+    0, 0,
     nullptr, 0,
-    112, 1,
-    kPbrSceneVSPushFields, 4,
 };
 
 // ===== pbr（fragment）
 // 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
-//   set=0 binding=0 pbrSceneFSuIrradiance COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+//   set=0 binding=7 pbrSceneFSpc UNIFORM_BUFFER count=1 stageFlags=0x10
+//   set=0 binding=0 pbrSceneFSuIrradiance COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
 //   set=0 binding=1 pbrSceneFSuPrefiltered COMBINED_IMAGE_SAMPLER count=5 stageFlags=0x10
 //   set=0 binding=6 pbrSceneFSuBrdfLut COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
 inline constexpr DescriptorBinding kPbrSceneFSBindings[] = {
-    {"pbrSceneFSuIrradiance", 0, 0, 1, 1, 16, true, 0},
+    {"pbrSceneFSpc", 0, 7, 6, 1, 16, false, 112},
+    {"pbrSceneFSuIrradiance", 0, 0, 1, 1, 17, true, 0},
     {"pbrSceneFSuPrefiltered", 0, 1, 1, 5, 16, true, 0},
     {"pbrSceneFSuBrdfLut", 0, 6, 1, 1, 16, false, 0},
 };
-// push constant：112 字节，stageFlags=0x10
-//   +0 view_proj : float4x4（64 字节）
-//   +64 viewport : float4（16 字节）
-//   +80 misc : float4（16 字节）
-//   +96 lighting : float4（16 字节）
-inline constexpr PushConstantField kPbrSceneFSPushFields[] = {
-    {"view_proj", 0, 64},
-    {"viewport", 64, 16},
-    {"misc", 80, 16},
-    {"lighting", 96, 16},
-};
+// push constant：无
 inline constexpr Entry kPbrSceneFS{
     "pbr", "kPbrSceneFS", "pbrSceneFS", "fragment",
     ::magicblocks::shaders::kPbrSceneFS,
     sizeof(::magicblocks::shaders::kPbrSceneFS) / sizeof(std::uint32_t),
     nullptr, 0,
-    kPbrSceneFSBindings, 3,
-    112, 16,
-    kPbrSceneFSPushFields, 4,
+    kPbrSceneFSBindings, 4,
+    0, 0,
+    nullptr, 0,
 };
 
 // ===== sky（vertex）
@@ -351,23 +329,21 @@ inline constexpr Entry kSkyVS{
 
 // ===== sky（fragment）
 // 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
+//   set=0 binding=1 skyFSpc UNIFORM_BUFFER count=1 stageFlags=0x10
 //   set=0 binding=0 skyFSuSkyCube COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
 inline constexpr DescriptorBinding kSkyFSBindings[] = {
+    {"skyFSpc", 0, 1, 6, 1, 16, false, 64},
     {"skyFSuSkyCube", 0, 0, 1, 1, 16, true, 0},
 };
-// push constant：64 字节，stageFlags=0x10
-//   +0 inv_proj_rot : float4x4（64 字节）
-inline constexpr PushConstantField kSkyFSPushFields[] = {
-    {"inv_proj_rot", 0, 64},
-};
+// push constant：无
 inline constexpr Entry kSkyFS{
     "sky", "kSkyFS", "skyFS", "fragment",
     ::magicblocks::shaders::kSkyFS,
     sizeof(::magicblocks::shaders::kSkyFS) / sizeof(std::uint32_t),
     nullptr, 0,
-    kSkyFSBindings, 1,
-    64, 16,
-    kSkyFSPushFields, 1,
+    kSkyFSBindings, 2,
+    0, 0,
+    nullptr, 0,
 };
 
 // ===== overlay（vertex）
@@ -379,23 +355,21 @@ inline constexpr VertexAttribute kUiOverlayVSStream0Attributes[] = {
 inline constexpr VertexStream kUiOverlayVSStreams[] = {
     {0, 8, false, kUiOverlayVSStream0Attributes, 2},
 };
+//   set=0 binding=1 uiOverlayVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 //   set=0 binding=0 uiOverlayVSkInstances STORAGE_BUFFER count=1 stageFlags=0x1
 inline constexpr DescriptorBinding kUiOverlayVSBindings[] = {
+    {"uiOverlayVSpc", 0, 1, 6, 1, 1, false, 16},
     {"uiOverlayVSkInstances", 0, 0, 7, 1, 1, false, 0},
 };
-// push constant：8 字节，stageFlags=0x1
-//   +0 viewport : float2（8 字节）
-inline constexpr PushConstantField kUiOverlayVSPushFields[] = {
-    {"viewport", 0, 8},
-};
+// push constant：无
 inline constexpr Entry kUiOverlayVS{
     "overlay", "kUiOverlayVS", "uiOverlayVS", "vertex",
     ::magicblocks::shaders::kUiOverlayVS,
     sizeof(::magicblocks::shaders::kUiOverlayVS) / sizeof(std::uint32_t),
     kUiOverlayVSStreams, 1,
-    kUiOverlayVSBindings, 1,
-    8, 1,
-    kUiOverlayVSPushFields, 1,
+    kUiOverlayVSBindings, 2,
+    0, 0,
+    nullptr, 0,
 };
 
 // ===== overlay（fragment）
@@ -421,20 +395,19 @@ inline constexpr VertexAttribute kOverlay2dVSStream0Attributes[] = {
 inline constexpr VertexStream kOverlay2dVSStreams[] = {
     {0, 24, false, kOverlay2dVSStream0Attributes, 2},
 };
-// 描述符：无
-// push constant：8 字节，stageFlags=0x1
-//   +0 viewport_size : float2（8 字节）
-inline constexpr PushConstantField kOverlay2dVSPushFields[] = {
-    {"viewport_size", 0, 8},
+//   set=0 binding=0 overlay2dVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
+inline constexpr DescriptorBinding kOverlay2dVSBindings[] = {
+    {"overlay2dVSpc", 0, 0, 6, 1, 1, false, 16},
 };
+// push constant：无
 inline constexpr Entry kOverlay2dVS{
     "overlay", "kOverlay2dVS", "overlay2dVS", "vertex",
     ::magicblocks::shaders::kOverlay2dVS,
     sizeof(::magicblocks::shaders::kOverlay2dVS) / sizeof(std::uint32_t),
     kOverlay2dVSStreams, 1,
+    kOverlay2dVSBindings, 1,
+    0, 0,
     nullptr, 0,
-    8, 1,
-    kOverlay2dVSPushFields, 1,
 };
 
 // ===== overlay（fragment）
@@ -460,22 +433,19 @@ inline constexpr VertexAttribute kStrokeRibbonVSStream0Attributes[] = {
 inline constexpr VertexStream kStrokeRibbonVSStreams[] = {
     {0, 32, false, kStrokeRibbonVSStream0Attributes, 2},
 };
-// 描述符：无
-// push constant：16 字节，stageFlags=0x1
-//   +0 viewport_size : float2（8 字节）
-//   +8 pad : float2（8 字节）
-inline constexpr PushConstantField kStrokeRibbonVSPushFields[] = {
-    {"viewport_size", 0, 8},
-    {"pad", 8, 8},
+//   set=0 binding=0 strokeRibbonVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
+inline constexpr DescriptorBinding kStrokeRibbonVSBindings[] = {
+    {"strokeRibbonVSpc", 0, 0, 6, 1, 1, false, 16},
 };
+// push constant：无
 inline constexpr Entry kStrokeRibbonVS{
     "overlay", "kStrokeRibbonVS", "strokeRibbonVS", "vertex",
     ::magicblocks::shaders::kStrokeRibbonVS,
     sizeof(::magicblocks::shaders::kStrokeRibbonVS) / sizeof(std::uint32_t),
     kStrokeRibbonVSStreams, 1,
+    kStrokeRibbonVSBindings, 1,
+    0, 0,
     nullptr, 0,
-    16, 1,
-    kStrokeRibbonVSPushFields, 2,
 };
 
 // ===== overlay（fragment）
@@ -572,22 +542,19 @@ inline constexpr VertexAttribute kCubeVSStream0Attributes[] = {
 inline constexpr VertexStream kCubeVSStreams[] = {
     {0, 36, false, kCubeVSStream0Attributes, 3},
 };
-// 描述符：无
-// push constant：128 字节，stageFlags=0x1
-//   +0 view_proj : float4x4（64 字节）
-//   +64 world : float4x4（64 字节）
-inline constexpr PushConstantField kCubeVSPushFields[] = {
-    {"view_proj", 0, 64},
-    {"world", 64, 64},
+//   set=0 binding=0 cubeVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
+inline constexpr DescriptorBinding kCubeVSBindings[] = {
+    {"cubeVSpc", 0, 0, 6, 1, 1, false, 128},
 };
+// push constant：无
 inline constexpr Entry kCubeVS{
     "debug", "kCubeVS", "cubeVS", "vertex",
     ::magicblocks::shaders::kCubeVS,
     sizeof(::magicblocks::shaders::kCubeVS) / sizeof(std::uint32_t),
     kCubeVSStreams, 1,
+    kCubeVSBindings, 1,
+    0, 0,
     nullptr, 0,
-    128, 1,
-    kCubeVSPushFields, 2,
 };
 
 // ===== debug（fragment）
@@ -647,20 +614,19 @@ inline constexpr VertexAttribute kSolidVSStream0Attributes[] = {
 inline constexpr VertexStream kSolidVSStreams[] = {
     {0, 28, false, kSolidVSStream0Attributes, 2},
 };
-// 描述符：无
-// push constant：64 字节，stageFlags=0x1
-//   +0 view_proj : float4x4（64 字节）
-inline constexpr PushConstantField kSolidVSPushFields[] = {
-    {"view_proj", 0, 64},
+//   set=0 binding=0 solidVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
+inline constexpr DescriptorBinding kSolidVSBindings[] = {
+    {"solidVSpc", 0, 0, 6, 1, 1, false, 64},
 };
+// push constant：无
 inline constexpr Entry kSolidVS{
     "debug", "kSolidVS", "solidVS", "vertex",
     ::magicblocks::shaders::kSolidVS,
     sizeof(::magicblocks::shaders::kSolidVS) / sizeof(std::uint32_t),
     kSolidVSStreams, 1,
+    kSolidVSBindings, 1,
+    0, 0,
     nullptr, 0,
-    64, 1,
-    kSolidVSPushFields, 1,
 };
 
 // ===== debug（fragment）

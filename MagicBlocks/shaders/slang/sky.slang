@@ -42,7 +42,7 @@ struct skyFSMBFragmentOutput {
 struct skyFSPushConstants {
     float4x4 inv_proj_rot;
 };
-[[vk::push_constant]] ConstantBuffer<skyFSPushConstants> skyFSpc;
+[[vk::binding(1, 0)]] ConstantBuffer<skyFSPushConstants> skyFSpc;
 
 [[vk::binding(0, 0)]] SamplerCube skyFSuSkyCube;
 

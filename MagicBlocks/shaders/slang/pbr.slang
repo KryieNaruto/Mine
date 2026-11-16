@@ -14,6 +14,23 @@
 #include "common/types.slang"
 
 
+struct pbrSceneVSMBVertexStream {
+    [[vk::location(0)]] float3 inPosition;
+    [[vk::location(1)]] float3 inNormal;
+    [[vk::location(2)]] float4 inColor;
+    [[vk::location(3)]] float2 inUv;
+};
+
+struct pbrSceneVSMBInstanceStream {
+    [[vk::location(4)]] float4 inModel0;
+    [[vk::location(5)]] float4 inModel1;
+    [[vk::location(6)]] float4 inModel2;
+    [[vk::location(7)]] float4 inModel3;
+    [[vk::location(8)]] float4 inBaseColor;
+    [[vk::location(9)]] float4 inMaterial;
+    [[vk::location(10)]] float4 inMaterial2;
+};
+
 struct pbrSceneVSMBVertexOutput {
     float4 position : SV_Position;
     [[vk::location(0)]] float3 vNormal;
@@ -34,7 +51,7 @@ struct pbrSceneVSPushConstants {
     float4 misc;
     float4 lighting;
 };
-[[vk::push_constant]] ConstantBuffer<pbrSceneVSPushConstants> pbrSceneVSpc;
+[[vk::binding(0, 0)]] ConstantBuffer<pbrSceneVSPushConstants> pbrSceneVSpc;
 
 float3 orthonormal_tangent(float3 n) {
     float3 a = abs(n);
@@ -59,7 +76,7 @@ float3 orthonormal_tangent(float3 n) {
 
 // ---- 入口：GLSL 的 main() → Slang 的 [shader("vertex")] pbrSceneVS（源 pbr_scene.vert）
 [shader("vertex")]
-pbrSceneVSMBVertexOutput pbrSceneVS(MeshVert v, InstAttr i) {
+pbrSceneVSMBVertexOutput pbrSceneVS(pbrSceneVSMBVertexStream v, pbrSceneVSMBInstanceStream i) {
     pbrSceneVSMBVertexOutput output;
     float4x4 model = float4x4(i.inModel0, i.inModel1, i.inModel2, i.inModel3);
     float4 world = mul(float4(v.inPosition, 1.0), model);
@@ -104,7 +121,7 @@ struct pbrSceneFSPushConstants {
     float4 misc;
     float4 lighting;
 };
-[[vk::push_constant]] ConstantBuffer<pbrSceneFSPushConstants> pbrSceneFSpc;
+[[vk::binding(7, 0)]] ConstantBuffer<pbrSceneFSPushConstants> pbrSceneFSpc;
 
 [[vk::binding(0, 0)]] SamplerCube pbrSceneFSuIrradiance;
 

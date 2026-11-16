@@ -13,7 +13,9 @@ layout(location = 1) in vec4 inColor;
 
 layout(location = 0) out vec4 vColor;
 
-layout(push_constant) uniform PushConstants {
+// t31 B：参数类常量禁止 push constant（用户裁定 #3），块改走 UBO。
+// 块 64B，std140 与 push 版逐字节相同（单个 mat4）。
+layout(std140, binding = 0) uniform PushConstants {
   mat4 view_proj;
 } pc;
 
