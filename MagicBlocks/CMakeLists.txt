@@ -881,6 +881,16 @@ add_test(NAME magicblocks_gate_deps_tests
 add_test(NAME magicblocks_gate_scripts_selftest
   COMMAND ${MB_PY} -m unittest discover -s ${MINE_ROOT}/tools/tests -p "test_check_scripts.py")
 
+# --- 证据区防误删(2026-11-16 事故:t28 期间 .probe-tmp/ 下 492 个受控证据文件被整体删除) ---
+# 事故当时 tools/ 下 13 个门禁没有一个管 .probe-tmp,所以删光了也没人报警。
+# 判据是"HEAD 登记过的文件是否都还在磁盘",不是看 .gitignore ——
+# 因为 .gitignore 第 20 行本来就忽略 .probe-tmp/,而那 492 个文件照样被删了。
+add_test(NAME magicblocks_gate_evidence_area
+  COMMAND ${MB_PY} ${MINE_ROOT}/tools/check_evidence_area.py --root ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME magicblocks_gate_evidence_area_selftest
+  COMMAND ${MB_PY} -m unittest discover -s ${MINE_ROOT}/tools/tests
+          -p "test_evidence_area_gate.py")
+
 # --- UI 消费层门控(spec §5.4 / §10) ---
 add_test(NAME magicblocks_gate_uig1_no_readback
   COMMAND ${MB_PY} ${MINE_ROOT}/tools/check_ui_no_readback.py --root ${CMAKE_CURRENT_SOURCE_DIR})

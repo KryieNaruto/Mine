@@ -207,40 +207,44 @@ TEST(SceneRendererPbrPipeline, VertexBufferStrideMatchesPipelineLayout) {
 
 // ---------------------------------------------------------------- 立方体管线
 
-TEST(SceneRendererCubePipeline, CubeLayoutIsFortyEightBytePrimVertex) {
-  // 【2026-11-13 变更：36 字节 → 48 字节】
+TEST(SceneRendererCubePipeline, CubeLayoutMatchesShaderReflection) {
+  // 【2026-11-16 t27 变更：48 字节 → 36 字节，3 属性】
   //
-  // 以前断言步长是 sizeof(scene_renderer::Vertex) == 36。现在内置立方体与
-  // 预设 OBJ 走**同一条** 48 字节顶点流（primitives::Vertex），理由是
-  // "两种顶点格式并存"本身就是 36B/48B 交叉那个 bug 的温床 —— 见
-  // scene_renderer.h 里 struct Vertex 的注释。
+  // 上一条注释写的是"立方体与预设 OBJ 走同一条 48 字节顶点流"，那是**意图**，
+  // 从没在 shader 侧实现过：cubeVS 的 SPIR-V 自始至终只声明 3 个顶点属性
+  // （debug.slang 的 cubeVSMBVertexInput 只有 inPosition/inNormal/inColor，
+  // 没有 uv），烘焙出的反射表 kCubeVSStreams 的 stride 就是 36。
   //
-  // 这条断言现在守的是：立方体管线的步长必须等于 primitives::Vertex 的大小。
-  // 一旦有人把它改回 36（或改成任何别的值），GPU 会按错步长读顶点，
-  // 每个三角形三个角各自飞走，且**一条 validation 消息都没有**。
+  // 于是旧测试守的是一个不成立的等式：它要求管线步长 == sizeof(primitives::Vertex)
+  // == 48，而 shader 只吃 36 字节的流。两者对不上时 reflected_vertex_layout
+  // 会 fail-loud（这才是正确的），但当时的代码根本不查，直接按 48 喂 36 的数据。
+  //
+  // 现在这条测试守的是**shader 的事实**：立方体顶点格式是
+  // scene_renderer::Vertex（pos3 + nrm3 + col3 全 float，36 字节）。
+  // 一旦有人擅自改 stride，GPU 会按错步长读顶点，每个三角形三个角各自飞走，
+  // 且**一条 validation 消息都没有** —— 所以这里必须钉死在 shader 侧的值上。
   const res::PipelineDesc desc = mba::cube_pipeline_desc(1, true);
   ASSERT_EQ(desc.vertexLayout.bindings.size(), 1u);
-  EXPECT_EQ(desc.vertexLayout.bindings[0].stride, sizeof(mbp::Vertex));
-  EXPECT_EQ(sizeof(mbp::Vertex), 48u) << "L3 顶点是 48 字节（pos3+pad/nrm3+pad/RGBA8+uv2+pad）";
+  EXPECT_EQ(desc.vertexLayout.bindings[0].stride, sizeof(mba::Vertex));
+  EXPECT_EQ(sizeof(mba::Vertex), 36u) << "立方体顶点是 36 字节（pos3 + nrm3 + col3 全 float）";
 
-  // 四条属性：position(Float3) / normal(Float3) / color(UByte4Norm) / uv(Float2)。
+  // 三条属性：position(Float3) / normal(Float3) / color(Float3)。
   //
-  // 为什么是 4 条而不是 3 条：cube.frag 不读 uv，但 location 3 **必须声明**。
-  // 跳号的 location 在移动端驱动上是性能陷阱（L1 spec 明确禁止），而且哪天
-  // cube.frag 想读 uv，少声明一条就是"读到垃圾且不报错"。
-  ASSERT_EQ(desc.vertexLayout.attributes.size(), 4u);
-  EXPECT_EQ(desc.vertexLayout.attributes[0].format, res::VertexFormat::Float3);      // position
-  EXPECT_EQ(desc.vertexLayout.attributes[1].format, res::VertexFormat::Float3);      // normal
-  EXPECT_EQ(desc.vertexLayout.attributes[2].format, res::VertexFormat::UByte4Norm);  // color
-  EXPECT_EQ(desc.vertexLayout.attributes[3].format, res::VertexFormat::Float2);      // uv
+  // 为什么 color 是 Float3 而不是 UByte4Norm：cubeVS 的 inColor 在 SPIR-V 里
+  // 是 R32G32B32_SFLOAT（格式值 106），不是 8 位归一化。这点很容易改错 ——
+  // 字节数不同（12 vs 4）会让 stride 立刻对不上，而"看起来都是颜色"让人
+  // 不去核对反射值。
+  ASSERT_EQ(desc.vertexLayout.attributes.size(), 3u);
+  EXPECT_EQ(desc.vertexLayout.attributes[0].format, res::VertexFormat::Float3);  // position
+  EXPECT_EQ(desc.vertexLayout.attributes[1].format, res::VertexFormat::Float3);  // normal
+  EXPECT_EQ(desc.vertexLayout.attributes[2].format, res::VertexFormat::Float3);  // color
 
-  // 偏移必须逐字段对上 primitives::Vertex 的真实布局。
+  // 偏移必须逐字段对上 scene_renderer::Vertex 的真实布局。
   // 这不是形式主义：偏移错 4 字节的表现是"法线读成了位置的高位"，画面是
   // 明暗错乱的灰块，既不崩也不报错。
-  EXPECT_EQ(desc.vertexLayout.attributes[0].offset, offsetof(mbp::Vertex, position));
-  EXPECT_EQ(desc.vertexLayout.attributes[1].offset, offsetof(mbp::Vertex, normal));
-  EXPECT_EQ(desc.vertexLayout.attributes[2].offset, offsetof(mbp::Vertex, color));
-  EXPECT_EQ(desc.vertexLayout.attributes[3].offset, offsetof(mbp::Vertex, uv));
+  EXPECT_EQ(desc.vertexLayout.attributes[0].offset, offsetof(mba::Vertex, px));
+  EXPECT_EQ(desc.vertexLayout.attributes[1].offset, offsetof(mba::Vertex, nx));
+  EXPECT_EQ(desc.vertexLayout.attributes[2].offset, offsetof(mba::Vertex, r));
 
   // location 必须从 0 连续，不能跳号。
   for (std::size_t i = 0; i < desc.vertexLayout.attributes.size(); ++i) {
@@ -251,24 +255,54 @@ TEST(SceneRendererCubePipeline, CubeLayoutIsFortyEightBytePrimVertex) {
 
 // ---------------------------------------------------------------- 两条管线的差异
 
-// 【2026-11-13 语义反转：以前断言"两条布局必须不同"，现在断言"必须相同"】
+// 【2026-11-16 t27 语义再次反转：从"必须相同"回到"必须不同"】
 //
-// 以前的断言反映的是当年的**绕法**：立方体是 36 字节、模型是 48 字节，
-// 两者共用一条管线就会三角形炸开（2026-11-12 修的那个 bug）。所以当时要求
-// "两条管线布局必须不同"，靠"给立方体单独造一份 48B 缓冲"回避。
+// 历史三版，每一版都对应一次对 shader 事实的重新认识：
 //
-// 那个绕法的代价是两种顶点格式长期并存：任何人把 cube 的缓冲绑到模型管线，
-// 或者把 cube_pipeline_desc 的步长改小，bug 立刻复现且零报错。
-// 现在立方体也被转换成 48 字节 primitives::Vertex，**格式只有一种**，
-// 于是正确的断言反过来：两条布局必须**逐字节相同** —— 不同反而说明
-// 又有人引入了第二条顶点流。
-TEST(SceneRendererModelPipeline, CubeAndModelShareIdenticalVertexLayout) {
+//   v1（更早）：断言"两条布局必须不同"。当时立方体 36B、模型 48B，共用一条
+//      管线就会三角形炸开（2026-11-12 修的那个 bug），所以靠"必须不同"回避。
+//
+//   v2（2026-11-13）：断言"必须逐字节相同"。理由是"两种顶点格式并存是 bug
+//      温床"，于是把立方体也转成 48B primitives::Vertex。
+//      —— 但这一版**只在数据侧成立了，shader 侧从没成立过**：cubeVS 的
+//      SPIR-V 自始至终只声明 3 个属性（debug.slang 的 cubeVSMBVertexInput
+//      没有 uv），烘焙反射表 kCubeVSStreams 的 stride 就是 36。v2 让测试
+//      断言了一个 shader 并不支持的布局，同时管线按 48B 去读 36B 的数据。
+//
+//   v3（本条）：两者**本来就是两种格式**，因为它们由两个不同的 shader 入口
+//      描述：cube 走 kCubeVS（36B / 3 属性 / 颜色是 Float3），model 走
+//      l3SceneVS（48B / 4 属性 / 颜色是 UByte4Norm + uv Float2）。
+//      布局不同是**正确状态**，相同才是错的。
+//
+// 之所以不能再写"必须相同"：那等于要求两条管线共用一个顶点格式，而它们的
+// shader 输入契约在字节层面就无法统一（颜色 Float3 12B vs UByte4Norm 4B，
+// 且 uv 只有模型有）。真正的安全性来自"每条管线各自与自己的 shader 对账"
+// （见 reflected_vertex_layout 的 fail-loud），不是来自"强行让它们一样"。
+TEST(SceneRendererModelPipeline, CubeAndModelUseDifferentVertexFormats) {
   const res::PipelineDesc cube = mba::cube_pipeline_desc(1, true);
   const res::PipelineDesc model = mba::model_pipeline_desc(1, true);
 
-  EXPECT_EQ(describe(cube.vertexLayout), describe(model.vertexLayout))
-      << "立方体管线与模型管线的顶点布局必须完全一致 —— 不一致说明又多了一条"
-         "顶点流，而两种格式并存正是'三角面片全炸'的温床";
+  // 立方体：36B / 3 属性（kCubeVS）。
+  ASSERT_EQ(cube.vertexLayout.bindings.size(), 1u);
+  EXPECT_EQ(cube.vertexLayout.bindings[0].stride, 36u);
+  ASSERT_EQ(cube.vertexLayout.attributes.size(), 3u);
+
+  // 模型：48B / 4 属性（l3SceneVS，binding 0 逐顶点那条）。
+  ASSERT_FALSE(model.vertexLayout.bindings.empty());
+  EXPECT_EQ(model.vertexLayout.bindings[0].stride, 48u);
+  ASSERT_EQ(model.vertexLayout.attributes.size(), 4u);
+
+  // 两条布局必须**不同** —— 相同说明有人又想把两种格式捏成一种，
+  // 而那必然要牺牲其中一侧 shader 的输入契约。
+  EXPECT_NE(describe(cube.vertexLayout), describe(model.vertexLayout))
+      << "立方体（36B/3 属性）与模型（48B/4 属性）是两个 shader 入口的两种格式，"
+         "布局相同意味着其中一侧的反射对账被绕过了";
+
+  // 颜色格式差异是这两条布局最容易被"抹平"的地方，单独钉住。
+  EXPECT_EQ(cube.vertexLayout.attributes[2].format, res::VertexFormat::Float3)
+      << "kCubeVS 的 inColor 是 R32G32B32_SFLOAT（12 字节）";
+  EXPECT_EQ(model.vertexLayout.attributes[2].format, res::VertexFormat::UByte4Norm)
+      << "l3SceneVS 的 inColor 是 R8G8B8A8_UNORM（4 字节）";
 
   // 布局之外其余字段必须一致：同一份着色器、同样的采样数、同样的 push constant。
   ASSERT_EQ(cube.stages.size(), model.stages.size());
@@ -276,7 +310,7 @@ TEST(SceneRendererModelPipeline, CubeAndModelShareIdenticalVertexLayout) {
   for (std::size_t i = 0; i < cube.stages.size(); ++i) {
     EXPECT_EQ(cube.stages[i].stage, model.stages[i].stage);
     EXPECT_EQ(cube.stages[i].spirv, model.stages[i].spirv)
-        << "两条管线必须共用 cube.vert / cube.frag";
+        << "两条管线目前共用 cube.vert / cube.frag 的 SPIR-V";
     EXPECT_EQ(cube.stages[i].size_bytes, model.stages[i].size_bytes);
   }
   EXPECT_EQ(cube.samples, model.samples);

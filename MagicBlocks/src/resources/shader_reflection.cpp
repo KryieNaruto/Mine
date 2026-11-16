@@ -502,17 +502,6 @@ device::Result<VertexLayout> make_vertex_layout(const VertexInputSpec& spec) {
       a.format = fmt.value();
       a.offset = param.offset_in_vertex;
       layout.attributes.push_back(a);
-      {
-        const VertexAttribute& dbg = layout.attributes[layout.attributes.size() - 1];
-        std::fprintf(stderr,
-                     "[T27-FMT] p=%u vk_format=%u fmt.value()=%u | a.format=%u dbg.format=%u "
-                     "w(a)=%u w(dbg)=%u size=%zu idx=%zu\n",
-                     static_cast<unsigned>(p), param.vk_format, static_cast<unsigned>(fmt.value()),
-                     static_cast<unsigned>(a.format), static_cast<unsigned>(dbg.format),
-                     static_cast<unsigned>(vertex_format_size(a.format)),
-                     static_cast<unsigned>(vertex_format_size(dbg.format)),
-                     layout.attributes.size(), layout.attributes.size() - 1);
-      }
     }
   }
 

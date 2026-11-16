@@ -100,21 +100,29 @@ static_assert(kPbrBindingBrdfLut < res::kMaxDescriptorSlotsPerSet,
 inline constexpr res::u32 kPbrBindingPerVertex = 0;
 inline constexpr res::u32 kPbrBindingPerInstance = 1;
 
-// 内置立方体的 CPU 侧中间表示：一个面 4 个顶点，6 面共 24 个；每面独立
+// 内置立方体的顶点结构：一个面 4 个顶点，6 面共 24 个；每面独立
 // 颜色/法线 → 六面明暗不同。
 //
-// ⚠️ **这不是顶点流格式**，36 字节，与任何管线布局都不对应。
-//    它只是 build_vertices() 生成几何时的草稿，随后被转成
-//    primitives::Vertex（48B）上传。**不要拿 sizeof(Vertex) 去算缓冲大小**：
-//    曾经 PBR 管线（48B 步长）吃到这份 36B 数据，GPU 从第二个顶点起每个字段
-//    都读在错位的字节上，每个三角形的三个角各自飞走 —— 用户看到的"立方体炸成
-//    几根尖刺"，而且 Vulkan 只按步长算偏移、不校验语义，**一条 validation
-//    消息都没有**。那份绕法（另造 48B 缓冲）已删除；现在只有一份 48B 顶点。
+// **它就是 cube 管线的顶点流格式**（stride 36），与 kCubeVS 的反射契约逐项对应：
+//   location 0 / float3 / inPosition（offset 0）
+//   location 1 / float3 / inNormal  （offset 12）
+//   location 2 / float3 / inColor   （offset 24，vec3 float）
+// 立方体缓冲按 sizeof(Vertex)=36 分配并上传，由 cube_pipeline_desc 消费。
+//
+// ⚠️ **它只服务 cube 那条调试管线**（pipeline_ / kCubeVS / kCubeFS）。
+//    模型与 PBR 走的是 primitives::Vertex（48B：pos3+pad / nrm3+pad /
+//    RGBA8 色 + uv2 + pad），两条管线各按自己的 shader 反射对账。
+//    曾经试图把两者统一成 48B 单一格式，但 cubeVS 的 SPIR-V 从头到尾只声明
+//    3 个属性，统一从未成立，反而让立方体建管线时 abort。
+//    若把这份 36B 数据按 48B 步长读，就是从第二个顶点起每个字段错位、
+//    三角形炸成尖刺，而 Vulkan 零报错 —— 所以**不要拿 sizeof(prim::Vertex)
+//    去算这条缓冲的大小**。
 struct Vertex {
   float px, py, pz;
   float nx, ny, nz;
   float r, g, b;
 };
+static_assert(sizeof(Vertex) == 36, "cube 顶点流必须是 36 字节，与 kCubeVS 反射契约一致");
 
 // ---------------------------------------------------------------- 面标签（历史遗留）
 //
@@ -600,8 +608,8 @@ class SceneRenderer {
   std::uint32_t effective_msaa_samples_ = 1;
   // 上屏分辨率缩放比（0.25~1.0）。见 set_render_scale。
   float render_scale_ = 1.0f;
-  // 内置立方体的顶点/索引缓冲（48B 顶点流，见 create_resources）。
-  // 仅供 cube_model_ 持有与旧的非 PBR 通路（record_into 的 l3_scene 分支）使用。
+  // 内置立方体的顶点/索引缓冲（36B 顶点流，见 build_cube_vertices）。
+  // 顶点格式由 kCubeVS 的反射契约决定；**不是** prim::Vertex 的 48B。
   std::unique_ptr<res::IBuffer> vertex_buffer_;
   std::unique_ptr<res::IBuffer> index_buffer_;
   std::unique_ptr<res::IPipeline> pipeline_;
@@ -712,9 +720,14 @@ class SceneRenderer {
   // 因为"没有材质"在 UI 上要显示点什么，而渲染路径根本不读它。
   prim::MaterialDesc material_cache_ = prim::default_material_preset().desc;
 
-  // 内置立方体也包成 ILoadedModel：让 cube 和预设 OBJ 走**同一条**类型路径，
-  // 避免"cube 是特例"的分支再次出现。所有权归这里。
-  std::unique_ptr<prim::ILoadedModel> cube_model_;
+  // 内置立方体**不再**包成 ILoadedModel（cube_model_ 已删除）。
+  //
+  // 它曾经存在，但创建之后从未被任何绘制路径读过：cube 的兜底通路走
+  // pipeline_（cube_pipeline_desc → kCubeVS/kCubeFS），模型通路走 model_。
+  // 而它唯一的副作用是把顶点数据摊成 48B 的 prim::Vertex，逼 vertex_buffer_
+  // 按 48B 分配，导致只要 36B 的 kCubeVS 永远喂不进去。
+  // 删掉它，cube 的顶点流才回到 shader 要求的 36B —— 详见
+  // scene_renderer.cpp 里 create_resources 中删除处的注释。
 
   // 当前选中的预设模型（null = 画内置立方体）。所有权归这里：加载成功才替换，
   // 失败时旧模型原样保留 —— 用户点了列表里一个坏文件，画面不该跟着变黑。
