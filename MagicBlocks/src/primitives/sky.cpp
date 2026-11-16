@@ -27,11 +27,20 @@ namespace {
 
 namespace shaders = magicblocks::shaders;
 
-constexpr u32 kStageFragment = 0x10u;
-
 // push constant 只有一个 mat4(逆投影 × 视图旋转的逆),且只属于 fragment 阶段:
 // 规则 I 之后 skyVS 用顶点属性拿序号,产物里没有 push 块(见 record() 的说明)。
-constexpr u32 kPushConstantBytes = 64;
+//
+// 【t34 B:已从 push constant 迁到 UBO】
+// 块本身没变(仍是那一个 mat4),搬的是**载体**:参数类常量一律走
+// std140 uniform buffer,不再占 push constant 空间。
+//
+// 大小从反射读、不写死:反射的 `uniform_block_bytes` 才是后端
+// `bytes_used < uniform_block_bytes` 那道硬校验的真值,自己再算一遍
+// std140 就多了一份会静默漂移的真源。
+constexpr u32 kSkyUboBinding = 1;
+
+// 反射查不到时的兜底只用于"给自己人看的报错",不参与分配 —— 分配必须走反射。
+constexpr const char* kSkyFSSymbol = "kSkyFS";
 
 // 全屏三角形的顶点数。名字里的"全屏三角形"不是修辞:三个顶点由
 // `uint gl_VertexIndex` 索引那条 0,1,2 的 uint32 缓冲生成。
@@ -417,8 +426,70 @@ class SkyPass final : public ISkyPass {
     //     所以范围只声明 fragment。若仍声明 VS|FS 两段而只推 fragment,验证层会报
     //     "offset (0), size (64) which is missing stageFlags from the overlapping
     //      VkPushConstantRange"。
-    pd.push_constant_bytes = kPushConstantBytes;
-    pd.sampled_texture_slots = 1;  // slot 0 = 立方体贴图
+    //
+    // 【t34 B:迁到 UBO】上面整段的历史仍然成立(它解释的是"为什么 VS 不要块"),
+    // 只是现在连 fragment 也不走 push constant 了 —— 块改由 shader 的
+    // `[[vk::binding(1,0)]] ConstantBuffer<...>` 声明,槽位表直出反射。
+    // push_constant_bytes 归零是**结论**:产物里已经没有一个 push 块,
+    // 留个没人推的 64 只会让 VUID-vkCmdPushConstants-offset-01795 那一族继续有落脚点
+    // (本项实际撞过:迁了 shader 没迁这里 → 01795 ×2 → 08114 崩)。
+    pd.push_constant_bytes = 0;
+    pd.sampled_texture_slots = 1;  // 旧槽位模型:slot 0 = 立方体贴图
+    // 新槽位模型要同时表达"binding 0 是立方体贴图、binding 1 是 UBO"。
+    // sampled_texture_slots 表达不了 UBO,所以这里必须以 descriptorSlots 为准。
+    {
+      auto slots = resources::reflect::make_descriptor_slots(
+          resources::reflect::EntryKey{"sky", "skyFS", "fragment"});
+      if (!slots.ok()) {
+        return Status::Invalid("SkyPass::prepare: 反射产出描述符槽位失败(sky/skyFS/fragment): " +
+                               slots.status().message);
+      }
+      pd.descriptorSlots = slots.take();
+      pd.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
+      // 逐项对账:引擎绑定时用的 binding 号(0=立方体贴图 / kSkyUboBinding=UBO)
+      // 必须与 shader 声明一致。两边都"自洽"但彼此错位时,画面是"天空盒采样到
+      // 一块被当成 Cube 解释的 UBO"——不崩、不报,只是颜色全错。
+      const resources::DescriptorSlot* cube_slot =
+          resources::find_descriptor_slot_in_set(pd.descriptorSlots, 0, 0);
+      const resources::DescriptorSlot* ubo_slot =
+          resources::find_descriptor_slot_in_set(pd.descriptorSlots, 0, kSkyUboBinding);
+      if (cube_slot == nullptr || cube_slot->kind != resources::DescriptorKind::Cube) {
+        return Status::Invalid("SkyPass::prepare: 反射里 binding 0 不是立方体贴图槽位");
+      }
+      if (ubo_slot == nullptr || ubo_slot->kind != resources::DescriptorKind::UniformBuffer) {
+        return Status::Invalid("SkyPass::prepare: 反射里 binding " +
+                               std::to_string(kSkyUboBinding) + " 不是 uniform buffer 槽位");
+      }
+      sky_ubo_bytes_ = ubo_slot->uniform_block_bytes;
+    }
+    // 块大小必须是 64(一个 mat4)。这不是"记一个数字",而是把
+    // "C++ 侧要写的字节数"与"shader 声明的块大小"绑在一起:改了 shader 却忘了
+    // 改这里的写入量,就会写出不足或越界,而后者是踩内存。
+    if (sky_ubo_bytes_ != sizeof(float) * 16) {
+      return Status::Invalid("SkyPass::prepare: skyFS 的 UBO 块大小是 " +
+                             std::to_string(sky_ubo_bytes_) + " 字节,期望 64(一个 mat4)");
+    }
+    // UBO 容器:每帧原地覆写,容量按反射块大小开。
+    //
+    // 与顶点缓冲踩过的是**同一个坑**:L1 的分页分配器不会自己触发 VMA,
+    // create_buffer 只登记描述,真正要落到页里得先 reserve_pages 预取整页。
+    // 漏了这一步,prepare 直接失败并报"当前页无空位",而报错读起来像内存不足 ——
+    // 实际是没预取。桶是 Uniform(与 Vertex 分开算)。
+    {
+      auto* alloc = device_.memory_allocator();
+      if (alloc == nullptr) {
+        return Status::InitFailed(
+            "SkyPass::prepare: 设备没有内存分配器(无法预取 Uniform 页)");
+      }
+      const Status rs = alloc->reserve_pages(resources::MemoryKind::Uniform, 1);
+      if (!rs.ok()) return rs;
+      resources::BufferDesc bd;
+      bd.size = sky_ubo_bytes_;
+      bd.usage = resources::BufferUsage::Uniform;
+      auto b = device_.create_buffer(bd);
+      if (!b.ok()) return b.status();
+      ubo_ = std::move(b.value());
+    }
     // 按目标形状建管线(pass 的深度附件存在性是形状的一部分,见 sky.h 的说明)。
     auto p = device_.create_pipeline(pd);
     if (!p.ok()) return p.status();
@@ -502,19 +573,38 @@ class SkyPass final : public ISkyPass {
     if (!s.ok()) return s;
     ++st.pipeline_binds;
 
-    s = cmd.bind_sampled_texture(desc_.cube->id(), sampler_->id(), 0);
+    // 立方体贴图绑到 binding 0。
+    //
+    // 【t34 B】原先用 bind_sampled_texture(id, sampler, 0)。那条路走的是
+    // 旧槽位模型（sampled_texture_slots），只认 Texture2D。本管线现在改用
+    // descriptorSlots 才能同时表达"binding 0 是 Cube、binding 1 是 UBO"，
+    // 而 descriptorSlots 上必须用 bind_sampled_cube —— 契约明确写着
+    // "声明的是 Texture2D 槽位却绑立方体(或反之)→ InvalidArgument"，
+    // 因为在 Cube 槽位上绑 2D 纹理不是"看着不对"而是未定义行为。
+    s = cmd.bind_sampled_cube(desc_.cube->id(), sampler_->id(), 0);
     if (!s.ok()) return s;
     ++st.texture_binds;
 
-    // push constant 只给 fragment 推 64 字节 inv_proj_rot，VS 一个字节都不推。
+    // 逆投影矩阵写进 UBO，然后绑到 binding kSkyUboBinding。
     //
-    // 规则 I 的载体是顶点属性（见 fullscreen_triangle_layout），所以 skyVS 的产物里
-    // 没有 push 块。这里若还往 vertex 推 4 字节，验证层会因为管线的
-    // VkPushConstantRange 只声明了 FRAGMENT_BIT 而报
-    // "stageFlags (VK_SHADER_STAGE_VERTEX_BIT) 不属于任何已声明的范围"。
-    s = cmd.push_constants(kStageFragment, 0, kPushConstantBytes, inv_proj_rot.m);
-    if (!s.ok()) return s;
-    ++st.push_constant_sets;
+    // 【t34 B】原先这里是 `cmd.push_constants(kStageFragment, 0, 64, ...)`。
+    // 改成 UBO 后写入点没变（仍是每帧一次、draw 之前），搬的只是载体。
+    //
+    // 每帧一次是本项能安全用 UBO 的**前提**：bind_uniform_buffer 写的是
+    // 当前 in-flight 帧那一份描述符集，同一帧内所有 draw 共享它。若这个块是
+    // 逐 draw 变化的，后一次写入会静默盖掉前一次（不报错、只是画面错）。
+    // SkyPass 每次 record 只发一次 draw，故 1 帧 1 次写入，安全。
+    //
+    // upload + flush_pending 走的是 L1 的分页分配器（与上面顶点缓冲同一套），
+    // 绝不对这块缓冲做"自己算偏移"的事。
+    {
+      const Status us = ubo_->upload(inv_proj_rot.m, sky_ubo_bytes_);
+      if (!us.ok()) return us;
+      ubo_->flush_pending();
+      s = cmd.bind_uniform_buffer(ubo_->id(), kSkyUboBinding);
+      if (!s.ok()) return s;
+      ++st.push_constant_sets;
+    }
 
     // 顶点序号是**真数据**，必须绑那条 0,1,2 的 uint32 流：
     // gl_VertexIndex 现在就是这个属性（见 fullscreen_triangle_layout）。
@@ -554,6 +644,9 @@ class SkyPass final : public ISkyPass {
   std::unique_ptr<resources::IPipeline> pipeline_;
   std::unique_ptr<resources::ISampler> sampler_;
   std::unique_ptr<resources::IBuffer> placeholder_vertex_buffer_;
+  // t34 B：被迁走的那个 mat4 现在住这里（Uniform 用途，每帧原地覆写）。
+  std::unique_ptr<resources::IBuffer> ubo_;
+  u32 sky_ubo_bytes_ = 0;
   device::IRenderTarget* current_target_ = nullptr;
   SkyRecordStats stats_{};
   bool prepared_ = false;
