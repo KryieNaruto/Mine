@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "magicblocks/primitives/alloc.h"
@@ -21,6 +23,10 @@ namespace {
 
 namespace mbp = primitives;
 namespace res = resources;
+
+// t34 B：overlay2dVS 的 viewport 常量迁到 UBO 后落在 set=0 / binding=0
+// （overlay2dVS 在此之前没有任何描述符槽位，0 号不会被占用）。
+constexpr res::u32 kOverlayUboBinding = 0;
 
 std::uint8_t to_u8(float v) {
   if (!(v > 0.0f)) return 0;
@@ -120,7 +126,34 @@ class GridOverlay final : public IGridOverlay {
     d.raster.cull = res::CullMode::None;
     d.samples = samples > 1 ? samples : 1;
     d.primitive = res::PrimitiveType::TriangleList;
-    d.push_constant_bytes = 8;  // vec2 viewport_size
+    // 【t34 B：viewport_size 从 push constant 迁到 UBO】
+    // 块由 shader 的 `[[vk::binding(0,0)]] ConstantBuffer<overlay2dVSOverlayPush>`
+    // 声明，槽位表直出反射（binding 号、块大小都不手写）。
+    //
+    // 注意块大小是 **16** 而不是 8：std430 下 `{vec2}` 是 8 字节（SPIR-V 里
+    // 唯一成员 Offset 0），但 std140 下结构体尺寸要对齐到 16。
+    // 反射的 uniform_block_bytes 是后者（16），后端的
+    // `bytes_used < uniform_block_bytes` 按 16 校验 —— 按 8 开缓冲会被硬拒。
+    // 前 8 字节有效、后 8 字节补 0。
+    d.push_constant_bytes = 0;
+    {
+      auto slots = resources::reflect::make_descriptor_slots(
+          resources::reflect::EntryKey{"overlay", "overlay2dVS", "vertex"});
+      if (!slots.ok()) {
+        return StackStatus::Fail(StackCode::OutOfGrid,
+                                 "覆盖层反射取槽位失败: " + slots.status().message);
+      }
+      d.descriptorSlots = slots.take();
+      const res::DescriptorSlot* ubo =
+          res::find_descriptor_slot_in_set(d.descriptorSlots, 0, kOverlayUboBinding);
+      if (ubo == nullptr || ubo->kind != res::DescriptorKind::UniformBuffer) {
+        return StackStatus::Fail(StackCode::OutOfGrid,
+                                 "覆盖层管线: 反射里 binding " +
+                                     std::to_string(kOverlayUboBinding) +
+                                     " 不是 uniform buffer 槽位");
+      }
+      ubo_bytes_ = ubo->uniform_block_bytes;
+    }
 
     auto p = device->create_pipeline(d);
     if (!p.ok()) {
@@ -367,9 +400,49 @@ class GridOverlay final : public IGridOverlay {
     } pc{};
     pc.viewport[0] = static_cast<float>(width);
     pc.viewport[1] = static_cast<float>(height);
-    constexpr std::uint32_t kStageVertex = 0x1u;
-    if (auto s = cmd.push_constants(cmd.push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
-      return StackStatus::Fail(StackCode::OutOfGrid, "覆盖层 push_constants 失败: " + s.message);
+
+    // 【t34 B】八个字节的 viewport 从 push constant 改成 UBO。
+    //
+    // 每帧一次：record() 每帧只被调用一次（对应一次覆盖层 draw），
+    // 写入落在当前 in-flight 帧共享的那份描述符集上 —— 逐 draw 变化会被
+    // 静默覆盖，所以这个前提必须成立。这里成立。
+    //
+    // 缓冲按反射的块大小（16）开，只写前 8 字节，后 8 字节由 vector 初始化补 0。
+    // 不能让 upload 只给 8 字节而缓冲是 16：后端按 bytes_used=buf->size() 写描述符，
+    // 那 8 字节会是不确定的旧内存。
+    {
+      res::IMemoryAllocator* alloc = device_->memory_allocator();
+      if (alloc == nullptr) {
+        return StackStatus::Fail(StackCode::OutOfGrid, "覆盖层 UBO: 设备没有内存分配器");
+      }
+      // Uniform 是独立的桶，与 Vertex/Index 分开预取。
+      if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) {
+        return StackStatus::Fail(StackCode::OutOfGrid,
+                                 "覆盖层 UBO: 预取 Uniform 页失败: " + rs.message);
+      }
+      std::vector<unsigned char> bytes(ubo_bytes_, 0u);
+      if (sizeof(pc) > ubo_bytes_) {
+        return StackStatus::Fail(StackCode::OutOfGrid,
+                                 "覆盖层 UBO: 块大小 " + std::to_string(ubo_bytes_) +
+                                     " 装不下 " + std::to_string(sizeof(pc)) + " 字节常量");
+      }
+      std::memcpy(bytes.data(), &pc, sizeof(pc));
+      res::BufferDesc ubd;
+      ubd.size = static_cast<res::u32>(ubo_bytes_);
+      ubd.usage = res::BufferUsage::Uniform;
+      auto ub = device_->create_buffer(ubd);
+      if (!ub.ok()) {
+        return StackStatus::Fail(StackCode::OutOfGrid, "创建覆盖层 UBO 失败: " + ub.message());
+      }
+      if (auto us = ub.value()->upload(bytes.data(), ubd.size); !us.ok()) {
+        return StackStatus::Fail(StackCode::OutOfGrid, "上传覆盖层 UBO 失败: " + us.message);
+      }
+      ub.value()->flush_pending();
+      if (auto s = cmd.bind_uniform_buffer(ub.value()->id(), kOverlayUboBinding); !s.ok()) {
+        return StackStatus::Fail(StackCode::OutOfGrid, "绑定覆盖层 UBO 失败: " + s.message);
+      }
+      // 命令流只记句柄：缓冲必须活到 submit 之后，交给调用方保管。
+      if (out_buffers != nullptr) out_buffers->uniform = ub.take();
     }
 
     if (auto s = cmd.bind_vertex_buffer(vbuf->id(), 0, 0); !s.ok()) {
@@ -403,6 +476,8 @@ class GridOverlay final : public IGridOverlay {
   std::unique_ptr<res::IPipeline> pipeline_;
   std::uint64_t hash_ = 0;
   GridOverlayStyle style_{};
+  // t34 B：viewport 块的字节数，建管线时从反射记下（std140 下是 16，不是 8）。
+  std::uint64_t ubo_bytes_ = 0;
   StackOverlayStats stats_{};
 };
 

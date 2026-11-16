@@ -53,6 +53,97 @@ res::VertexLayout make_scene_vertex_layout() {
   return layout.value();
 }
 
+// t34 B：把各阶段的反射槽位表合并成管线级的一张，并把它写进 desc。
+//
+// 为什么必须合并：PipelineDesc::descriptorSlots 描述的是 VkDescriptorSetLayout，
+// 而 descriptor set layout 是**管线级**的 —— VS 与 FS 共用同一份。只取其中一个
+// 阶段，另一个阶段声明的 binding 就不在 layout 里，绑不上或绑到错位置。
+//
+// 同 (set,binding) 出现在多个阶段时，kind / count / uniform_block_bytes 必须逐项
+// 相同（否则 shader 自相矛盾，建不出合法 layout），stage_mask 取并集。
+// 任何一步拿不到或对不上都 fail-loud —— 静默丢一条槽位的后果是
+// "shader 在用、layout 里没有"，而那会退化成静默错色而不是崩溃。
+res::u32 assign_reflected_slots(res::PipelineDesc* d,
+                                const std::vector<res::reflect::EntryKey>& keys) {
+  std::vector<res::DescriptorSlot> merged;
+  res::u32 ubo_bytes = 0;
+  for (const res::reflect::EntryKey& key : keys) {
+    auto slots = res::reflect::make_descriptor_slots(key);
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[MB][block_render] 反射产出描述符槽位失败: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    for (const res::DescriptorSlot& s : slots.value()) {
+      bool found = false;
+      for (res::DescriptorSlot& have : merged) {
+        if (have.set != s.set || have.binding != s.binding) continue;
+        found = true;
+        if (have.kind != s.kind || have.count != s.count ||
+            have.uniform_block_bytes != s.uniform_block_bytes) {
+          std::fprintf(stderr,
+                       "[MB][block_render] set=%u binding=%u 在多个阶段里声明不一致\n",
+                       s.set, s.binding);
+          std::abort();
+        }
+        have.stage_mask |= s.stage_mask;
+        break;
+      }
+      if (!found) merged.push_back(s);
+    }
+  }
+  for (const res::DescriptorSlot& s : merged) {
+    if (s.kind == res::DescriptorKind::UniformBuffer && s.uniform_block_bytes > ubo_bytes) {
+      ubo_bytes = s.uniform_block_bytes;
+    }
+  }
+  d->descriptorSlots = std::move(merged);
+  d->sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
+  return ubo_bytes;
+}
+
+// t34 B：把一帧常量搬进 Uniform 缓冲并绑到指定的描述符槽位。
+//
+// 契约（读 backend/vulkan/vulkan_command.cpp 的实现得出的，不是猜的）：
+//   - bind_uniform_buffer 写的是**当前 in-flight 帧**那一份描述符集，
+//     同一帧内所有 draw 共享它 —— 所以调用方必须是"每帧一次"。
+//   - 块大小的下限按反射校验（bytes_used < uniform_block_bytes → Invalid），
+//     所以缓冲按反射块大小开，不能按 C++ 结构体 sizeof 开（两者在 std140 下
+//     可能不同，典型是 {vec2}：sizeof=8，块=16）。
+//   - 缓冲必须是 BufferUsage::Uniform，且要先 reserve_pages(Uniform)。
+//
+// 缓冲以 unique_ptr 出参交出：命令流只记句柄，缓冲必须活到 submit 之后。
+dev::Status bind_frame_ubo(res::ICommandList& cmd, res::u32 binding, const void* data,
+                           std::size_t bytes, dev::IRenderDevice& device,
+                           std::unique_ptr<res::IBuffer>* owner) {
+  res::IMemoryAllocator* alloc = device.memory_allocator();
+  if (alloc == nullptr) {
+    return dev::Status::Invalid("UBO: 设备没有内存分配器");
+  }
+  // Uniform 是独立的桶 —— 给 Vertex 预取过页并不能让 Uniform 有位置。
+  if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) {
+    return rs;
+  }
+  // 块大小取"不小于 C++ 结构体"的 16 字节倍数，并以反射为下限（见上面的契约）。
+  // 这里直接按调用方给的字节数开，调用方保证它 >= 反射块大小。
+  const res::u32 size = static_cast<res::u32>((bytes + 15u) & ~static_cast<std::size_t>(15u));
+  std::vector<unsigned char> buf(size, 0u);
+  if (bytes > size) {
+    return dev::Status::Invalid("UBO: 常量字节数超过缓冲大小");
+  }
+  std::memcpy(buf.data(), data, bytes);
+  res::BufferDesc bd;
+  bd.size = size;
+  bd.usage = res::BufferUsage::Uniform;
+  auto b = device.create_buffer(bd);
+  if (!b.ok()) return b.status();
+  if (auto us = b.value()->upload(buf.data(), size); !us.ok()) return us;
+  b.value()->flush_pending();
+  if (auto bs = cmd.bind_uniform_buffer(b.value()->id(), binding); !bs.ok()) return bs;
+  *owner = std::move(b.value());
+  return dev::Status::Ok_();
+}
+
 // 场景管线：开深度测试 + 写、剔除背面。
 //
 // 为什么开深度：积木是**不透明**的盒子，靠深度裁决远近；
@@ -91,6 +182,10 @@ res::PipelineDesc scene_pipeline_desc(std::uint32_t samples) {
   d.raster.front_face = res::FrontFace::Clockwise;
   d.samples = samples > 1 ? samples : 1u;
   d.primitive = res::PrimitiveType::TriangleList;
+  // t34 B：l3SceneVS 的块迁到 UBO（binding 0）。槽位表直出反射。
+  (void)assign_reflected_slots(
+      &d, {res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"},
+           res::reflect::EntryKey{"scene", "l3SceneFS", "fragment"}});
   // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
   //
   // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
@@ -170,6 +265,12 @@ res::PipelineDesc overlay_pipeline_desc(std::uint32_t samples) {
   d.raster.cull = res::CullMode::None;
   d.samples = samples > 1 ? samples : 1u;
   d.primitive = res::PrimitiveType::TriangleList;
+  // t34 B：overlay2dVS 的 viewport 块迁到 UBO（binding 0）。
+  // 块大小是 **16** 而不是 8：std430 下 `{vec2}` 是 8 字节，std140 下结构体
+  // 尺寸对齐到 16，反射给的是后者，后端按 16 校验。
+  (void)assign_reflected_slots(
+      &d, {res::reflect::EntryKey{"overlay", "overlay2dVS", "vertex"},
+           res::reflect::EntryKey{"overlay", "overlay2dFS", "fragment"}});
   // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
   //
   // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
@@ -190,8 +291,7 @@ res::PipelineDesc overlay_pipeline_desc(std::uint32_t samples) {
   return d;
 }
 
-// 自持缓冲的 IMesh。
-//
+// 自持缓冲的 IMesh。//
 // 为什么不用 `mbp::create_mesh()`：它内部走 `buffer->write()`，而 Vertex/Index
 // 落在**设备页桶**（CPU 不可映射），write() 必然 Unsupported → 返回 nullptr。
 // 本文件用 `upload()+flush_pending()` 把数据送上 GPU，所以只需要一个只读壳。
@@ -422,10 +522,19 @@ class BlockRenderer final : public IBlockRenderer {
       return dev::Status::Invalid("record_frame: bind_pipeline(scene) 失败: " + s.message);
     }
     ++stats_.pipeline_binds;
-    // stage 位取自当前绑定管线真正声明了 push 块的阶段（见 push_constants 的说明）。
-    if (auto s = cmd.push_constants(cmd.push_constant_stage_mask(), 0, sizeof(pc), &pc);
-        !s.ok()) {
-      return dev::Status::Invalid("record_frame: push_constants 失败: " + s.message);
+    // 【t34 B】view_proj + normal_matrix 从 push constant 改成 UBO（binding 0）。
+    //
+    // 每帧一次：record_frame 每帧只走这里一遍，写入落在当前 in-flight 帧共享的
+    // 那份描述符集上。若这个块逐 draw 变化，后写的会静默盖掉先写的。
+    // 本路径成立（128B 常量对整帧的所有积木都一样）。
+    //
+    // 缓冲交给调用方保管：命令流只记句柄，submit 之前析构 = 描述符指向已释放内存。
+    {
+      if (auto s = bind_frame_ubo(cmd, /*binding=*/0, &pc, sizeof(pc), *device_,
+                                  &scene_ubo_);
+          !s.ok()) {
+        return dev::Status::Invalid("record_frame: 绑定场景 UBO 失败: " + s.message);
+      }
     }
 
     // ---- 网格底面（BL-7）----
@@ -732,10 +841,19 @@ class BlockRenderer final : public IBlockRenderer {
         return dev::Status::Invalid("record_selection: set_scissor 失败: " + s.message);
       }
     }
-    // 覆盖层 push constant 只有 viewport_size (float2) = 8 字节
+    // 【t34 B】viewport（float2）从 push constant 改成 UBO（binding 0）。
+    //
+    // 注意缓冲按**反射块大小 16** 开而不是 sizeof(vs)=8：std140 下 {vec2}
+    // 的结构体尺寸对齐到 16，后端按 16 校验 bytes_used，按 8 开会被硬拒。
+    // bind_frame_ubo 内部按 16 字节倍数上取，正好对上。
+    //
+    // 每帧一次：record_selection 每次录制只调一遍，符合 UBO 通道的
+    // "in-flight 帧内共享一份描述符集"前提。
     const float vs[2] = {static_cast<float>(desc.width), static_cast<float>(desc.height)};
-    if (auto s = cmd.push_constants(cmd.push_constant_stage_mask(), 0, sizeof(vs), vs); !s.ok()) {
-      return dev::Status::Invalid("record_selection: push_constants 失败: " + s.message);
+    if (auto s = bind_frame_ubo(cmd, /*binding=*/0, vs, sizeof(vs), *device_,
+                                &overlay_ubo_);
+        !s.ok()) {
+      return dev::Status::Invalid("record_selection: 绑定覆盖层 UBO 失败: " + s.message);
     }
     if (auto s = cmd.bind_vertex_buffer(overlay_vb_->id(), 0, 0); !s.ok()) {
       return dev::Status::Invalid("record_selection: bind 顶点缓冲失败: " + s.message);
@@ -769,6 +887,10 @@ class BlockRenderer final : public IBlockRenderer {
   // 覆盖层几何缓冲。必须活到 submit 之后，所以挂在渲染器上而不是局部变量。
   std::unique_ptr<res::IBuffer> overlay_vb_;
   std::unique_ptr<res::IBuffer> overlay_ib_;
+  // t34 B：两条管线的每帧常量从 push constant 迁到 UBO 后的容器。
+  // 与 vertex/index 同一条规矩 —— 命令流只记句柄，必须活到 submit 之后。
+  std::unique_ptr<res::IBuffer> scene_ubo_;
+  std::unique_ptr<res::IBuffer> overlay_ubo_;
   std::vector<mbp::InstanceAttribs> group_instances_[kBlockShapeCount];
   BlockRenderStats stats_{};
 };

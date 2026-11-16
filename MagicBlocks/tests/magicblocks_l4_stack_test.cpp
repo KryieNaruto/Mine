@@ -1060,9 +1060,27 @@ TEST(StackRender, PassPairIsDistinct) {
   // 于是 depthTest=false 与"没设"无从区分。这条断言守住那个退化。
   EXPECT_TRUE(i.depth.depthWrite);
 
-  // 推送常量宽度两条一致（都 128B：view_proj + normal_matrix）。
-  EXPECT_EQ(s.push_constant_bytes, 128u);
-  EXPECT_EQ(i.push_constant_bytes, 128u);
+  // 【t34 B】view_proj + normal_matrix 已从 push constant 迁到 UBO。
+  //
+  // 旧断言是 push_constant_bytes == 128，它守的是"推送常量宽度两条一致"。
+  // 迁移后这个值恒为 0，而 0 本身**不能**证明块还在 —— 一个"被删掉了"的块
+  // 和"搬去 UBO 了"的块在 push_constant_bytes 上长得一模一样。
+  // 所以这里改成守真正的事实：两条管线各有一个 128B 的 UniformBuffer 槽位。
+  EXPECT_EQ(s.push_constant_bytes, 0u) << "迁到 UBO 后不应再有 push 范围";
+  EXPECT_EQ(i.push_constant_bytes, 0u) << "迁到 UBO 后不应再有 push 范围";
+  for (const res::PipelineDesc* d : {&s, &i}) {
+    bool found = false;
+    for (const res::DescriptorSlot& slot : d->descriptorSlots) {
+      if (slot.set == 0 && slot.binding == 0) {
+        EXPECT_EQ(slot.kind, res::DescriptorKind::UniformBuffer)
+            << "binding 0 应是 UBO 槽位";
+        EXPECT_EQ(slot.uniform_block_bytes, 128u)
+            << "块大小必须是 128B（view_proj + normal_matrix）";
+        found = true;
+      }
+    }
+    EXPECT_TRUE(found) << "找不到 binding 0 的 UBO 槽位（块丢了？）";
+  }
 
   // MSAA 采样数必须透传，不能被吞成 1。
   EXPECT_EQ(mbst::surface_pipeline_desc(4).samples, 4u);

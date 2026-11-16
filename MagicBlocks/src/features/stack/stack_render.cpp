@@ -25,6 +25,36 @@ namespace {
 using device::u32;
 using device::u64;
 
+// t34 B：把一帧常量搬进 Uniform 缓冲并绑到指定槽位。
+//
+// 契约（读 vulkan_command.cpp 实现得出，不是猜的）：
+//   - 写的是**当前 in-flight 帧**那一份描述符集，同一帧内同管线的 draw 共享它；
+//   - 块大小下限按反射校验（bytes_used < uniform_block_bytes → Invalid），
+//     所以缓冲按 16 字节倍数上取，覆盖 std140 的尾部对齐（{vec2}: 8 → 16）；
+//   - 缓冲必须 BufferUsage::Uniform，且先 reserve_pages(Uniform)（独立的桶）。
+//
+// 缓冲以 unique_ptr 出参交出：命令流只记句柄，必须活到 submit 之后。
+res::Status bind_frame_ubo(res::ICommandList& cmd, res::u32 binding, const void* data,
+                           std::size_t bytes, device::IRenderDevice& device,
+                           std::unique_ptr<res::IBuffer>* owner) {
+  res::IMemoryAllocator* alloc = device.memory_allocator();
+  if (alloc == nullptr) return res::Status::Invalid("UBO: 设备没有内存分配器");
+  if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) return rs;
+  const std::size_t size = (bytes + 15u) & ~static_cast<std::size_t>(15u);
+  std::vector<unsigned char> buf(size, 0u);
+  std::memcpy(buf.data(), data, bytes);
+  res::BufferDesc bd;
+  bd.size = static_cast<res::u32>(size);
+  bd.usage = res::BufferUsage::Uniform;
+  auto b = device.create_buffer(bd);
+  if (!b.ok()) return b.status();
+  if (auto us = b.value()->upload(buf.data(), size); !us.ok()) return us;
+  b.value()->flush_pending();
+  if (auto bs = cmd.bind_uniform_buffer(b.value()->id(), binding); !bs.ok()) return bs;
+  *owner = std::move(b.value());
+  return res::Status::Ok_();
+}
+
 // 顶点属性绑定描述 —— **全部来自反射契约**，不再手写 location。
 //
 // 历史（2026-11-14）：这里曾是一串手敲的 `attr(4..10, ...)`，注释还写着
@@ -102,6 +132,21 @@ res::PipelineDesc base_desc(std::uint32_t samples) {
       std::abort();
     }
     d.push_constant_bytes = push.value();
+  }
+  // t34 B：l3SceneVS 的 128B 块已迁到 UBO（binding 0 / 全管线唯一槽位）。
+  //
+  // 槽位表直出反射，不手写 binding 号与块大小。两条 pass 共用同一个 VS/FS
+  // 入口，所以这里一次就够 —— 它们在**管线**层面是不同的两条，各自持有
+  // 自己的 VkDescriptorSetLayout。
+  {
+    auto slots = res::reflect::make_descriptor_slots(
+        res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"});
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[MB] 反射产出描述符槽位失败: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    d.descriptorSlots = slots.take();
   }
   return d;
 }
@@ -505,6 +550,7 @@ class StackRenderer final : public IStackRenderer {
       const char* name;
       res::IBuffer* inst;  // 该 pass 用的实例缓冲（Order 契约在这里落地）
       CellOrder order;
+      bool is_surface;  // t34 B：选它自己那份 UBO（两条 pass 管线不同、set 不共享）
     };
     // 表面 pass 绑真源下标序，内面 pass 绑 `(y,z,x)` 升序（D-VX-5）。
     // 顺序相同的槽上两道 pass 共用本槽的同一个缓冲（见 inner_same_as_surface_）。
@@ -514,9 +560,9 @@ class StackRenderer final : public IStackRenderer {
       return StackStatus::Fail(StackCode::OutOfGrid, "record_frame: 本槽内面实例缓冲为空");
     }
     PassRec surf{passes_.surface_pass, passes_.surface_hash, true, "surface",
-                 surface_ring_[slot].get(), desc.surface_order};
+                 surface_ring_[slot].get(), desc.surface_order, /*is_surface=*/true};
     PassRec inner{passes_.inner_pass, passes_.inner_hash, false, "inner", inner_buf,
-                  desc.inner_order};
+                  desc.inner_order, /*is_surface=*/false};
     PassRec order[2] = {surf, inner};
     if (desc.debug_inner_pass_first) {
       order[0] = inner;
@@ -573,11 +619,18 @@ class StackRenderer final : public IStackRenderer {
       pc.normal_matrix[5] = 1.0f;
       pc.normal_matrix[10] = 1.0f;
       pc.normal_matrix[15] = 1.0f;
-      // stage 位取自**当前绑定管线**真正声明了 push 块的阶段，不写死 V|F。
-      // 写死会让"FS 阶段没有 push 块"的管线撞 VUID-vkCmdPushConstants-offset-01795。
-      if (auto s = cmd.push_constants(cmd.push_constant_stage_mask(), 0, sizeof(pc), &pc);
+      // 【t34 B】view_proj + normal_matrix 从 push constant 改成 UBO（binding 0）。
+      //
+      // 两条 pass 用**不同的管线**（surface / inner），各有独立的描述符集，
+      // 所以各写各的、不会互相覆盖（"一帧内一份 set 只能写一次"这条约束
+      // 只对同一管线的同一个 frame slot 成立）。
+      //
+      // 缓冲挂在渲染器成员上而不是 PassRec：PassRec 是循环里的临时量，
+      // 命令流只记句柄，缓冲必须活到 submit 之后。
+      if (auto s = bind_frame_ubo(cmd, /*binding=*/0, &pc, sizeof(pc), *device_,
+                                  pr.is_surface ? &surface_ubo_ : &inner_ubo_);
           !s.ok()) {
-        return StackStatus::Fail(StackCode::OutOfGrid, "push_constants 失败: " + s.message);
+        return StackStatus::Fail(StackCode::OutOfGrid, "绑定场景 UBO 失败: " + s.message);
       }
 
       if (auto s = cmd.bind_vertex_buffer(vertex_buffer_id_, 0, 0); !s.ok()) {
@@ -657,6 +710,9 @@ class StackRenderer final : public IStackRenderer {
 
   StackPassPair passes_{};
   IRenderDevice* device_ = nullptr;
+  // t34 B：两条 pass 的每帧常量容器（各自管线、各自 set，互不覆盖）。
+  std::unique_ptr<res::IBuffer> surface_ubo_;
+  std::unique_ptr<res::IBuffer> inner_ubo_;
   std::unique_ptr<res::IPipeline> surface_pipeline_;
   std::unique_ptr<res::IPipeline> inner_pipeline_;
   std::unique_ptr<mbp::IMeshFactory> mesh_factory_;

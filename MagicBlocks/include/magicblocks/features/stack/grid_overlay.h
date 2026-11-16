@@ -90,10 +90,13 @@ struct GridProjector {
 // 网格里某一格顶面的四个角（世界坐标，y = 该层顶面高度）。
 void cell_top_quad(const GridSpec& grid, const Cell& cell, float out_corners[4][3]);
 
-// 覆盖层的上传缓冲（顶点 + 索引）。调用方持有到 submit 之后。
+// 覆盖层的上传缓冲（顶点 + 索引 + 常量）。调用方持有到 submit 之后。
 struct OverlayBuffers {
   std::unique_ptr<res::IBuffer> vertex;
   std::unique_ptr<res::IBuffer> index;
+  // t34 B：viewport 常量从 push constant 迁到 UBO 后的容器。
+  // 与 vertex/index 同一条规矩 —— 命令流只记句柄，缓冲必须先于 submit 活着。
+  std::unique_ptr<res::IBuffer> uniform;
 };
 
 class IGridOverlay {

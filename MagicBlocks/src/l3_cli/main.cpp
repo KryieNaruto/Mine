@@ -435,6 +435,74 @@ bool save_png(const std::string& path, const std::vector<std::uint8_t>& rgba, in
 // ---------------------------------------------------------------- 管线描述
 
 // 笔画条带的管线：屏幕空间、无深度、预乘 alpha 混合、双面可见。
+// t34 B：把管线所有阶段的反射槽位表合并成管线级的一张，写进 desc。
+//
+// descriptor set layout 是**管线级**的（VS/FS 共用一份），只取一个阶段会让
+// 另一个阶段声明的 binding 不在 layout 里。任一步拿不到就 fail-loud。
+res::u32 assign_reflected_slots(res::PipelineDesc* d,
+                                const std::vector<res::reflect::EntryKey>& keys) {
+  std::vector<res::DescriptorSlot> merged;
+  res::u32 ubo_bytes = 0;
+  for (const res::reflect::EntryKey& key : keys) {
+    auto slots = res::reflect::make_descriptor_slots(key);
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[MB] 反射产出描述符槽位失败: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    for (const res::DescriptorSlot& sl : slots.value()) {
+      bool found = false;
+      for (res::DescriptorSlot& have : merged) {
+        if (have.set != sl.set || have.binding != sl.binding) continue;
+        found = true;
+        if (have.kind != sl.kind || have.count != sl.count ||
+            have.uniform_block_bytes != sl.uniform_block_bytes) {
+          std::fprintf(stderr, "[MB] set=%u binding=%u 在多个阶段里声明不一致\n", sl.set,
+                       sl.binding);
+          std::abort();
+        }
+        have.stage_mask |= sl.stage_mask;
+        break;
+      }
+      if (!found) merged.push_back(sl);
+    }
+  }
+  for (const res::DescriptorSlot& sl : merged) {
+    if (sl.kind == res::DescriptorKind::UniformBuffer && sl.uniform_block_bytes > ubo_bytes) {
+      ubo_bytes = sl.uniform_block_bytes;
+    }
+  }
+  d->descriptorSlots = std::move(merged);
+  d->sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
+  return ubo_bytes;
+}
+
+// t34 B：把一帧常量搬进 Uniform 缓冲并绑到指定槽位。
+//
+// 契约（读 vulkan_command.cpp 实现得出）：写的是当前 in-flight 帧那一份描述符集，
+// 同帧同管线的 draw 共享它；块下限按反射校验；缓冲须 Uniform 用途且先预取页。
+// 缓冲以 unique_ptr 出参交出 —— 命令流只记句柄，必须活到 submit 之后。
+res::Status bind_frame_ubo(res::ICommandList* cmd, res::u32 binding, const void* data,
+                           std::size_t bytes, dev::IRenderDevice* device,
+                           std::unique_ptr<res::IBuffer>* owner) {
+  res::IMemoryAllocator* alloc = device->memory_allocator();
+  if (alloc == nullptr) return res::Status::Invalid("UBO: 设备没有内存分配器");
+  if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) return rs;
+  const std::size_t size = (bytes + 15u) & ~static_cast<std::size_t>(15u);
+  std::vector<unsigned char> buf(size, 0u);
+  std::memcpy(buf.data(), data, bytes);
+  res::BufferDesc bd;
+  bd.size = static_cast<res::u32>(size);
+  bd.usage = res::BufferUsage::Uniform;
+  auto b = device->create_buffer(bd);
+  if (!b.ok()) return b.status();
+  if (auto us = b.value()->upload(buf.data(), size); !us.ok()) return us;
+  b.value()->flush_pending();
+  if (auto bs = cmd->bind_uniform_buffer(b.value()->id(), binding); !bs.ok()) return bs;
+  *owner = std::move(b.value());
+  return res::Status::Ok_();
+}
+
 res::PipelineDesc stroke_pipeline_desc(int msaa = 1) {
   res::PipelineDesc d;
   // binding 0：每顶点，stride = sizeof(StrokeVertex) = 32
@@ -509,6 +577,8 @@ res::PipelineDesc stroke_pipeline_desc(int msaa = 1) {
     }
     d.push_constant_bytes = push.value();
   }
+  // t34 B：块已迁到 UBO，槽位表直出反射（binding 号与块大小都不手写）。
+  assign_reflected_slots(&d, {res::reflect::EntryKey{"overlay", "strokeRibbonVS", "vertex"}});
   return d;
 }
 
@@ -585,6 +655,9 @@ res::PipelineDesc scene_pipeline_desc(int msaa = 1) {
     }
     d.push_constant_bytes = push.value();
   }
+  // t34 B：块已迁到 UBO，槽位表直出反射（binding 号与块大小都不手写）。
+  assign_reflected_slots(&d, {res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"},
+           res::reflect::EntryKey{"scene", "l3SceneFS", "fragment"}});
   return d;
 }
 
@@ -843,7 +916,11 @@ int cmd_paint(const Args& args) {
   pc.pad[1] = 0.0f;
   constexpr dev::u32 kStageVertex = 0x1u;
   constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
+  // t34 B：strokeRibbonVS 的每帧常量容器。命令流只记句柄，它必须活到 submit 之后。
+  std::unique_ptr<res::IBuffer> stroke_ubo;
+  if (auto s = bind_frame_ubo(cmd, /*binding=*/0, &pc, sizeof(pc), device,
+                              &stroke_ubo);
+      !s.ok()) {
     std::fprintf(stderr, "push_constants 失败: %s\n", s.message.c_str());
     return 1;
   }
@@ -1450,7 +1527,11 @@ int cmd_blocks(const Args& args) {
   pc.normal_matrix[15] = 1.0f;
   constexpr dev::u32 kStageVertex = 0x1u;
   constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
+  // t34 B：l3SceneVS 的每帧常量容器。命令流只记句柄，它必须活到 submit 之后。
+  std::unique_ptr<res::IBuffer> scene_ubo_a;
+  if (auto s = bind_frame_ubo(cmd, /*binding=*/0, &pc, sizeof(pc), device,
+                              &scene_ubo_a);
+      !s.ok()) {
     std::fprintf(stderr, "push_constants 失败: %s\n", s.message.c_str());
     return 1;
   }
@@ -1592,6 +1673,9 @@ res::PipelineDesc overlay_pipeline_desc(int msaa = 1) {
     }
     d.push_constant_bytes = push.value();
   }
+  // t34 B：块已迁到 UBO，槽位表直出反射（binding 号与块大小都不手写）。
+  assign_reflected_slots(&d, {res::reflect::EntryKey{"overlay", "overlay2dVS", "vertex"},
+           res::reflect::EntryKey{"overlay", "overlay2dFS", "fragment"}});
   return d;
 }
 
@@ -2012,7 +2096,11 @@ int cmd_gizmo(const Args& args) {
     pc.normal_matrix[5] = 1.0f;
     pc.normal_matrix[10] = 1.0f;
     pc.normal_matrix[15] = 1.0f;
-    if (!cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc).ok()) {
+  // t34 B：l3SceneVS 的每帧常量容器。命令流只记句柄，它必须活到 submit 之后。
+  std::unique_ptr<res::IBuffer> scene_ubo_b;
+  if (auto s = bind_frame_ubo(cmd, /*binding=*/0, &pc, sizeof(pc), device,
+                              &scene_ubo_b);
+      !s.ok()) {
       std::fprintf(stderr, "push_constants(scene) 失败\n");
       return 1;
     }
@@ -2037,7 +2125,11 @@ int cmd_gizmo(const Args& args) {
   }
   {
     float vp_size[2] = {static_cast<float>(w), static_cast<float>(h)};
-    if (!cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(vp_size), vp_size).ok()) {
+  // t34 B：overlay2dVS 的每帧常量容器。命令流只记句柄，它必须活到 submit 之后。
+  std::unique_ptr<res::IBuffer> overlay_ubo;
+  if (auto s = bind_frame_ubo(cmd, /*binding=*/0, vp_size, sizeof(vp_size), device,
+                              &overlay_ubo);
+      !s.ok()) {
       std::fprintf(stderr, "push_constants(overlay) 失败\n");
       return 1;
     }
@@ -2432,7 +2524,11 @@ int cmd_sketch(const Args& args) {
   pc.normal_matrix[15] = 1.0f;
   constexpr dev::u32 kStageVertex = 0x1u;
   constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
+  // t34 B：l3SceneVS 的每帧常量容器。命令流只记句柄，它必须活到 submit 之后。
+  std::unique_ptr<res::IBuffer> scene_ubo_c;
+  if (auto s = bind_frame_ubo(cmd, /*binding=*/0, &pc, sizeof(pc), device,
+                              &scene_ubo_c);
+      !s.ok()) {
     std::fprintf(stderr, "push_constants 失败: %s\n", s.message.c_str());
     return 1;
   }
