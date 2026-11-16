@@ -147,11 +147,46 @@ class VulkanPipeline final : public IPipeline {
   }
 
   // ------------------------------------------------------------ P0 描述符集(X1)
-  // 设备态且 sampled_texture_slots > 0 时非空;否则全是 VK_NULL_HANDLE。
+  // 设备态且声明了槽位时非空;否则全是 VK_NULL_HANDLE。
   VkDescriptorSetLayout vk_set_layout() const { return set_layouts_; }
   VkDescriptorPool vk_descriptor_pool() const { return desc_pool_; }
-  VkDescriptorSet vk_descriptor_set() const { return desc_set_; }
-  bool has_descriptor_set() const { return desc_set_ != VK_NULL_HANDLE; }
+
+  // ---- t15:描述符集按 in-flight 槽位分份 ----
+  //
+  // 【为什么必须分份】改造前这里只有**一份** VkDescriptorSet(dpci.maxSets=1),却在
+  // 录制期直接 vkUpdateDescriptorSets。而提交是异步的(见 submit_device_frame):
+  // 第 f 帧提交后 GPU 可能还在跑,第 f+1 帧绑一张**不同的贴图**就会把那一份 set
+  // 改写 —— 校验层不报、画面"偶发一帧串色",属于纯未定义行为。
+  //
+  // 【现在】set 的数量 = 设备的 in-flight 槽位数 N(DeviceDesc::in_flight_frames,
+  // 默认 3,合法值 {2,3};取自 IFrameSync::in_flight_count() 这个真源,不新起常量)。
+  // 写入与绑定都按**当前槽位**选那一份,在飞的 N 帧各自持有自己的 set,互不覆盖。
+  //
+  // 槽位数在**第一次需要建描述符对象时**从设备解析并固定。解析不出来(设备未就绪 /
+  // 环数不是 {2,3})时按 1 申请 —— 这不是"降级成单份继续跑",因为下面
+  // write_sampled_texture()/descriptor_set_for_slot() 会 fail-loud 拒绝越界槽位,
+  // 单份 set 永远不会被当成"N 份都在"来用。
+  u32 descriptor_ring_slots() const {
+    return desc_sets_.empty() ? 0u : static_cast<u32>(desc_sets_.size());
+  }
+  // 槽位 → 那一份 VkDescriptorSet。越界返回 VK_NULL_HANDLE(不静默夹到 0 号)。
+  VkDescriptorSet descriptor_set_for_slot(u32 slot) const {
+    return slot < desc_sets_.size() ? desc_sets_[slot] : VK_NULL_HANDLE;
+  }
+  // 0 号槽的 set(兼容既有调用方:纯软件态/未建 set 时为 VK_NULL_HANDLE)。
+  //
+  // ⚠️ **不要**在录制/回放路径用它来绑描述符集 —— 那正是 t15 修掉的 bug 形态
+  // (永远绑 0 号槽,而写入可能落在别的槽)。录制/回放必须走
+  // descriptor_set_for_slot(当前槽位)。
+  VkDescriptorSet vk_descriptor_set() const { return descriptor_set_for_slot(0); }
+  bool has_descriptor_set() const { return !desc_sets_.empty() && desc_sets_[0] != VK_NULL_HANDLE; }
+
+  // 描述符集一致性探针(测试用):最近一次**写入**落在哪个槽位上。
+  // 返回 -1 表示从未写过。它让"两帧在飞各自写自己那份"这件事可观测、可断言 ——
+  // 否则只能靠"画面看起来对",而那正是假绿的来源。
+  std::int32_t last_written_slot() const { return last_written_slot_; }
+  // 写入失败(fail-loud)的次数。测试用它证明探针真的会红。
+  std::uint32_t descriptor_write_failures() const { return desc_write_failures_; }
   // 写某个 slot 的 combined image sampler。set 必须是本管线 set_layouts_ 的子集,
   // slot 必须 < sampled_texture_slots(越界 → InvalidArgument)。
   // 注意:VkDescriptorSet 的写入**不要求**命令缓冲处于录制态,但本后端统一由
@@ -171,8 +206,51 @@ class VulkanPipeline final : public IPipeline {
   // 这里只做"带了该位"的事后校验 —— 不静默替换成一个调用方没要的对象。
   // 同理,新模型下还会校验"绑的东西和布局里声明的 DescriptorKind 一致"
   // (把 samplerCube 绑到 Texture2D 槽 → InvalidArgument,而不是让驱动采样出垃圾)。
+  //
+  // 【t15:ring_slot】目标 set 由它选(第 ring_slot 份)。越界 ⇒ InvalidArgument,
+  // 绝不夹到 0 号 —— "夹到 0"会让两帧同时写同一份 set,而那正是要修的 bug。
   device::Status write_sampled_texture(u32 slot, VkImageView view, VkSampler sampler,
-                                       bool cube_compatible = false);
+                                       bool cube_compatible = false, u32 ring_slot = 0);
+
+  // t26:把一个 VkBuffer 写成 binding 上的 uniform buffer 描述符。
+  //
+  // 契约:
+  //   - binding 声明必须是 DescriptorKind::UniformBuffer,否则 InvalidArgument
+  //     (写到采样器/SSBO 槽上 = VUID-VkWriteDescriptorSet-descriptorType-00324);
+  //   - offset 必须是 minUniformBufferOffsetAlignment 的整数倍。这条**必须在这里
+  //     校验**:不满足时是校验层 ERROR(VUID-VkWriteDescriptorSet-descriptorType-00315
+  //     系列的 offset 要求),而某些驱动会照样接受并读错位置;
+  //   - range 必须 >= 该 binding 着色器块的大小(block_bytes_for_binding)。小于块大小时
+  //     着色器读越界部分是未定义值,**画面只是"颜色不对"**,极难反推 —— 所以硬失败;
+  //   - range == 0 表示"用整块 buffer",此时按 buffer 大小判上一条。
+  //
+  // data_offset_in_buffer / bytes_used 的命名保持直白:前者是描述符里写的 offset,
+  // 后者是描述符里写的 range。两者分离是为了让"写错偏移"这种注入能被单独打靶。
+  device::Status write_uniform_buffer(u32 slot, VkBuffer buffer, std::uint64_t data_offset,
+                                      std::uint64_t bytes_used, u32 ring_slot = 0);
+
+  // 该 binding 的着色器**块大小**(字节),由反射带来。非 UniformBuffer 槽返回 0。
+  // 用于上面 range 下限校验,以及给调用方一个"buffer 该开多大"的真源。
+  u32 uniform_block_bytes(u32 binding) const;
+
+  // t15:一次描述符写入的**目标槽位**登记(供 VulkanCommandList 在写入前后
+  // 做一致性断言,见 mark_descriptor_slot_held / confirm_descriptor_slot_released)。
+  //
+  // 为什么要它:pending_slot_ 是"这一次写入打算落哪一份";它必须与
+  // descriptor_slot_held(ring_slot) 的检查配对使用 ——
+  //   - 检查放在写入**之前**(违反 → fail-loud 返回 Status,不静默覆盖);
+  //   - 记账放在提交成功**之后**(GPU 真的开始用它了)。
+  // 两者分开是因为"写进 set"本身还不构成 GPU 持有(VkDescriptorSet 的写入不需要
+  // 命令缓冲处于录制态);只有 vkQueueSubmit 发出后那一份 set 才可能正在被读。
+  void set_pending_descriptor_slot(u32 slot) { pending_desc_slot_ = slot; }
+  u32 pending_descriptor_slot() const { return pending_desc_slot_; }
+  // 槽位当前是否"被 GPU 持有"(该槽已提交且 fence 尚未确认)。
+  // 越界返回 false(越界本身由 write_sampled_texture 报 Invalid)。
+  bool descriptor_slot_held(u32 slot) const;
+  // 提交成功后调用:把那一位标成"GPU 持有",直到该槽 fence 确认(由 VulkanSyncCore
+  // 在 begin_frame / wait_slot_fence / drain 里清)。**必须在 vkQueueSubmit 之后调**,
+  // 之前调等于谎报(那一份 set 当时还没有任何 GPU 工作在用)。
+  void mark_descriptor_slot_submitted(u32 slot);
 
   // 该 binding 声明的资源种类。
   //
@@ -223,14 +301,39 @@ class VulkanPipeline final : public IPipeline {
   // P0(X1):sampled_texture_slots > 0 时才建。set=0,binding=0..slots-1。
   VkDescriptorSetLayout set_layouts_ = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
-  VkDescriptorSet desc_set_ = VK_NULL_HANDLE;
+  // 按 in-flight 槽位分份的描述符集(见上方 descriptor_ring_slots 的长注释)。
+  std::vector<VkDescriptorSet> desc_sets_;
+  std::int32_t last_written_slot_ = -1;
+  std::uint32_t desc_write_failures_ = 0;
+  // 最近一次写入的目标槽位(0 也是合法值,所以用 "已提交过" 之外的方式区分:
+  // has_pending_desc_slot_ 才是"有没有登记过")。
+  u32 pending_desc_slot_ = 0;
+  bool has_pending_desc_slot_ = false;
   // 生效的描述符槽位表(两份来源互斥,见 create_descriptor_objects):
   //   - desc_.descriptorSlots 非空 → 原样拷一份到这里;
   //   - 否则按 sampled_texture_slots 合成 N 个 Texture2D 槽(binding=i, stage=VF)。
   // 空 = 本管线不声明任何描述符(不建 set)。
   std::vector<resources::DescriptorSlot> descriptor_slots_;
+
+  // t26 变异证明支撑:把 UBO 描述符的 descriptorType 故意写成 STORAGE_BUFFER。
+  //
+  // 为什么以成员形式存在而不是让测试改源码:阴性对照要能**单独跑一次**、
+  // 每次都留下原始输出,而不是改一处源码、重建、再改回来 —— 那种做法里
+  // "到底跑的是哪个版本"无法自证。
+  //
+  // 默认 false,正常路径一字不差;仅测试显式打开。
+  bool uniform_write_uses_storage_type_ = false;
+
+ public:
+  // 仅供测试的注入点(见上一条成员的说明)。生产代码不得调用。
+  void set_uniform_write_uses_storage_type_for_test(bool v) { uniform_write_uses_storage_type_ = v; }
+
+ private:
   // 建描述符集的对象(顺序与销毁相反)。
   device::Status create_descriptor_objects();
+  // 描述符环的槽位数 N(= 设备的 in-flight 槽位数,取自 VulkanSyncCore 这个真源)。
+  // 解析不到时返回 1(纯软件态 / 设备未就绪:那种情况下没有异步提交,1 份就是对的)。
+  u32 resolve_descriptor_ring_slots() const;
 
   // 纯软件态下"已创建"的标记(hash/校验通过即为 true)。
   bool soft_ready_ = false;

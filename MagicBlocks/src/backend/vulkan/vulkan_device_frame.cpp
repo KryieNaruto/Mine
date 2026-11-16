@@ -46,6 +46,7 @@
 #include "backend/vulkan/vulkan_buffer.h"
 #include "backend/vulkan/vulkan_command.h"
 #include "backend/vulkan/vulkan_frame_target.h"
+#include "backend/vulkan/vulkan_pass.h"
 #include "backend/vulkan/vulkan_pipeline.h"
 #include "backend/vulkan/vulkan_resource_common.h"
 #include "backend/vulkan/vulkan_texture.h"
@@ -63,182 +64,11 @@ Status fail_cmd(std::uint32_t index, const char* what, const std::string& why) {
                          ")" + why);
 }
 
-VkAttachmentLoadOp load_op(bool clear) {
-  return clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-}
+// PassShape / create_pass / load_op 已提到 backend/vulkan/vulkan_pass.{h,cpp}:
+// 管线创建期(IShaderProgram)也要拿到**同一张** pass,见该头的说明。
 
 VkIndexType to_vk_index(IndexFormat f) {
   return f == IndexFormat::UInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-}
-
-// begin_pass 的附件形状(与 vulkan_pipeline.cpp 的 create_render_pass 同口径:// color 恒 RGBA8;有深度附件时第二张附件挂 D16;MSAA 时再追加一张 resolve)。
-struct PassShape {
-  VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
-  bool has_depth = false;
-  VkFormat depth_format = VK_FORMAT_D16_UNORM;
-  // MSAA 采样数。> 1 时 create_pass 会追加一张单采样 resolve 附件,
-  // framebuffer 也必须相应多挂一张 resolve 视图(见 begin_pass 分支)。
-  std::uint32_t samples = 1;
-  // true = 颜色附件来自交换链图像。交换链图像 acquire 之后处于
-  // PRESENT_SRC_KHR 布局，present 之前也必须回到 PRESENT_SRC_KHR，
-  // 否则 vkQueuePresentKHR 会因为布局不符而丢帧（哪怕图已经画好了）。
-  bool from_swapchain = false;
-  // 颜色附件是否在 begin_pass 时 clear。
-  //
-  // ⚠️ 这**不是**装饰性字段:它直接决定 loadOp。
-  // 同一帧内多个 pass 画到**同一个 target**(F-VX 的表面 pass → 内面 pass → 网格
-  // 指示 pass)时,只有第一个 pass 该 clear,后面两个必须 LOAD —— 否则第二个
-  // pass 一 begin 就把第一个 pass 画好的积木擦成清屏色。
-  //
-  // 曾经的 bug:这里没有该字段,att[0].loadOp 硬编码 CLEAR,于是无论调用方传
-  // clear_color=false 与否都清屏。表现为 `magicblocks-l3-cli stack` 默认参数
-  // 下背景恒为 #000000(网格指示 pass 把前两个 pass 的结果擦掉),
-  // 而 `--grid-overlay off` 时背景正常 #0f121a —— 因为少了一个 pass 就没人擦。
-  bool clear_color = true;
-  bool clear_depth = true;
-};
-
-VkRenderPass create_pass(VkDevice device, const PassShape& shape, std::string* err) {
-  // 附件排布: [0]=color, [1]=depth(有深度时), [2]=color resolve(MSAA 时)
-  // MSAA 的 resolve 附件**必须是最后一个下标**,因为它总是在颜色/深度之后追加。
-  VkAttachmentDescription att[3] = {};
-  att[0].format = shape.color_format;
-  att[0].samples = static_cast<VkSampleCountFlagBits>(shape.samples);
-  att[0].loadOp = load_op(shape.clear_color);
-  att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-  att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-  att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-  if (shape.from_swapchain) {
-    // 交换链图像：从 PRESENT_SRC_KHR 来、回到 PRESENT_SRC_KHR 去。
-    // loadOp=LOAD 时初态**不得**为 UNDEFINED(VUID-VkAttachmentDescription-format-06699)，
-    // 只有 CLEAR 时才可以（清屏不读旧内容）。
-    att[0].initialLayout = shape.clear_color ? VK_IMAGE_LAYOUT_UNDEFINED
-                                             : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    att[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-  } else {
-    att[0].initialLayout = shape.clear_color ? VK_IMAGE_LAYOUT_UNDEFINED
-                                             : VK_IMAGE_LAYOUT_GENERAL;
-    att[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;  // 读回的约定末态(见 vulkan_target.cpp)
-  }
-
-  std::uint32_t count = 1;
-  if (shape.has_depth) {
-    att[1].format = shape.depth_format;
-    att[1].samples = static_cast<VkSampleCountFlagBits>(shape.samples);
-    att[1].loadOp = load_op(shape.clear_depth);
-    att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    // loadOp 与 initialLayout 必须成对自洽（VUID-VkAttachmentDescription-format-06699）：
-    //   CLEAR → initialLayout 可以 UNDEFINED（清屏不读旧内容）
-    //   LOAD  → initialLayout **不得**为 UNDEFINED，必须说明深度当前在哪个布局
-    // 同帧第二个及以后的 pass 要保留前序 pass 的深度（clear_depth=false → LOAD），
-    // 此时深度图就是处在上一 pass 的末态 GENERAL。
-    att[1].initialLayout = shape.clear_depth ? VK_IMAGE_LAYOUT_UNDEFINED
-                                             : VK_IMAGE_LAYOUT_GENERAL;
-    att[1].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-    count = 2;
-  }
-
-  // MSAA resolve 附件(断点 B)。
-  //
-  // 多重采样颜色图像渲染结束后,必须 resolve 成单采样图像才能读回;
-  // 没有 pResolveAttachments 时读回拿到的是未定义内容(或第一个采样点)。
-  // 位置固定在 count(即最后一个),与 vulkan_draw.cpp / vulkan_pipeline.cpp 一致。
-  const bool resolve = shape.samples > 1;
-  std::uint32_t resolve_index = 0;
-  if (resolve) {
-    resolve_index = count;
-    att[resolve_index].format = shape.color_format;
-    att[resolve_index].samples = VK_SAMPLE_COUNT_1_BIT;
-    att[resolve_index].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // resolve 会覆盖
-    att[resolve_index].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    att[resolve_index].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    att[resolve_index].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    att[resolve_index].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    // 末态与单采样时颜色附件完全一致,保证读回路径不用分支。
-    att[resolve_index].finalLayout = att[0].finalLayout;
-    ++count;
-  }
-
-  VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-  VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-  VkAttachmentReference resolve_ref{resolve_index, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-  VkSubpassDescription sub{};
-  sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-  sub.colorAttachmentCount = 1;
-  sub.pColorAttachments = &color_ref;
-  sub.pDepthStencilAttachment = shape.has_depth ? &depth_ref : nullptr;
-  sub.pResolveAttachments = resolve ? &resolve_ref : nullptr;
-
-  // subpass 依赖(2026-11-11 补全:原来只有 1 条 EXTERNAL→0,缺出口依赖与深度写 mask)。
-  //
-  // ⚠️ **入口依赖 EXTERNAL→0 只能补、不能删**:没有它,loadOp=CLEAR 与随后的着色写入
-  // 之间没有任何同步点,Vulkan 规范里这是"隐性竞争",SwiftShader 上表现为整片被清掉
-  // (画不出东西),而且**不会报错** —— 与"render pass 不兼容"同属最难查的一类。
-  //
-  // 三条依赖各管一件事:
-  //   1) EXTERNAL→0:进入 pass 前(clear / load / layout 转换)必须等上一步的写完成。
-  //      srcStage 从 TOP_OF_PIPE 起(而不是 COLOR_ATTACHMENT_OUTPUT):上游可能是
-  //      TRANSFER(vkCmdClearColorImage)、也可能是别的 pass 的 COLOR_ATTACHMENT_OUTPUT。
-  //      dstAccessMask 补上 DEPTH_STENCIL_ATTACHMENT_WRITE —— 原来只有颜色写,
-  //      深度清屏/深度写没有对应的可见性保证。
-  //   2) 0→EXTERNAL:pass 末尾的写(以及 MSAA resolve)必须对后续访问可见:
-  //      离屏路径后续是 TRANSFER_READ(读回)、交换链路径是 vkQueuePresentKHR。
-  //      少了这条,读回/上屏可能看到旧的或部分写入的内容。
-  //   3) 为什么与"进 pass 前的手动 barrier"不冲突:两者是**串联**的 ——
-  //      手动 barrier(如 vulkan_ui_overlay.cpp 里的 UNDEFINED→GENERAL→COLOR_ATTACHMENT_OPTIMAL)
-  //      负责**布局转换**,它在 vkCmdBeginRenderPass 之前就完成了布局切换;
-  //      本依赖负责**执行/可见性**(srcAccessMask/dstAccessMask),不涉及布局。
-  //      当 attachment 的 initialLayout 与执行 barrier 得到的布局一致时,规范规定
-  //      render pass 内不再插入隐式布局转换,依赖里也就不需要 layout 字段。
-  //      submit_device_frame 这一路是 initialLayout 由 pass 自己声明(UNDEFINED/GENERAL/
-  //      PRESENT_SRC),隐式转换发生在 subpass 的第一次访问点 —— 由依赖 1 守。
-  VkSubpassDependency deps[2] = {};
-  deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-  deps[0].dstSubpass = 0;
-  deps[0].srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-  deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-  deps[0].srcAccessMask = 0;
-  deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  if (shape.has_depth) {
-    // 深度:清屏与深度测试都要看到"上一步写完"的缓冲,写深度也必须被同步。
-    deps[0].dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-  }
-  deps[0].dependencyFlags = 0;
-
-  // 出口依赖。交换链图上 present 由**信号量**守(submit 的 render_finished),
-  // 但 render pass 内的写对后续 TRANSFER_READ(读回)仍需要显式的可见性保证。
-  deps[1].srcSubpass = 0;
-  deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-  deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  deps[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-  deps[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-  if (shape.has_depth) {
-    deps[1].srcStageMask |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    deps[1].srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-  }
-  deps[1].dependencyFlags = 0;
-
-  VkRenderPassCreateInfo ci{};
-  ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-  ci.attachmentCount = count;
-  ci.pAttachments = att;
-  ci.subpassCount = 1;
-  ci.pSubpasses = &sub;
-  ci.dependencyCount = 2;
-  ci.pDependencies = deps;
-  VkRenderPass rp = VK_NULL_HANDLE;
-  const VkResult r = vkCreateRenderPass(device, &ci, nullptr, &rp);
-  if (r != VK_SUCCESS) {
-    *err = fmt_err("submit_device_frame: vkCreateRenderPass", r);
-    return VK_NULL_HANDLE;
-  }
-  return rp;
 }
 
 }  // namespace
@@ -401,6 +231,30 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
     return nullptr;
   };
 
+  // ---- t15:回放绑第几份描述符集 ----
+  //
+  // 槽位**不在这里算**,直接取录制期记下的那一个值(list.descriptor_ring_slot())。
+  //
+  // 这是本节唯一要紧的设计:录制期(record_sampled_binding)写第几份 set,
+  // 回放期就绑第几份,两者必须是**同一个数**,而不是"两边各自按同一套规则算一遍"。
+  // 后者看着等价,实际等价性要跨越外部 begin 的时序、外部读回路径、
+  // 无同步核心时的退化分支等若干条件才成立 —— 只要有一处对不齐,结果就是
+  // "绑了一份没写过的 set":校验层不报,画面静默用上一帧的贴图或默认描述符(全黑)。
+  //
+  // 取录制期的记账还消掉了一个真实的时序歧义:外部 begin(OffscreenTarget::
+  // readback_rgba8 那条路)会把录制的 begin_frame 提前,等到这里执行时
+  // 核心帧号是否已推进、current_slot() 指向哪个槽,取决于路径细节;
+  // 而录制期自己看到的槽位是确定的,直接用它就没有这个歧义。
+  //
+  // 本帧若没录过采样绑定,这个值无意义 —— 但下面的回放分支只在真的遇到
+  // BindSampledTexture / BindSampledCube 命令时才会用到它,而那些命令正是
+  // 录制期写下它的原因,所以不会读到未初始化的语义。
+  const std::uint32_t ring_slot = list.descriptor_ring_slot();
+  // 本帧回放过程中"真的绑定过描述符集"的管线槽位对(去重后按槽位记账)。
+  // 只有真的执行了 vkCmdBindDescriptorSets + 随后 vkQueueSubmit,那一份 set 才
+  // 可能正在被 GPU 读 —— 记账必须与实际下发严格对应(与 pages/buffers 同口径)。
+  std::vector<std::uint32_t> desc_slots_bound;
+
   for (std::size_t k = 0; k < cmds.size(); ++k) {
     const RecordedCommand& c = cmds[k];
     const std::uint32_t idx = static_cast<std::uint32_t>(k);
@@ -503,7 +357,19 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
           pr.rp = pass_pipeline->vk_render_pass();
           pr.rp_owned = false;
         } else {
-          pr.rp = create_pass(ctx.device, shape, &err);
+          // ★ 走**设备级共享缓存**(vulkan_pass.h),不是每次新建。
+          //
+          // 为什么必须共享:IShaderProgram 的图形管线建出来时 VkGraphicsPipelineCreateInfo
+          // ::renderPass 指向的就是这个缓存里的那张。如果这里另建一张"看起来一样"的
+          // pass,两者的兼容性只能靠字段逐项比 —— 而**忘比一个字段的后果是
+          // 每条 vkCmdDraw 被静默丢弃(02684),像素断言照样绿**。
+          // 同一个对象则不存在这个问题。
+          //
+          // 顺带修掉一个持久隐患:原先每帧每 pass 建一张、压进槽位的退休栈,
+          // 对象数随帧数线性增长,且销毁时机依赖 N 帧退休——共享后同形状恒一张,
+          // 生命周期由设备析构前的 release_device_pass_cache() 统一收尾。
+          pr.rp = device_pass_cache(ctx.device).acquire(shape, &err);
+          pr.rp_owned = false;  // 缓存持有,不是本帧持有 → 不进退休栈
           if (pr.rp == VK_NULL_HANDLE) {
             s = Status::InitFailed(err);
             break;
@@ -812,9 +678,22 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         // **命名槽位表(bind_sampled_texture_at)走的也是这条 op** —— 两种语义只有
         // 录制期的"binding 号 vs array 下标"校验不同,回放动作完全一样:
         // 描述符已在录制期写进该管线的 set,这里只需把整个 set 绑上。
-        const VkDescriptorSet ds = pipe->vk_descriptor_set();
+        // t15:绑**本帧那一份**,不是 0 号。录制期写入的也是这一份
+        // (vulkan_command.cpp 用同一条规则算槽位),两边必须逐位相同。
+        const VkDescriptorSet ds = pipe->descriptor_set_for_slot(ring_slot);
+        if (ds == VK_NULL_HANDLE) {
+          s = fail_cmd(idx, "bind_sampled_texture",
+                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                           " 对应的描述符集为空(管线只建了 " +
+                           std::to_string(pipe->descriptor_ring_slots()) + " 份)");
+          break;
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
                                 1, &ds, 0, nullptr);
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+            desc_slots_bound.end()) {
+          desc_slots_bound.push_back(ring_slot);
+        }
         break;
       }
       case CommandOp::BindSampledCube: {
@@ -840,9 +719,61 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
                        ": 该管线没有描述符集(descriptorSlots 为空?),无法重放绑定");
           break;
         }
-        const VkDescriptorSet cds = pipe->vk_descriptor_set();
+        const VkDescriptorSet cds = pipe->descriptor_set_for_slot(ring_slot);
+        if (cds == VK_NULL_HANDLE) {
+          s = fail_cmd(idx, "bind_sampled_cube",
+                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                           " 对应的描述符集为空(管线只建了 " +
+                           std::to_string(pipe->descriptor_ring_slots()) + " 份)");
+          break;
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
                                 1, &cds, 0, nullptr);
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+            desc_slots_bound.end()) {
+          desc_slots_bound.push_back(ring_slot);
+        }
+        break;
+      }
+      case CommandOp::BindUniformBuffer: {
+        // t26:参数类常数(uniform buffer)绑定的回放。
+        //
+        // 与 BindSampledTexture/Cube 的区别:那两条的描述符写入**在录制期**就走完了
+        // (record_sampled_binding 里直接 vkUpdateDescriptorSets),回放只负责
+        // vkCmdBindDescriptorSets。UBO 同理 —— 录制期 write_uniform_buffer 已写入,
+        // 回放这里只绑 set。
+        //
+        // 单独列一条而不是落进 default:default 是硬失败,不列就一定会炸;
+        // 列出来同时说明"这条 op 是被有意支持的"。
+        if (!in_pass) {
+          s = fail_cmd(idx, "bind_uniform_buffer", ": 不在 pass 内");
+          break;
+        }
+        VulkanPipeline* pipe = pipeline_before(idx);
+        if (pipe == nullptr || !pipe->has_vk_pipeline()) {
+          s = fail_cmd(idx, "bind_uniform_buffer", ": 此前没有绑定本设备的 VulkanPipeline");
+          break;
+        }
+        if (!pipe->has_descriptor_set()) {
+          s = fail_cmd(idx, "bind_uniform_buffer",
+                       ": 该管线没有描述符集(descriptorSlots 为空?),无法重放绑定");
+          break;
+        }
+        // t15:绑**本帧那一份** —— 录制期写入的也是这一份(两边同源规则)。
+        const VkDescriptorSet uds = pipe->descriptor_set_for_slot(ring_slot);
+        if (uds == VK_NULL_HANDLE) {
+          s = fail_cmd(idx, "bind_uniform_buffer",
+                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                           " 对应的描述符集为空(管线只建了 " +
+                           std::to_string(pipe->descriptor_ring_slots()) + " 份)");
+          break;
+        }
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
+                                1, &uds, 0, nullptr);
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+            desc_slots_bound.end()) {
+          desc_slots_bound.push_back(ring_slot);
+        }
         break;
       }
       default: {
@@ -940,6 +871,13 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
       destroy_now();
       return Status::DeviceLost(fmt_err("submit_device_frame: 提交", sr));
     }
+    // ---- t15:提交已发出 ⇒ 本帧用过的那些描述符集现在真的可能被 GPU 读 ----
+    //
+    // 置 holds_gpu_data 之后,任何"想改写这一份 set"的写入都会在
+    // VulkanPipeline::write_sampled_texture 里被 fail-loud 拒绝,而不是静默覆盖。
+    // 清标记由 VulkanSyncCore 在该槽 fence 确认时完成(begin_frame /
+    // wait_slot_fence / drain),与"槽位可复用"是同一个条件 —— 不引入新的等待点。
+    slot.holds_gpu_data = !desc_slots_bound.empty();
   }
 
   // 对象交给槽位托管(提交已发出,不能再立刻销毁)。

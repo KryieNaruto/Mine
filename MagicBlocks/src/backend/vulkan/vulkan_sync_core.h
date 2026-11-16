@@ -116,6 +116,25 @@ struct FrameSlot {
   VkFence in_flight = VK_NULL_HANDLE;             // submit → 槽位复用
   VkCommandBuffer cmd = VK_NULL_HANDLE;           // 持久复用(vkResetCommandBuffer)
   FrameRetireList retire;                         // 本槽位延迟销毁栈
+
+  // ---- t15:「这一槽持有 GPU 侧数据(描述符集)」的可失败断言依据 ----
+  //
+  // 【要挡的 bug】描述符集按 in-flight 槽位分了 N 份之后,若录制时把**上一帧**的
+  // 槽位号带过来(典型:缓存了 slot 却没刷新),就会去改写一帧仍在 GPU 上执行的
+  // 那一份 set。校验层对这种写法**完全不报**(它只看 layout 兼容性),画面表现为
+  // "偶发一帧串色",不可复现。
+  //
+  // 【为什么不能靠 fence 句柄直接查】VkFence 没有"是否已 signal"的查询接口
+  // (vkGetFenceStatus 是 CUDA 的,不是 Vulkan 的)。所以这里显式记账:
+  //   置 true :本槽提交出去之后(vkQueueSubmit 已发出,GPU 可能在读);
+  //   置 false:**凡把本槽 fence 等到确认的地方**都要清 —— begin_frame /
+  //            wait_slot_fence / wait_latest_frame / drain,四条一条不落。
+  //            它们与「槽位可以复用」是同一个条件,所以必须同进同退:
+  //            少清一处,该格的 true 就永久残留,此后往这一槽写描述符会被
+  //            write_sampled_texture 的闸门无理由拒绝 —— 闸门本身变成故障源。
+  // ⚠️ 初始值必须是 false:首轮 begin_frame 会等到一颗"创建时置 signaled"的 fence,
+  //    故意让第一次调用就能通过(wait_timeout 的老坑)。
+  bool holds_gpu_data = false;
 };
 
 // N 槽环形帧同步。N = DeviceDesc::in_flight_frames ∈ {2,3},由设备校验。

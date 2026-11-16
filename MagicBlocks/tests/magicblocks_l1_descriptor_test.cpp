@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 #include "magicblocks/resources/shader_reflection.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -30,6 +31,8 @@
 
 #include "magicblocks/device/render_device.h"
 #include "magicblocks/device/render_target.h"
+#include "magicblocks/primitives/batch.h"
+#include "magicblocks/primitives/mesh.h"
 #include "magicblocks/resources/command.h"
 #include "magicblocks/resources/descriptor.h"
 #include "magicblocks/resources/handles.h"
@@ -45,6 +48,8 @@
 namespace mb = magicblocks;
 namespace res = magicblocks::resources;
 namespace backend = magicblocks::backend;
+namespace dev = magicblocks::device;
+namespace mbp = magicblocks::primitives;
 
 namespace {
 
@@ -422,6 +427,13 @@ std::unique_ptr<res::ITexture> make_texture(mb::device::IRenderDevice& d) {
     ADD_FAILURE() << "upload: " << u.message;
     return nullptr;
   }
+  // upload() 只入队;不 flush 的话 VkImage 停在 UNDEFINED。本文件只绑定不绘制,
+  // 所以以前这里漏了 flush 也不会红 —— 正是「测试绿、功能坏」。补上以对齐真实用法。
+  const res::Status f = t.value()->flush();
+  if (!f.ok()) {
+    ADD_FAILURE() << "flush: " << f.message;
+    return nullptr;
+  }
   return t.take();
 }
 
@@ -442,6 +454,13 @@ std::unique_ptr<res::ICubeMap> make_cube(mb::device::IRenderDevice& d) {
       ADD_FAILURE() << "upload_face(" << f << "): " << u.message;
       return nullptr;
     }
+  }
+  // 与 2D 同理:upload_face 只入队,GPU 拷贝与布局转换都在 flush() 里(见
+  // vulkan_cubemap.cpp 文件头注释「一次 flush 转整图」)。这里以前同样漏了。
+  const res::Status f = c.value()->flush();
+  if (!f.ok()) {
+    ADD_FAILURE() << "cube flush: " << f.message;
+    return nullptr;
   }
   return c.take();
 }
@@ -618,4 +637,844 @@ TEST(DescriptorSlots, BothModelsAtOnceIsRejectedOnDevice) {
   auto pr = d->create_pipeline(pd);
   ASSERT_FALSE(pr.ok()) << "两套描述符模型同时声明必须在设备态也被拒";
   EXPECT_NE(pr.message().find("descriptorSlots"), std::string::npos) << pr.message();
+}
+
+// ============================================================================
+// 四、纹理上传契约:upload 之后**必须**能提交,否则 2D 纹理的 VkImage
+//     永远停在 UNDEFINED,第一次被采样就是 VUID-vkCmdDraw-None-09600
+// ============================================================================
+//
+// 为什么这一节必须"真的画一帧",而不是像上面那样只提交命令流:
+//   上面两条 OnDevice 用例 bind 完就 submit,**一条 draw 都没有**。09600 是
+//   "绘制时采样了一张布局不是 SHADER_READ_ONLY_OPTIMAL 的图" —— 没有 draw 就
+//   不可能触发。缺陷因此躲过了整套描述符用例:测试绿,功能坏。
+//
+// 这也是 t25 的核心教训:断言的**作用域**要和缺陷的**触发点**对齐。绑描述符
+// 只证明了"描述符集里写了这张图的视图",没证明"这张图的内容已经到位"。
+//
+// 用的 shader 是 l3SceneTextured(VS 与 FS 都采样 uStampTex):采样发生在
+// **顶点阶段**,一个 4x4 的 quad 就能让每个顶点都命中,整帧不会因为"没覆盖到
+// 采样点"而侥幸不报错。
+
+namespace {
+
+// l3SceneTextured 的管线描述:顶点布局从**反射**取,不手写。
+//
+// 本文件开头记过一次教训:手写"只要能建出管线"的极简布局,会让三条设备态用例
+// 命中 VUID-...-Input-08733 并且照样 PASSED。这里不再重蹈。
+res::PipelineDesc textured_pipeline_desc() {
+  res::PipelineDesc d;
+  auto layout = mb::resources::reflect::make_vertex_layout(
+      mb::resources::reflect::EntryKey{"scene", "l3SceneTexturedVS", "vertex"});
+  if (!layout.ok()) {
+    ADD_FAILURE() << "反射产出 l3SceneTexturedVS 顶点布局失败: " << layout.status().message;
+    return d;
+  }
+  d.vertexLayout = layout.value();
+
+  res::ShaderModule vs;
+  vs.stage = res::ShaderStage::Vertex;
+  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneTexturedVS);
+  vs.size_bytes = magicblocks::shaders::kL3SceneTexturedVSSize;
+  vs.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kL3SceneTexturedVS");
+  d.stages.push_back(vs);
+
+  res::ShaderModule fs;
+  fs.stage = res::ShaderStage::Fragment;
+  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kL3SceneTexturedFS);
+  fs.size_bytes = magicblocks::shaders::kL3SceneTexturedFSSize;
+  fs.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kL3SceneTexturedFS");
+  d.stages.push_back(fs);
+
+  d.blend.enabled = false;
+  d.depth.depthTest = false;
+  d.depth.depthWrite = false;
+  d.raster.cull = res::CullMode::None;
+  // push 尺寸同样从反射算(两个阶段取较大者),不写死 128。
+  std::uint32_t push = 0;
+  for (const res::ShaderModule& m : d.stages) {
+    auto pc = mb::resources::reflect::find_push_constants_by_entry(m.entry_point);
+    if (!pc.ok() || pc.value()->size_bytes <= push) continue;
+    push = pc.value()->size_bytes;
+  }
+  d.push_constant_bytes = push;
+  // binding 0 = uStampTex(反射已核对:VS/FS 都是 set0/binding0)。
+  d.descriptorSlots = {slot(0, DescriptorKind::Texture2D, kVert | kFrag)};
+  return d;
+}
+
+constexpr res::u32 kDrawSide = 16;
+
+// 一次"上传 → 绑定 → 真的画"的完整帧。
+//
+// submit_flush=false 时**故意不调 flush()** —— 那是变异体(对照组),用来证明
+// 本用例真的能抓到"忘记提交"这个缺陷,而不是恒绿。
+struct DrawFrame {
+  bool ok = false;
+  std::string error;
+  dev::u32 validation_errors = 0;
+  std::vector<std::uint8_t> px;
+};
+
+DrawFrame draw_textured_frame(dev::IRenderDevice& device, bool submit_flush) {
+  DrawFrame out;
+  auto* alloc = device.memory_allocator();
+  if (alloc == nullptr) {
+    out.error = "设备没有内存分配器";
+    return out;
+  }
+  for (res::MemoryKind kind :
+       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Texture,
+        res::MemoryKind::Staging}) {
+    if (auto s = alloc->reserve_pages(kind, 2); !s.ok()) {
+      out.error = "reserve_pages 失败: " + s.message;
+      return out;
+    }
+  }
+
+  // ---- 1) 2D 纹理:upload() 之后按契约 flush() 提交 ----
+  res::TextureDesc td;
+  td.extent = {kDrawSide, kDrawSide};
+  td.format = dev::Format::RGBA8_UNORM;
+  auto tex = device.create_texture(td);
+  if (!tex.ok()) {
+    out.error = "create_texture: " + tex.message();
+    return out;
+  }
+  // 全白:片元里 base = vColor.rgb * stampR,白贴图让颜色只由实例基色决定,
+  // 于是"贴图没到位"不会掩盖成"颜色算错",两个故障点可以分开判。
+  const std::vector<std::uint8_t> white(static_cast<std::size_t>(kDrawSide) * kDrawSide * 4u, 0xFF);
+  if (auto s = tex.value()->upload(white.data(), white.size()); !s.ok()) {
+    out.error = "texture upload: " + s.message;
+    return out;
+  }
+  if (submit_flush) {
+    if (auto s = tex.value()->flush(); !s.ok()) {
+      out.error = "texture flush: " + s.message;
+      return out;
+    }
+  }
+
+  auto sm = device.create_sampler(linear_sampler());
+  if (!sm.ok()) {
+    out.error = "create_sampler: " + sm.message();
+    return out;
+  }
+  res::ISampler* smp = sm.value().get();
+
+  // ---- 2) 几何:一个 4x4 的 quad(顶点流 0,MeshVert 48B) ----
+  // 顶点流 0 直接复用 mbp::Vertex —— 它本身就是"48 字节 + 与反射逐条对齐"的
+  // 那个真值源(mesh.h 里有 static_assert,偏移见其文件头注释:
+  // position 0 / normal 16 / color 32 / uv 36)。
+  //
+  // 这里**不要**再手写一个"看起来一样"的结构体:第一次写的时候我漏算了
+  // normal 后的 4 字节填充,static_assert 立刻炸出来 —— 而这正是本项目
+  // 反复踩过的"手写布局与反射分叉"那一类错误。用现成类型把它从根上去掉。
+  static_assert(sizeof(mbp::Vertex) == 48, "顶点流 0 的 stride 必须与反射一致");
+  const float h = 0.8f;
+  auto mk = [](float x, float y, float u, float v) {
+    mbp::Vertex vt;
+    vt.position[0] = x;
+    vt.position[1] = y;
+    vt.position[2] = 0.0f;
+    vt.normal[0] = 0.0f;
+    vt.normal[1] = 0.0f;
+    vt.normal[2] = 1.0f;
+    vt.color[0] = 255;
+    vt.color[1] = 255;
+    vt.color[2] = 255;
+    vt.color[3] = 255;
+    vt.uv[0] = u;
+    vt.uv[1] = v;
+    return vt;
+  };
+  const mbp::Vertex verts[4] = {
+      mk(-h, -h, 0.0f, 0.0f),
+      mk(h, -h, 1.0f, 0.0f),
+      mk(h, h, 1.0f, 1.0f),
+      mk(-h, h, 0.0f, 1.0f),
+  };
+  const std::uint32_t idx[6] = {0, 1, 2, 0, 2, 3};
+
+  res::BufferDesc vbd;
+  vbd.size = sizeof(verts);
+  vbd.usage = res::BufferUsage::Vertex;
+  auto vb = device.create_buffer(vbd);
+  if (!vb.ok()) {
+    out.error = "create_buffer(vertex): " + vb.message();
+    return out;
+  }
+  if (auto s = vb.value()->upload(verts, sizeof(verts)); !s.ok()) {
+    out.error = "vertex upload: " + s.message;
+    return out;
+  }
+  vb.value()->flush_pending();
+
+  res::BufferDesc ibd;
+  ibd.size = sizeof(idx);
+  ibd.usage = res::BufferUsage::Index;
+  auto ib = device.create_buffer(ibd);
+  if (!ib.ok()) {
+    out.error = "create_buffer(index): " + ib.message();
+    return out;
+  }
+  if (auto s = ib.value()->upload(idx, sizeof(idx)); !s.ok()) {
+    out.error = "index upload: " + s.message;
+    return out;
+  }
+  ib.value()->flush_pending();
+
+  // ---- 3) 实例数据:恒等模型矩阵 + 纯红基色 ----
+  mbp::InstanceAttribs inst{};
+  inst.model[0] = 1.0f;
+  inst.model[5] = 1.0f;
+  inst.model[10] = 1.0f;
+  inst.model[15] = 1.0f;
+  inst.base_color[0] = 1.0f;
+  inst.base_color[1] = 0.0f;
+  inst.base_color[2] = 0.0f;
+  inst.base_color[3] = 1.0f;
+  inst.roughness = 1.0f;
+
+  res::BufferDesc ib2d;
+  ib2d.size = sizeof(inst);
+  ib2d.usage = res::BufferUsage::Vertex;
+  auto inb = device.create_buffer(ib2d);
+  if (!inb.ok()) {
+    out.error = "create_buffer(instance): " + inb.message();
+    return out;
+  }
+  if (auto s = inb.value()->upload(&inst, sizeof(inst)); !s.ok()) {
+    out.error = "instance upload: " + s.message;
+    return out;
+  }
+  inb.value()->flush_pending();
+
+  // ---- 4) 管线 + 目标 ----
+  auto pr = device.create_pipeline(textured_pipeline_desc());
+  if (!pr.ok()) {
+    out.error = "create_pipeline: " + pr.message();
+    return out;
+  }
+  res::IPipeline* pipe = pr.value().get();
+
+  dev::TargetDesc tgd;
+  tgd.kind = dev::TargetDesc::Kind::Offscreen;
+  tgd.extent = {kDrawSide, kDrawSide};
+  tgd.with_depth = false;
+  tgd.format = dev::Format::RGBA8_UNORM;
+  auto tgt = device.create_offscreen_target(tgd);
+  if (!tgt.ok()) {
+    out.error = "create_offscreen_target: " + tgt.message();
+    return out;
+  }
+
+  auto cl = device.create_command_list();
+  if (!cl.ok()) {
+    out.error = "create_command_list: " + cl.message();
+    return out;
+  }
+  res::ICommandList* cmd = cl.value().get();
+
+  // 句柄 → 对象的登记是公共面之外的一步(见上文 OnDevice 用例的说明)。
+  auto* vcl = dynamic_cast<backend::VulkanCommandList*>(cmd);
+  if (vcl == nullptr) {
+    out.error = "拿不到 VulkanCommandList";
+    return out;
+  }
+  if (auto s = vcl->remember_texture_sampler(tex.value()->id(), tex.value().get(), smp->id(), smp);
+      !s.ok()) {
+    out.error = "remember_texture_sampler: " + s.message;
+    return out;
+  }
+
+  res::RenderPassDesc rp;
+  rp.target = tgt.value().get();
+  rp.clear_color = true;
+  rp.clear_color_rgba[0] = 0.0f;
+  rp.clear_color_rgba[1] = 1.0f;  // 清成纯绿:画上去的红必须能把它盖掉
+  rp.clear_color_rgba[2] = 0.0f;
+  rp.clear_color_rgba[3] = 1.0f;
+  rp.clear_depth = false;
+  if (auto s = cmd->begin_pass(rp); !s.ok()) {
+    out.error = "begin_pass: " + s.message;
+    return out;
+  }
+
+  if (auto s = cmd->bind_pipeline(pipe, pipe->hash()); !s.ok()) {
+    out.error = "bind_pipeline: " + s.message;
+    return out;
+  }
+
+  res::Viewport vpw;
+  vpw.width = static_cast<float>(kDrawSide);
+  vpw.height = static_cast<float>(kDrawSide);
+  cmd->set_viewport(vpw);
+  res::ScissorRect scr;
+  scr.width = kDrawSide;
+  scr.height = kDrawSide;
+  cmd->set_scissor(scr);
+
+  // ★ 被测的那一步:把 2D 纹理绑到命名表里的 Texture2D 槽(binding 0)。
+  if (auto s = cmd->bind_sampled_texture_at(tex.value()->id(), smp->id(), 0); !s.ok()) {
+    out.error = "bind_sampled_texture_at: " + s.message;
+    return out;
+  }
+
+  struct PC {
+    float view_proj[16];
+    float normal_matrix[16];
+  } pc{};
+  pc.view_proj[0] = 1.0f;
+  pc.view_proj[5] = 1.0f;
+  pc.view_proj[10] = 1.0f;
+  pc.view_proj[15] = 1.0f;
+  pc.normal_matrix[0] = 1.0f;
+  pc.normal_matrix[5] = 1.0f;
+  pc.normal_matrix[10] = 1.0f;
+  pc.normal_matrix[15] = 1.0f;
+  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
+    out.error = "push_constants: " + s.message;
+    return out;
+  }
+
+  if (auto s = cmd->bind_vertex_buffer(vb.value()->id(), 0); !s.ok()) {
+    out.error = "bind_vertex_buffer(0): " + s.message;
+    return out;
+  }
+  if (auto s = cmd->bind_vertex_buffer(inb.value()->id(), 1); !s.ok()) {
+    out.error = "bind_vertex_buffer(1): " + s.message;
+    return out;
+  }
+  if (auto s = cmd->bind_index_buffer(ib.value()->id(), res::IndexFormat::UInt32); !s.ok()) {
+    out.error = "bind_index_buffer: " + s.message;
+    return out;
+  }
+
+  // ★ 真的画。没有这一步,09600 永远不会触发(见本节开头的说明)。
+  res::DrawArgs da;
+  da.index_count = 6;
+  da.instance_count = 1;
+  if (auto s = cmd->draw_indexed(da); !s.ok()) {
+    out.error = "draw_indexed: " + s.message;
+    return out;
+  }
+
+  if (auto s = cmd->end_pass(); !s.ok()) {
+    out.error = "end_pass: " + s.message;
+    return out;
+  }
+  if (auto s = device.submit_command_list(*cmd); !s.ok()) {
+    out.error = "submit_command_list: " + s.message;
+    return out;
+  }
+
+  out.px.assign(static_cast<std::size_t>(kDrawSide) * kDrawSide * 4u, 0);
+  if (auto s = tgt.value()->readback_rgba8(out.px.data(), out.px.size()); !s.ok()) {
+    out.error = "readback: " + s.message;
+    return out;
+  }
+  out.validation_errors = device.validation_error_count();
+  out.ok = true;
+  return out;
+}
+
+}  // namespace
+
+// 上传并提交之后,2D 纹理被绑进描述符、真的画一帧 —— 必须零验证层错误,
+// 且贴图内容(纯红 = 基色,贴图是纯白)真的落到了目标上。
+TEST(DescriptorSlots, FlushedTextureDrawsWithoutLayoutError) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  const DrawFrame f = draw_textured_frame(*d, /*submit_flush=*/true);
+  ASSERT_TRUE(f.ok) << f.error;
+  // 零验证层错误就是"VkImage 在绘制时已经不是 UNDEFINED"的直接证据:
+  // 缺 flush 时这里会是 1(以及一条 VUID-vkCmdDraw-None-09600)。
+  EXPECT_EQ(f.validation_errors, 0u)
+      << "2D 纹理没被提交就参与了采样(upload 之后必须 flush)";
+
+  // 像素断言:quad 覆盖整张 16x16,贴图纯白 × 基色纯红 → 中心必须是**红**的。
+  //
+  // 阈值说明:不是 255。l3_scene_textured.frag 的 lit = base*(diffuse+fill)
+  // + spec + emissive,法线 (0,0,1) 下 diffuse≈0.87、fill=0.15,粗糙度 1.0 时
+  // spec 很小,实测 R≈184。这里要判的是"红压过绿/蓝"这个**色彩关系",
+  // 不是精确亮度 —— 精确亮度属于像素 golden 用例的事(scene/光照一改就会漂)。
+  // 所以判据取:R 显著高于 G/B,且明显高于清屏绿(R=0)那一侧。
+  const std::size_t c = (static_cast<std::size_t>(kDrawSide / 2) * kDrawSide + kDrawSide / 2) * 4u;
+  EXPECT_GT(f.px[c + 0], 120) << "中心像素 R 太低:贴图/基色没有真的参与着色";
+  EXPECT_GT(f.px[c + 0], f.px[c + 1] + 60) << "R 没有显著高于 G:很可能还是清屏绿(quad 没画上去)";
+  EXPECT_GT(f.px[c + 0], f.px[c + 2] + 60) << "R 没有显著高于 B";
+}
+
+// 阴性对照(变异体):**故意不 flush** 时必须能被抓到。
+//
+// 这条用例的作用不是"再验证一次缺陷",而是证明上面那条不是恒真断言 ——
+// 一个永远为 0 的计数和一个真的守住契约的计数,在这里必须给出不同的结果。
+// t24 的教训:只报"== 0"分不出"防线有效"和"断言写错"。
+//
+// ⚠️ 这条用例**故意**产出一条 VUID-vkCmdDraw-None-09600。
+// 统计 [vk-ERROR] 总数时要把它算进去(它是有意制造的,不是回归)。
+TEST(DescriptorSlots, UnflushedTextureDrawRaisesLayoutError) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  const DrawFrame f = draw_textured_frame(*d, /*submit_flush=*/false);
+  ASSERT_TRUE(f.ok) << f.error;
+  EXPECT_GE(f.validation_errors, 1u)
+      << "不 flush 竟然没有验证层错误 —— 上一条用例的 ==0 断言可能就是恒真的";
+}
+
+// ============================================================================
+// t26:uniform buffer 通道
+// ============================================================================
+//
+// 守的是什么(用户裁定 #3):**只允许频繁更改的数据用 push constant,参数类禁止**。
+// 参数类常数(view_proj / normal_matrix / lighting)要搬走,而搬走的目的地是 UBO。
+//
+// 这一组用例的存在理由,是"通道存在 ≠ 验证过":
+//   - 反射能把 UBO 报成 descriptor_type=6      —— 只证明元数据
+//   - layout 能建出来且 vkCreateGraphicsPipelines 成功 —— 只证明**没被校验层拒绝**
+//   - 真的写进一块 buffer,再让着色器把它读出来,像素值与写入值一致 —— 这才叫通了
+//
+// 所以下面每一组都是"写到 GPU、读回来、逐通道比对",不是"调用返回 Ok"。
+// 三条阴性对照各自单独跑、单独留原始输出:
+//   A) 完全不绑 UBO                → 期望像素不等于写入值(数据真的来自 UBO)
+//   B) 把 descriptorType 写成 SSBO → 期望校验层报错(类型必须匹配)
+//   C) range 小于着色器块大小      → 期望硬失败,并带上两个数字
+//
+// 为什么用 ubo_probe 而不是现有管线:这一轮只打通**通道**,迁移管线会同时改动
+// 用户可见行为,两件事混在一起时分不清"通道坏了"还是"迁移坏了"。
+namespace {
+
+// 与 shaders/ubo_probe.vert|frag 的 `ProbeParams` 逐字节对应(std140):
+//   base_color  @0   16B
+//   tint_offset @16  16B
+// 合计 32B —— 与反射出的块大小相等(下面 static_assert 用它交叉核对反射)。
+struct UboProbeParams {
+  float base_color[4];
+  float tint_offset[4];
+};
+static_assert(sizeof(UboProbeParams) == 32, "ProbeParams 必须与 std140 块 32B 一致");
+
+constexpr res::u32 kUboProbeSide = 16;
+
+// 探针管线:顶点布局从反射取(不手写),descriptorSlots 从反射取。
+//
+// ★ descriptorSlots **必须**来自 make_descriptor_slots 而不是手写一条
+//   {0, 0, UniformBuffer} —— 手写就等于绕过了"L1 反射是否接受 UBO"这个
+//   本轮要验证的关键环节,用例会在被测代码坏掉时照样绿。
+res::PipelineDesc ubo_probe_pipeline_desc(std::string* why) {
+  res::PipelineDesc d;
+  auto layout = mb::resources::reflect::make_vertex_layout(
+      mb::resources::reflect::EntryKey{"ubo_probe", "uboProbeVS", "vertex"});
+  if (!layout.ok()) {
+    *why = "反射产出 uboProbeVS 顶点布局失败: " + layout.status().message;
+    return d;
+  }
+  d.vertexLayout = layout.value();
+
+  res::ShaderModule vs;
+  vs.stage = res::ShaderStage::Vertex;
+  vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kUboProbeVS);
+  vs.size_bytes = magicblocks::shaders::kUboProbeVSSize;
+  vs.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kUboProbeVS");
+  d.stages.push_back(vs);
+
+  res::ShaderModule fs;
+  fs.stage = res::ShaderStage::Fragment;
+  fs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kUboProbeFS);
+  fs.size_bytes = magicblocks::shaders::kUboProbeFSSize;
+  fs.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kUboProbeFS");
+  d.stages.push_back(fs);
+
+  d.blend.enabled = false;
+  d.depth.depthTest = false;
+  d.depth.depthWrite = false;
+  d.raster.cull = res::CullMode::None;
+
+  // 探针**没有 push constant**:块是 UBO。这里显式取反射值(应为 0)而不是写死 0,
+  // 这样"哪天有人给探针加了 push 块"会在这里露出来。
+  std::uint32_t push = 0;
+  for (const res::ShaderModule& m : d.stages) {
+    auto pc = mb::resources::reflect::find_push_constants_by_entry(m.entry_point);
+    if (!pc.ok()) continue;
+    if (pc.value()->size_bytes > push) push = pc.value()->size_bytes;
+  }
+  d.push_constant_bytes = push;
+
+  // ★ 被测环节 1:L1 反射是否接受 UBO 并产出 UniformBuffer 槽位。
+  auto slots = mb::resources::reflect::make_descriptor_slots(
+      mb::resources::reflect::EntryKey{"ubo_probe", "uboProbeFS", "fragment"});
+  if (!slots.ok()) {
+    *why = "make_descriptor_slots(uboProbeFS) 失败: " + slots.status().message;
+    return d;
+  }
+  d.descriptorSlots = slots.value();
+  return d;
+}
+
+struct UboFrame {
+  bool ok = false;
+  std::string error;
+  dev::u32 validation_errors = 0;
+  std::uint32_t ubo_elements_in_layout = 0;
+  std::uint32_t ubo_block_bytes = 0;
+  std::vector<std::uint8_t> px;
+};
+
+// 一次完整的"写参数 → 绑 UBO → 画 → 读回"。
+struct UboRunOptions {
+  bool write_storage_type_instead = false;  // 阴性对照 B:把 descriptorType 写成 STORAGE_BUFFER
+  std::uint32_t shader_block_bytes = 0;     // 阴性对照 C:0 = 用反射值
+  // 写进 UBO 的 base_color(阴性对照 A 用它换数据,验证像素跟着变)。
+  float base_color[4] = {0.25f, 0.50f, 0.75f, 1.0f};
+};
+
+UboFrame draw_ubo_probe_frame(dev::IRenderDevice& device, const UboRunOptions& opt) {
+  UboFrame out;
+  auto* alloc = device.memory_allocator();
+  if (alloc == nullptr) {
+    out.error = "设备没有内存分配器";
+    return out;
+  }
+  for (res::MemoryKind kind : {res::MemoryKind::Vertex, res::MemoryKind::Staging,
+                               res::MemoryKind::Uniform}) {
+    if (auto s = alloc->reserve_pages(kind, 2); !s.ok()) {
+      out.error = "reserve_pages 失败: " + s.message;
+      return out;
+    }
+  }
+
+  // ---- 1) 管线 ----
+  std::string why;
+  res::PipelineDesc pd = ubo_probe_pipeline_desc(&why);
+  if (!why.empty()) {
+    out.error = why;
+    return out;
+  }
+  // 反射真的产出了 UniformBuffer 槽位吗?(被测环节 1 的可断言形态)
+  for (const res::DescriptorSlot& s : pd.descriptorSlots) {
+    if (s.kind == res::DescriptorKind::UniformBuffer) {
+      ++out.ubo_elements_in_layout;
+      out.ubo_block_bytes = s.uniform_block_bytes;
+    }
+  }
+  // 对照 C:把管线声明里的块大小改大。必须改**描述符槽位本体**,
+  // 不能只改 out.ubo_block_bytes —— 那只是回报给断言的副本,后端根本读不到,
+  // 于是 bind_uniform_buffer 会照常成功,用例变成"验了个寂寞"。
+  if (opt.shader_block_bytes != 0) {
+    for (res::DescriptorSlot& s : pd.descriptorSlots) {
+      if (s.kind == res::DescriptorKind::UniformBuffer) {
+        s.uniform_block_bytes = opt.shader_block_bytes;
+        out.ubo_block_bytes = s.uniform_block_bytes;
+      }
+    }
+  }
+
+  auto pr = device.create_pipeline(pd);
+  if (!pr.ok()) {
+    out.error = "create_pipeline: " + pr.message();
+    return out;
+  }
+  res::IPipeline* pipe = pr.value().get();
+  if (opt.write_storage_type_instead) {
+    auto* vp = dynamic_cast<backend::VulkanPipeline*>(pipe);
+    if (vp == nullptr) {
+      out.error = "拿不到 VulkanPipeline,无法注入对照 B";
+      return out;
+    }
+    vp->set_uniform_write_uses_storage_type_for_test(true);
+  }
+
+  // ---- 2) 顶点:全屏 quad(两个三角形),裁剪空间,无变换 ----
+  // position 只有 xy,ubo 的 tint_offset 在 VS 里加在 xy 上(测试里给 0,几何不偏)。
+  const float quad[] = {
+      -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f,
+  };
+  res::BufferDesc vbd;
+  vbd.size = sizeof(quad);
+  vbd.usage = res::BufferUsage::Vertex;
+  auto vb = device.create_buffer(vbd);
+  if (!vb.ok()) {
+    out.error = "create_buffer(vertex): " + vb.message();
+    return out;
+  }
+  if (auto s = vb.value()->upload(quad, sizeof(quad)); !s.ok()) {
+    out.error = "vertex upload: " + s.message;
+    return out;
+  }
+  vb.value()->flush_pending();
+
+  // ---- 3) uniform buffer:写入**可辨识**的参数值 ----
+  //
+  // 三个通道取三个互不相等的值(默认 0.25 / 0.50 / 0.75),任何一个读错通道都会
+  // 把某个分量推到另一个通道的数上,断言能指出错在哪。alpha 取 1.0。
+  // 值来自 opt.base_color —— 阴性对照 A 靠换它来证明像素确实跟着 UBO 数据走。
+  // tint_offset 取 0 —— 几何不能偏,否则"颜色对但位置错"会掩盖颜色断言。
+  UboProbeParams params{};
+  params.base_color[0] = opt.base_color[0];
+  params.base_color[1] = opt.base_color[1];
+  params.base_color[2] = opt.base_color[2];
+  params.base_color[3] = opt.base_color[3];
+  params.tint_offset[0] = 0.0f;
+  params.tint_offset[1] = 0.0f;
+  params.tint_offset[2] = 0.0f;
+  params.tint_offset[3] = 0.0f;
+
+  res::BufferDesc ubd;
+  ubd.size = sizeof(params);
+  ubd.usage = res::BufferUsage::Uniform;
+  auto ubo = device.create_buffer(ubd);
+  if (!ubo.ok()) {
+    out.error = "create_buffer(uniform): " + ubo.message();
+    return out;
+  }
+  if (auto s = ubo.value()->upload(&params, sizeof(params)); !s.ok()) {
+    out.error = "uniform upload: " + s.message;
+    return out;
+  }
+  ubo.value()->flush_pending();
+
+  dev::TargetDesc tgd;
+  tgd.kind = dev::TargetDesc::Kind::Offscreen;
+  tgd.extent = {kUboProbeSide, kUboProbeSide};
+  tgd.with_depth = false;
+  tgd.format = dev::Format::RGBA8_UNORM;
+  auto tgt = device.create_offscreen_target(tgd);
+  if (!tgt.ok()) {
+    out.error = "create_offscreen_target: " + tgt.message();
+    return out;
+  }
+
+  auto cl = device.create_command_list();
+  if (!cl.ok()) {
+    out.error = "create_command_list: " + cl.message();
+    return out;
+  }
+  res::ICommandList* cmd = cl.value().get();
+
+  res::RenderPassDesc rp;
+  rp.target = tgt.value().get();
+  rp.clear_color = true;
+  // 清成纯黑:探针的输出里没有任何通道是 0,所以"读到黑"必然等于"没读到 UBO"。
+  rp.clear_color_rgba[0] = 0.0f;
+  rp.clear_color_rgba[1] = 0.0f;
+  rp.clear_color_rgba[2] = 0.0f;
+  rp.clear_color_rgba[3] = 1.0f;
+  rp.clear_depth = false;
+  if (auto s = cmd->begin_pass(rp); !s.ok()) {
+    out.error = "begin_pass: " + s.message;
+    return out;
+  }
+  if (auto s = cmd->bind_pipeline(pipe, pipe->hash()); !s.ok()) {
+    out.error = "bind_pipeline: " + s.message;
+    return out;
+  }
+
+  res::Viewport vpw;
+  vpw.width = static_cast<float>(kUboProbeSide);
+  vpw.height = static_cast<float>(kUboProbeSide);
+  cmd->set_viewport(vpw);
+  res::ScissorRect scr;
+  scr.width = kUboProbeSide;
+  scr.height = kUboProbeSide;
+  cmd->set_scissor(scr);
+
+  // ★ 被测的那一步:把 uniform buffer 绑到 binding 0。
+  {
+    const res::Status bs = cmd->bind_uniform_buffer(ubo.value()->id(), 0);
+    if (!bs.ok()) {
+      out.error = "bind_uniform_buffer: " + bs.message;
+      return out;
+    }
+  }
+
+  if (auto s = cmd->bind_vertex_buffer(vb.value()->id(), 0); !s.ok()) {
+    out.error = "bind_vertex_buffer: " + s.message;
+    return out;
+  }
+  res::DrawArgs da;
+  da.vertex_count = 6;
+  da.instance_count = 1;
+  if (auto s = cmd->draw(da); !s.ok()) {
+    out.error = "draw: " + s.message;
+    return out;
+  }
+  if (auto s = cmd->end_pass(); !s.ok()) {
+    out.error = "end_pass: " + s.message;
+    return out;
+  }
+  if (auto s = device.submit_command_list(*cmd); !s.ok()) {
+    out.error = "submit_command_list: " + s.message;
+    out.validation_errors = device.validation_error_count();
+    return out;
+  }
+
+  out.validation_errors = device.validation_error_count();
+  out.px.assign(static_cast<std::size_t>(kUboProbeSide) * kUboProbeSide * 4u, 0);
+  if (auto s = tgt.value()->readback_rgba8(out.px.data(), out.px.size()); !s.ok()) {
+    out.error = "readback: " + s.message;
+    return out;
+  }
+  out.ok = true;
+  return out;
+}
+
+// 中心像素(探针全屏 quad,整张目标都是同一颜色)。
+std::size_t ubo_probe_center_offset() {
+  return (static_cast<std::size_t>(kUboProbeSide / 2) * kUboProbeSide + kUboProbeSide / 2) * 4u;
+}
+
+}  // namespace
+
+// ---- 被测环节 1(L1 反射):UBO 必须被接受并产出 UniformBuffer 槽位 ----
+//
+// 这条不需要设备:它验的是 make_descriptor_slots 接受 descriptor_type=6。
+// 返回 Unsupported 就说明 L1 的描述符模型又退回去了。
+TEST(DescriptorSlots, ReflectionAcceptsUniformBufferSlot) {
+  auto slots = mb::resources::reflect::make_descriptor_slots(
+      mb::resources::reflect::EntryKey{"ubo_probe", "uboProbeFS", "fragment"});
+  ASSERT_TRUE(slots.ok()) << "make_descriptor_slots 拒绝了 UBO: " << slots.status().message;
+  ASSERT_EQ(slots.value().size(), 1u) << "ubo_probe 只有一个 UBO 绑定";
+  const res::DescriptorSlot& s = slots.value()[0];
+  EXPECT_EQ(s.set, 0u);
+  EXPECT_EQ(s.binding, 0u);
+  EXPECT_EQ(s.kind, res::DescriptorKind::UniformBuffer);
+  EXPECT_EQ(s.count, 1u);
+  // 块大小必须真的从反射带来:ProbeParams 是两个 vec4 = 32B。
+  // 0 表示"反射没填",而 0 会让后端跳过 range 下限校验 —— 那样这道防线就是空的。
+  EXPECT_EQ(s.uniform_block_bytes, 32u)
+      << "反射没把 UBO 块大小带出来,后端的 range 下限校验会静默失效";
+}
+
+// ---- 被测环节 2(端到端):参数经 UBO 到达 GPU,像素值等于写入值 ----
+//
+// 这是本任务**唯一**能证明"通道真的通了"的用例。判据是像素,不是返回码。
+TEST(DescriptorSlots, UniformBufferReachesGpu) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  const UboFrame f = draw_ubo_probe_frame(*d, UboRunOptions{});
+  ASSERT_TRUE(f.ok) << f.error;
+
+  // 反射确实产出了 UniformBuffer 槽位(否则下面全绿也说明不了问题)。
+  EXPECT_EQ(f.ubo_elements_in_layout, 1u) << "管线描述里没有 UniformBuffer 槽位";
+  EXPECT_EQ(f.ubo_block_bytes, 32u) << "块大小不是 32B";
+
+  EXPECT_EQ(f.validation_errors, 0u) << "UBO 绑定路径上有校验层错误";
+
+  // ★ 核心断言:写入 (0.25, 0.50, 0.75) → 读到 (64, 128, 191) ±1。
+  //   RGBA8_UNORM 的量化是 round(v * 255):0.25→63.75→64 / 0.50→127.5→128 /
+  //   0.75→191.25→191。±1 是留给舍入方式差异的,不是留给"差不多"的。
+  const std::size_t c = ubo_probe_center_offset();
+  EXPECT_NEAR(static_cast<int>(f.px[c + 0]), 64, 1) << "R 通道与写入的 base_color.x=0.25 不符";
+  EXPECT_NEAR(static_cast<int>(f.px[c + 1]), 128, 1) << "G 通道与写入的 base_color.y=0.50 不符";
+  EXPECT_NEAR(static_cast<int>(f.px[c + 2]), 191, 1) << "B 通道与写入的 base_color.z=0.75 不符";
+  EXPECT_EQ(static_cast<int>(f.px[c + 3]), 255);
+
+  // 三个通道互不相等 —— 这条防的是"写了个近似的灰度断言":如果实现把三个分量
+  // 读成同一个值,上面三条 EXPECT_NEAR 必然有两条同时失败,但这里能更直接地指出病因。
+  EXPECT_NE(f.px[c + 0], f.px[c + 1]);
+  EXPECT_NE(f.px[c + 1], f.px[c + 2]);
+}
+
+// ---- 阴性对照 A:换一份 UBO 内容,像素必须跟着变 ----
+//
+// 原计划是"完全不绑 UBO,像素应回落到清屏色"。实测这条路走不通:
+// 管线静态使用 set0 却从未绑定时,校验层报 VUID-vkCmdDraw-None-08600,
+// 引擎重放侧因此不下发这次 draw,随后 submit_device_frame 的失败路径
+// **提前 return 并跳过 core->end_frame()**(frame_index_ 不推进、槽位 fence
+// 停在未定义状态)。等 draw_ubo_probe_frame 的局部对象析构时进程直接
+// 0xC0000005 崩掉(实测崩在析构阶段,不在断言里)。
+// 这是引擎既有缺陷,**不属于 t26**(UBO 通道)的范围,已单独记录待修。
+//
+// 于是换一个同样有判别力、但不踩那条缺陷的对照:**只改 UBO 里的数据**,
+// 其余(管线/绑定/几何)全部不动。如果像素跟着数据变,说明那个颜色
+// 确实是从 UBO 读出来的,而不是着色器常量折叠或别处的固定值;
+// 若读到的仍是 (64,128,191),就说明数据根本没经 UBO 到达 GPU。
+TEST(DescriptorSlots, DifferentUboDataChangesPixels) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  const std::size_t c = ubo_probe_center_offset();
+
+  // 第一帧:基准数据 (0.25, 0.50, 0.75) —— 与 UniformBufferReachesGpu 同值。
+  const UboFrame base = draw_ubo_probe_frame(*d, UboRunOptions{});
+  ASSERT_TRUE(base.ok) << "基准帧失败: " << base.error;
+  ASSERT_GT(base.px.size(), c + 2);
+  const int r0 = base.px[c + 0], g0 = base.px[c + 1], b0 = base.px[c + 2];
+
+  // 第二帧:把 base_color 换成 (0.75, 0.50, 0.25) —— 红蓝对调。
+  UboRunOptions opt2;
+  opt2.base_color[0] = 0.75f;
+  opt2.base_color[1] = 0.50f;
+  opt2.base_color[2] = 0.25f;
+  opt2.base_color[3] = 1.00f;
+  const UboFrame alt = draw_ubo_probe_frame(*d, opt2);
+  ASSERT_TRUE(alt.ok) << "换数据帧失败: " << alt.error;
+  ASSERT_GT(alt.px.size(), c + 2);
+  const int r1 = alt.px[c + 0], g1 = alt.px[c + 1], b1 = alt.px[c + 2];
+
+  // 判据:红/蓝必须跟着数据换过去(±1 的量化余量),
+  // 而绿不变 —— 三条合起来才说明"读的是 UBO 里的分量",不是整体偏移。
+  // RGBA8_UNORM 量化是 round(v*255):0.75→191.25→191 / 0.50→127.5→128 / 0.25→63.75→64。
+  EXPECT_NEAR(r1, 191, 1) << "换数据后 R 没变成 0.75 对应的 191,UBO 数据可能没到 GPU";
+  EXPECT_NEAR(g1, 128, 1) << "换数据后 G 应保持 0.50 对应的 128";
+  EXPECT_NEAR(b1, 64, 1) << "换数据后 B 没变成 0.25 对应的 64";
+  EXPECT_NE(r0, r1) << "两帧 R 相同 —— 像素没跟着 UBO 数据变,这条对照失去判别力";
+  EXPECT_NE(b0, b1) << "两帧 B 相同 —— 像素没跟着 UBO 数据变";
+  EXPECT_EQ(g0, g1) << "G 不该变(两帧都是 0.50);变了说明读错了分量";
+}
+
+// ---- 阴性对照 B:把 descriptorType 写成 STORAGE_BUFFER ----
+//
+// 证明"类型必须匹配"这道约束真的在起作用:同一个 buffer、同一个 binding,
+// 只把 VkWriteDescriptorSet::descriptorType 改错,行为必须变化。
+//
+// 判据取 validation_errors >= 1 **或** 像素不等于期望 —— 为什么允许"或":
+// 校验层报不报取决于驱动实现,而像素错不错取决于驱动怎么解释类型不匹配。
+// 两者都不发生时,"类型匹配"这条约束在本机上就没有可观测证据 —— 那时
+// 这条用例会红,并且我要在报告里如实说"这个注入点不敏感",而不是含糊过去。
+TEST(DescriptorSlots, WrongDescriptorTypeIsObservable) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  UboRunOptions opt;
+  opt.write_storage_type_instead = true;
+  const UboFrame f = draw_ubo_probe_frame(*d, opt);
+  ASSERT_TRUE(f.ok) << "对照 B 连帧都没跑完: " << f.error;
+
+  const std::size_t c = ubo_probe_center_offset();
+  const bool pixels_wrong = static_cast<int>(f.px[c + 0]) != 64 ||
+                            static_cast<int>(f.px[c + 1]) != 128 ||
+                            static_cast<int>(f.px[c + 2]) != 191;
+  const bool validation_complained = f.validation_errors >= 1;
+  EXPECT_TRUE(validation_complained || pixels_wrong)
+      << "把 UBO 的 descriptorType 写成 STORAGE_BUFFER 之后,校验层不报、像素也对 —— "
+         "这个注入点在本机不敏感,不能拿它当防线证据";
+}
+
+// ---- 阴性对照 C:range 小于着色器块大小 ----
+//
+// 这条验的是后端 write_uniform_buffer 的**硬校验**而不是驱动行为:
+// 描述符 range < 着色器块时,着色器读越界部分是未定义值,而 Vulkan 不保证报错。
+// 所以必须在写描述符之前 fail-loud,并且错误信息带上两个数字(实测 range vs 块大小)。
+//
+// 走的是公共命令面(bind_uniform_buffer),不是内部函数 —— 不然验的是"内部函数
+// 有校验",不是"这条通道防住了"。
+TEST(DescriptorSlots, ShaderBlockLargerThanBufferIsRejected) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  // 32B 的 buffer,而告诉后端"着色器块是 64B"。二者必然冲突。
+  UboRunOptions opt;
+  opt.shader_block_bytes = 64;
+  const UboFrame f = draw_ubo_probe_frame(*d, opt);
+  // 帧跑不完是**期望**行为:bind_uniform_buffer 必须在这里返回错误。
+  ASSERT_FALSE(f.ok) << "range(32) < 块大小(64) 竟然绑成功了 —— range 下限校验没生效";
+  EXPECT_NE(f.error.find("64"), std::string::npos)
+      << "错误信息里没有块大小 64,不像那条定位准确的校验: " << f.error;
+  EXPECT_NE(f.error.find("32"), std::string::npos)
+      << "错误信息里没有实际 range 32: " << f.error;
 }

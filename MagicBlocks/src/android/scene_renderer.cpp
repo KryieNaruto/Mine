@@ -569,8 +569,15 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
   // 描述符集按 layout 建、按 layout 绑，错位完全合法）。
   //
   // 反射表里 `uPrefiltered` 是一条 `set=0 binding=1 count=5`；L1 的
-  // DescriptorSlot 没有数组概念，make_descriptor_slots 会把它展开成
-  // binding 1..5 五个独立槽位 —— 展开口径由 L1 统一负责，这里不重复。
+  // DescriptorSlot **用 count 承载数组长度**，所以它到这里仍然是一条槽位
+  // （binding 1 / count 5），不会展开成 binding 1..5 五条。
+  //
+  // 这里曾经写的是「L1 的 DescriptorSlot 没有数组概念，展开由 L1 统一负责」，
+  // 那句话是**错的**，而且错得很典型：shader 里声明的是一个 5 元素数组，
+  // 展开成 5 个不相干的 binding 是在**改写 shader 的事实**；展开之后每条
+  // descriptorCount 仍是 1，VUID-VkGraphicsPipelineCreateInfo-layout-07991
+  // 照样报（数组大小 5 ≠ descriptorCount 1）—— 那只是把错误从「没表达数组」
+  // 搬到了「表达成了别的东西」。
   desc.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥（L1 校验会拒绝同时非空）
   desc.descriptorSlots.clear();
   {
@@ -595,13 +602,14 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
     struct Expect {
       res::u32 binding;
       res::DescriptorKind kind;
+      res::u32 count;  // 数组长度：一张表里有几个元素，就是 shader 里 [N] 的 N
     };
+    // 期望表按 **shader 声明**写，一条一个 binding —— 不按「渲染器要绑几次」展开。
+    // 后者是执行细节（每级粗糙度绑一次），前者才是契约。
     std::vector<Expect> want;
-    want.push_back({kPbrBindingIrradiance, res::DescriptorKind::Cube});
-    for (res::u32 i = 0; i < kPbrPrefilterLevels; ++i) {
-      want.push_back({kPbrBindingPrefilteredBase + i, res::DescriptorKind::Cube});
-    }
-    want.push_back({kPbrBindingBrdfLut, res::DescriptorKind::Texture2D});
+    want.push_back({kPbrBindingIrradiance, res::DescriptorKind::Cube, 1});
+    want.push_back({kPbrBindingPrefilteredBase, res::DescriptorKind::Cube, kPbrPrefilterLevels});
+    want.push_back({kPbrBindingBrdfLut, res::DescriptorKind::Texture2D, 1});
     if (want.size() != desc.descriptorSlots.size()) {
       std::fprintf(stderr,
                    "[MB][pbr_pipeline_desc] 描述符槽位数量对不上：反射 %zu 个，绑定侧约定 %zu 个\n",
@@ -610,12 +618,16 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
     }
     for (std::size_t i = 0; i < want.size(); ++i) {
       const res::DescriptorSlot& got = desc.descriptorSlots[i];
-      if (got.set != 0 || got.binding != want[i].binding || got.kind != want[i].kind) {
+      // count 也要比：只看 set/binding/kind 的话，"数组长度被写成 1"这种错
+      // 完全查不出来，而它正是 07991 的成因 —— 那条验证层消息报的是
+      // 「shader 里数组有 5 个元素，layout 里 descriptorCount 只有 1」。
+      if (got.set != 0 || got.binding != want[i].binding || got.kind != want[i].kind ||
+          got.count != want[i].count) {
         std::fprintf(stderr,
-                     "[MB][pbr_pipeline_desc] 描述符槽位 #%zu 对不上：反射 {set=%u,binding=%u,kind=%d}，"
-                     "绑定侧约定 {set=0,binding=%u,kind=%d}\n",
-                     i, got.set, got.binding, static_cast<int>(got.kind), want[i].binding,
-                     static_cast<int>(want[i].kind));
+                     "[MB][pbr_pipeline_desc] 描述符槽位 #%zu 对不上：反射 {set=%u,binding=%u,kind=%d,"
+                     "count=%u}，绑定侧约定 {set=0,binding=%u,kind=%d,count=%u}\n",
+                     i, got.set, got.binding, static_cast<int>(got.kind), got.count,
+                     want[i].binding, static_cast<int>(want[i].kind), want[i].count);
         std::abort();
       }
     }

@@ -190,6 +190,9 @@ struct VertexInputSpec {
 enum DescriptorTypeValue : u32 {
   kDescriptorCombinedImageSampler = 1,
   kDescriptorStorageBuffer = 7,
+  // t26:普通 uniform buffer(`ConstantBuffer<T>` 去掉 push_constant)。数值与
+  // shader 工具吐出的 VkDescriptorType 一致(UNIFORM_BUFFER = 6)。
+  kUniformBuffer = 6,
 };
 
 // 一个烘焙好的描述符绑定。
@@ -201,6 +204,10 @@ struct DescriptorBinding {
   u32 count = 0;             // 数组元素数（非数组 = 1）
   u32 stage_flags = 0;       // 与 res::kDescriptorStage* 同口径（VS=0x1, FS=0x10）
   bool is_cube = false;      // 立方体（samplerCube / TextureCube）
+  // t26:UNIFORM_BUFFER 绑定的**着色器块大小**(字节);其它类型为 0。
+  // 后端拿它做 range 下限校验 —— buffer 开小了着色器会读到块尾之外的未定义值,
+  // 而那不报错、只表现为"位置/颜色不对"。
+  u32 block_bytes = 0;
 };
 
 struct DescriptorSpec {

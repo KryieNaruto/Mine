@@ -87,9 +87,10 @@ using mb_test_spirv::Parse;
 
 // ============================ 入口集合 ============================
 
-TEST(ReflectionReconcile, GeneratedHeaderHasTwentyFourEntries) {
-  // 12 对 VS/FS。漏迁移一个 shader 时最先断的就是这里。
-  EXPECT_EQ(gen::kEntryCount, 24u);
+TEST(ReflectionReconcile, GeneratedHeaderHasTwentySixEntries) {
+  // 13 对 VS/FS。漏迁移一个 shader 时最先断的就是这里。
+  // t26 加了 ubo_probe（UBO 通道探针），故 24 → 26。
+  EXPECT_EQ(gen::kEntryCount, 26u);
 }
 
 TEST(ReflectionReconcile, EveryGeneratedSymbolIsUnique) {
@@ -201,7 +202,7 @@ TEST(ReflectionReconcile, VertexLocationsMatchEmbeddedSpirv) {
   }
 
   // 自检：确认这个测试真的遍历到了东西，不是空转通过。
-  EXPECT_EQ(vertex_entries, 12u) << "应当是 12 个 vertex 入口";
+  EXPECT_EQ(vertex_entries, 13u) << "应当是 13 个 vertex 入口（t26 加了 ubo_probe）";
   EXPECT_GT(checked, 0u) << "一个顶点属性都没比到 —— 测试形同虚设";
 }
 

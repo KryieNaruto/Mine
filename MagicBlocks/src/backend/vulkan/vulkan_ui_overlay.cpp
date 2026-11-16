@@ -145,6 +145,35 @@ Status UiOverlayPass::init() {
   return ensure_pipeline();
 }
 
+// t15:描述符环的槽位数 N —— 取自设备的真源,不新起常量。
+//
+// 与 VulkanPipeline::resolve_descriptor_ring_slots 同一口径:VulkanContext 里没有
+// 设备指针,能给出 N 的唯一真源是该设备登记的 VulkanSyncCore
+// (N = 槽位数 = DeviceDesc::in_flight_frames)。解析不到(无核心/未就绪)时返回 1,
+// 此时没有异步提交,"1 份"是正确的;`越界槽位由下面 descriptor_set_for_slot 拒绝,
+// 而不是夹到 0 号。
+std::uint32_t UiOverlayPass::descriptor_ring_slots() const {
+  if (ctx_.device == VK_NULL_HANDLE) return 1u;
+  VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
+  if (core == nullptr || !core->ready()) return 1u;
+  const std::uint32_t n = core->slot_count();
+  return n == 0 ? 1u : n;
+}
+
+// 本帧录制用哪一份:与场景通道同一个真源(current_slot),不另立规则。
+std::uint32_t UiOverlayPass::descriptor_ring_slot_for_current_frame() const {
+  if (ctx_.device == VK_NULL_HANDLE) return 0u;
+  VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
+  if (core == nullptr || !core->ready()) return 0u;
+  return core->current_slot();
+}
+
+// 槽位 → 那一份 set。越界返回 VK_NULL_HANDLE(**不**夹到 0 号:
+// 夹到 0 号就是"多帧同写一份 set",正是要修的 bug 形态,且它会静默成功)。
+VkDescriptorSet UiOverlayPass::descriptor_set_for_slot(std::uint32_t slot) const {
+  return slot < desc_sets_.size() ? desc_sets_[slot] : VK_NULL_HANDLE;
+}
+
 Status UiOverlayPass::ensure_pipeline() {
   if (ready_) return Status::Ok_();
 
@@ -164,22 +193,32 @@ Status UiOverlayPass::ensure_pipeline() {
   VkResult r = vkCreateDescriptorSetLayout(ctx_.device, &dslci, nullptr, &set_layout_);
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateDescriptorSetLayout", r));
 
-  VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+  // ★ t15:池与集按 in-flight 槽位建 N 份,不是 1 份(理由见头文件里的成员注释)。
+  //   池的 descriptorCount 也必须 × N:只申请 1 份的量却要 N 份集,
+  //   vkAllocateDescriptorSets 会返回 VK_ERROR_OUT_OF_POOL_MEMORY,
+  //   而那条错误读起来像"池太小",实际是"集比池多"。
+  const std::uint32_t ring = descriptor_ring_slots();
+  VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ring};
   VkDescriptorPoolCreateInfo dpci{};
   dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-  dpci.maxSets = 1;
+  dpci.maxSets = ring;
   dpci.poolSizeCount = 1;
   dpci.pPoolSizes = &pool_size;
   r = vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &desc_pool_);
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateDescriptorPool", r));
 
+  std::vector<VkDescriptorSetLayout> layouts(ring, set_layout_);
+  desc_sets_.assign(ring, VK_NULL_HANDLE);
   VkDescriptorSetAllocateInfo dsai{};
   dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
   dsai.descriptorPool = desc_pool_;
-  dsai.descriptorSetCount = 1;
-  dsai.pSetLayouts = &set_layout_;
-  r = vkAllocateDescriptorSets(ctx_.device, &dsai, &desc_set_);
-  if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkAllocateDescriptorSets", r));
+  dsai.descriptorSetCount = ring;
+  dsai.pSetLayouts = layouts.data();
+  r = vkAllocateDescriptorSets(ctx_.device, &dsai, desc_sets_.data());
+  if (r != VK_SUCCESS) {
+    desc_sets_.clear();
+    return Status::InitFailed(fmt_err("vkAllocateDescriptorSets", r));
+  }
 
   // --- push constant:面板尺寸(viewport_size, float2) ---
   //
@@ -535,14 +574,31 @@ Status UiOverlayPass::set_capacity(std::uint32_t max_instances) {
   instances_.reserve(max_instances);
 
   VkDescriptorBufferInfo dbi{instance_buffer_, 0, bytes};
+  // t15:写**本帧那一份**,并且只写本帧那一份。
+  //
+  // 为什么不在扩容时把 N 份一次写完(那看着更省事):写入的对象是
+  // instance_buffer_,它下一帧就会被替换(见上面销毁旧缓冲那段)。一次写满 N 份
+  // 等于让第 f+1..f+N-1 帧的 set 提前指向一个"即将被销毁的缓冲" —— 恰好在
+  // 分份之后就撞 use-after-free。每帧只写自己那份,才是与"每帧重新指向本帧缓冲"
+  // 这个既有语义一致的写法。
+  const std::uint32_t ring_slot = descriptor_ring_slot_for_current_frame();
+  VkDescriptorSet target_set = descriptor_set_for_slot(ring_slot);
+  if (target_set == VK_NULL_HANDLE) {
+    return Status::Invalid("UiOverlayPass: 描述符集槽位 " + std::to_string(ring_slot) +
+                           " 越界(本 pass 按 in-flight 分了 " +
+                           std::to_string(desc_sets_.size()) + " 份);不夹到 0 号 —— "
+                           "那会让在飞的多帧同时改写同一份 set");
+  }
   VkWriteDescriptorSet w{};
   w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  w.dstSet = desc_set_;
+  w.dstSet = target_set;
   w.dstBinding = 0;
   w.descriptorCount = 1;
   w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   w.pBufferInfo = &dbi;
   vkUpdateDescriptorSets(ctx_.device, 1, &w, 0, nullptr);
+  desc_ring_slot_ = ring_slot;
+  desc_ring_written_ = true;
 
   // 规则 I 的索引载体在 render_offscreen 里按当前实例数重写（见 ensure_index_carrier）。
   // 这里不创建：创建要按实例数分配大小，而实例数在 append 阶段才定。
@@ -854,8 +910,18 @@ Status UiOverlayPass::render_offscreen() {
   rbi.clearValueCount = 0;
   vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &desc_set_,
-                          0, nullptr);
+  // t15:绑**本帧写的那一份**(desc_ring_slot_),不是 0 号。
+  // 绑 0 号会让"写对了、绑错了"变成一次静默的画错图 —— 校验层对绑定一份
+  // 没写过的 set 完全不报。
+  {
+    const VkDescriptorSet ds = descriptor_set_for_slot(desc_ring_slot_);
+    if (ds == VK_NULL_HANDLE) {
+      return Status::Invalid("UiOverlayPass: 第 " + std::to_string(desc_ring_slot_) +
+                             " 份描述符集为空(未 alloc 成功?)");
+    }
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &ds, 0,
+                            nullptr);
+  }
   // 规则 I 的索引载体：管线声明了 binding 0（Location 0/1 的 gl_VertexIndex /
   // gl_InstanceIndex），绘制时必须**真的绑着**一个缓冲，否则校验层报
   // VUID-vkCmdDraw-None-04007，驱动侧行为未定义。内容恒为 {0,0}，读到的就是
@@ -928,7 +994,9 @@ void UiOverlayPass::destroy_pipeline() {
   render_pass_ = VK_NULL_HANDLE;
   desc_pool_ = VK_NULL_HANDLE;
   set_layout_ = VK_NULL_HANDLE;
-  desc_set_ = VK_NULL_HANDLE;
+  desc_sets_.clear();
+  desc_ring_slot_ = 0;
+  desc_ring_written_ = false;
   ready_ = false;
 }
 

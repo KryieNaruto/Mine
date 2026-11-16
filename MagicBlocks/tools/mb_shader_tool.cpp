@@ -125,6 +125,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>  // t26:模块级阶段位合并用 (模块,set,binding) 三元组当 map 键
 #include <vector>
 
 namespace {
@@ -268,6 +269,7 @@ struct DescriptorBinding {
   unsigned stage_flags = 0;
   bool is_cube = false;
   int slang_binding_type = -1;    // slang::BindingType 原值（对账用）
+  unsigned block_bytes = 0;       // t26:UNIFORM_BUFFER 的块大小；其它类型为 0
 };
 
 struct PushField {
@@ -559,6 +561,17 @@ static const StreamContract kStreamContracts[] = {
     // 所以暂可共用一条 "*"。一旦某个入口改用别的存储方式，必须拆开写死入口名。
     {"*", "v", "gl_VertexIndex@4", 0, 4, false, nullptr, 0},
     {"*", "v", "gl_VertexIndex@4,gl_InstanceIndex@4", 0, 8, false, nullptr, 0},
+
+    // ---- t26 探针（ubo_probe.vert）：单个 vec2 inPosition = 8B
+    //      signature 与 pixel_regression 的 `inNdc@8` **完全一样**（都是 8 字节 vec2），
+    //      但 CPU 侧是两个不同的东西：pixel_regression 用静态索引缓冲画全屏三角，
+    //      探针用一个 4 顶点 quad 的普通顶点缓冲。今天两者存储形态恰好相同（都是
+    //      R32G32_SFLOAT、紧凑 8B），所以理论上 "*" 也能吃到；但这条仍然把
+    //      入口名写死 —— 依据是表上方的规则原文：**两个 shader 声明逐字相同却
+    //      服务不同的 CPU 结构体时必须各自登记**。探针的结构体是测试自己的
+    //      float[2]，不是 pixel_regression 的 NdcVert，将来任一方加字段都不该
+    //      静默影响另一方。
+    {"uboProbeVS", "v", "inPosition@8", 0, 8, false, nullptr, 0},
 };
 
 
@@ -1605,6 +1618,27 @@ bool ReflectDescriptors(slang::ProgramLayout* program, SlangStage stage,
     b.stage_flags = stage_flags;
     b.slang_binding_type = binding_type;
     b.is_cube = is_cube;
+    // t26:UNIFORM_BUFFER 的**块大小**。这里取的是 element TypeLayout 的 getSize(),
+    // 与 push constant 块大小同一口径(见本文件上方 push 反射的说明)。
+    //
+    // 为什么要给出去:绑定的 buffer 比块小的时候着色器读越界 → **不报错**,
+    // 只表现为"位置偏了半格/颜色不对"。后端拿这个数做 range 下限校验。
+    // 非 UBO 保持 0(采样器/SSBO 无此概念)。
+    if (descriptor == 6) {
+      // ★ 与上面 push constant 反射**同一条规则**(见那块的长注释):块大小要从
+      //   `ConstantBuffer<T>` 的**元素**类型布局取。直接对外层 layout 调 getSize()
+      //   拿到的是"这个描述符变量本身有多大",实测报 0 —— 而 0 会让后端的 range
+      //   下限校验整段跳过(判据是 block_bytes != 0),于是那道防线变成空壳。
+      //   这正是"字段存在 ≠ 字段有值"的坑:反射头里 block_bytes 一列看着有,
+      //   值是 0,后端与测试都不报错。
+      slang::TypeLayoutReflection* block = layout;
+      if (block->getKind() == slang::TypeReflection::Kind::ConstantBuffer) {
+        block = block->getElementTypeLayout();
+      }
+      if (block != nullptr) {
+        b.block_bytes = static_cast<unsigned>(block->getSize());
+      }
+    }
     out->push_back(b);
   }
   return true;
@@ -2163,6 +2197,11 @@ bool ProcessEntry(const Request& req, EntryReflection* out, std::string* error) 
       kept = std::move(deduped);
     }
 
+    // ★ 阶段位合并**不在这里做**。这里只能看到"本入口 SPIR-V 可达"的绑定，
+    //   而 UBO 的典型形态是 VS 与 FS 各自只有一条、看不见对方 —— 在这里合并
+    //   等于什么都没并。真正的合并在 main() 里、全部入口处理完之后，
+    //   键是 (模块, set, binding)。见那段的长注释。
+
     if (kept.size() != out->bindings.size()) out->bindings = std::move(kept);
 
     // 供后面的 push constant 反射按**变量名**认领"当前入口用的是哪一块"
@@ -2463,6 +2502,7 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
       "  std::uint32_t count;            // 数组元素数（非数组 = 1）",
       "  std::uint32_t stage_flags;      // 见 namespace stage",
       "  bool is_cube;                   // 立方体贴图（shader 里的 SamplerCube）",
+      "  std::uint32_t block_bytes;      // t26:UNIFORM_BUFFER 的着色器块字节数；其它类型为 0",
       "};",
       "",
       "struct PushConstantField {",
@@ -2554,7 +2594,7 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
         t += "    {\"" + b.name + "\", " + std::to_string(b.set) + ", " +
              std::to_string(b.binding) + ", " + std::to_string(b.descriptor_type) + ", " +
              std::to_string(b.count) + ", " + std::to_string(b.stage_flags) + ", " +
-             (b.is_cube ? "true" : "false") + "},\n";
+             (b.is_cube ? "true" : "false") + ", " + std::to_string(b.block_bytes) + "},\n";
       }
       t += "};\n";
     }
@@ -2636,7 +2676,7 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
   t += "}\n";
   t += "\n";
   t += "// 编译期自检：入口数量必须是 24（12 对 VS/FS）。漏迁移一个 shader 会在这里断。\n";
-  t += "static_assert(kEntryCount == 24, \"shader 入口应当是 24 条（12 对 VS/FS），数量变化必须是有意的\");\n";
+  t += "static_assert(kEntryCount == 26, \"shader 入口应当是 26 条（12 对 VS/FS），数量变化必须是有意的\");\n";
   t += "\n";
   t += "static_assert(kEntries[0] != nullptr, \"入口表不能为空\");\n";
   t += "\n";
@@ -2754,6 +2794,50 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "共 %zu 个入口失败（成功 %zu 个），未写出任何产物\n", failures.size(),
                  results.size());
     return 1;
+  }
+
+  // ---------------------------------------------------------------- 模块级阶段位合并(t26)
+  //
+  // 为什么必须在**全部入口处理完**之后做，而不能在 ProcessEntry 里做：
+  //
+  //   一个 .slang 模块的 VS 与 FS 是**分别**处理的，各自只看到自己 SPIR-V 里
+  //   可达的那些绑定。同一个 UBO 块被两个阶段同时读时（`ProbeParams` 就是这样：
+  //   VS 读 tint_offset 做几何偏移、FS 读 base_color 上色），
+  //     uboProbeVS 的反射得到 stageFlags = 0x1  (VERTEX)
+  //     uboProbeFS 的反射得到 stageFlags = 0x10 (FRAGMENT)
+  //   两条都在 set0/binding0，但**在各自入口里是唯一一条** —— 于是
+  //   ProcessEntry 内部那轮 "(set,binding) 去重" 一次都进不去（各自 size()==1）。
+  //
+  //   后果是 layout 里出现两套互相矛盾的 stageFlags，谁先建就被谁定死，校验层报
+  //     VUID-VkGraphicsPipelineCreateInfo-layout-07988
+  //   "shader [VERTEX] uses descriptor [Set 0, Binding 0] (UNIFORM_BUFFER)
+  //    but the stageFlags was VK_SHADER_STAGE_FRAGMENT_BIT"
+  //   而 vkCreateGraphicsPipelines 常常照样成功 —— 本项目反复踩的那一类：
+  //   校验层报了、驱动放过了、画面只是"数据不对"，而"数据不对"最容易被当成
+  //   着色器算式写错去查。
+  //
+  //   合并的键是 (模块名, set, binding)：同一个 .slang 里同一位置的描述符，
+  //   对 Vulkan 就是**一个** layout binding，阶段可见性只能是各阶段的并集。
+  //   跨模块（scene vs pbr）不合并 —— 它们是各自独立的 pipeline layout。
+  {
+    std::map<std::tuple<std::string, unsigned, unsigned>, unsigned> merged;
+    for (const EntryReflection& e : results) {
+      for (const DescriptorBinding& b : e.bindings) {
+        merged[std::make_tuple(e.source_name, b.set, b.binding)] |= b.stage_flags;
+      }
+    }
+    for (EntryReflection& e : results) {
+      for (DescriptorBinding& b : e.bindings) {
+        const auto it = merged.find(std::make_tuple(e.source_name, b.set, b.binding));
+        if (it == merged.end() || it->second == b.stage_flags) continue;
+        std::fprintf(stderr,
+                     "note: %s entry='%s'：set=%u/binding=%u 的 stageFlags 由 0x%x 并到 0x%x"
+                     "（同一块被同模块的多个阶段读取，Vulkan 一个 (set,binding) 只能有一份）\n",
+                     e.source_name.c_str(), e.entry.c_str(), b.set, b.binding, b.stage_flags,
+                     it->second);
+        b.stage_flags = it->second;
+      }
+    }
   }
 
   if (!WriteAllIfChanged(out_shaders, GenerateShadersHeader(results))) {

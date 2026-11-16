@@ -108,6 +108,7 @@ set(MB_TOOLS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools")
 #   overlay.slang : UI 叠加层 / 2D 叠加 / 描边条      6 入口
 #   screen.slang  : 全屏三角形 / L2 场景              4 入口
 #   debug.slang   : 立方体 / 像素回归 / 纯色          6 入口
+#   ubo_probe.slang: 参数类常数走 UBO 的通道探针       2 入口 (t26)
 set(MB_SHADER_SPECS
   "scene.slang:vertex:l3SceneVS"
   "scene.slang:fragment:l3SceneFS"
@@ -138,6 +139,12 @@ set(MB_SHADER_SPECS
   "debug.slang:fragment:pixelRegressionFS"
   "debug.slang:vertex:solidVS"
   "debug.slang:fragment:solidFS"
+
+  # t26:参数类常数走 uniform buffer 的**通道探针**(用户裁定 #3)。
+  # 不服务任何真实渲染路径 —— 它存在的唯一理由是让"参数 → UBO → GPU"这条路
+  # 有一支可以被像素值断言的 shader,而不是只证明"layout 能建出来"。
+  "ubo_probe.slang:vertex:uboProbeVS"
+  "ubo_probe.slang:fragment:uboProbeFS"
 )
 
 # 转换器产物模式，必须与 MB_SHADER_SPECS 指向的那一代产物一致：
@@ -404,6 +411,14 @@ add_library(magicblocks STATIC
   src/backend/vulkan/vulkan_cubemap.cpp
   src/backend/vulkan/vulkan_pipeline.h
   src/backend/vulkan/vulkan_pipeline.cpp
+  # L1 t2:Shader 抽象的后端落点(不带 render pass 的管线 + 按 in-flight 槽位的描述符环)。
+  # 头文件对上层只暴露 create_shader_program / shader_program_hash 两个不透明入口。
+  src/backend/vulkan/vulkan_program.h
+  src/backend/vulkan/vulkan_program.cpp
+  # t2:render pass 形状/创建/共享缓存(原先藏在 vulkan_device_frame.cpp 的匿名命名空间里)。
+  # 提出来是因为管线创建期也必须拿到提交期会用的**同一张** pass(见该头说明)。
+  src/backend/vulkan/vulkan_pass.h
+  src/backend/vulkan/vulkan_pass.cpp
   src/backend/vulkan/vulkan_command.h
   src/backend/vulkan/vulkan_command.cpp
   src/backend/vulkan/vulkan_frame_sync.h
@@ -440,6 +455,9 @@ add_library(magicblocks STATIC
   # 表本体在 src/resources/shader_reflection_table.h(与 .cpp 同目录的私有头)。
   # 这一层是"顶点布局的机器可对账来源",取代各处手写 VertexLayout。
   src/resources/shader_reflection.cpp
+  # L1 t2:Shader 抽象的纯逻辑部分(描述校验 / 计划 / 反射构建器 / 后端注入表)。
+  # 零 Vk* —— G3 会扫这一层,任何 Vk 符号漏进去都会判红。
+  src/resources/shader_program.cpp
   # UI 消费层本体(不含任何 Vk* 符号)
   src/ui/overlay_impl.h
   src/ui/overlay_renderer.cpp
@@ -774,6 +792,11 @@ add_executable(magicblocks_test
   # x1 的单 binding 纹理数组表达不了。这份用例同时钉住"新行为正确"与
   # "x1 通路逐字节不变"。
   tests/magicblocks_l1_descriptor_test.cpp
+  # 2026-11-14：L1 t15 —— 描述符集按 in-flight 槽位分份。
+  # 钉住「份数 = 设备 in_flight_frames 且不等于 1」「N 个句柄互不相同」
+  # 「越界槽位 fail-loud 且不夹到 0 号」「在飞槽位拒绝改写」四条,
+  # 每条都带失败计数负向对照,杜绝恒真守卫。
+  tests/magicblocks_l1_descriptor_ring_test.cpp
   # 2026-11-13：L1 shader 反射契约对账 —— 表 ↔ CPU 结构体(offsetof 逐字段)、
   # 表 ↔ L1 布局、以及校验器"真的会响"。钉住 48B/36B 顶点不能混用这一历史事故。
   tests/magicblocks_l1_shader_reflection_test.cpp
@@ -784,6 +807,10 @@ add_executable(magicblocks_test
   # 同一起"手写 location 漂移"事故在 src/ 与 tests/ 各复发过一次，两次都没有
   # 自动化对账兜着；本文件把"布局 == 反射"变成可执行的红线。
   tests/magicblocks_l1_vertex_layout_gate_test.cpp
+  # 2026-11-14：L1 t2 —— Shader 抽象(描述/校验/计划/查询)。
+  # 钉住 R1(创建路径零 waitidle)、R2(环数 ∈ {2,3},绝不为 1)、
+  # R3(attachments.has_depth 一律 Unsupported)与 I1(payload 不进管线键)。
+  tests/magicblocks_l1_shader_program_test.cpp
   tests/ui_test.cpp
   tests/magicblocks_l2_test.cpp
   tests/magicblocks_l3_test.cpp
