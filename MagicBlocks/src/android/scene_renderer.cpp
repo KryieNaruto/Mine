@@ -312,6 +312,126 @@ const res::reflect::EntryKey kCubeVSKey{"debug", "cubeVS", "vertex"};
 const res::reflect::EntryKey kL3SceneVSKey{"scene", "l3SceneVS", "vertex"};
 const res::reflect::EntryKey kL3SceneFSKey{"scene", "l3SceneFS", "fragment"};
 const res::reflect::EntryKey kPbrSceneVSKey{"pbr", "pbrSceneVS", "vertex"};
+// t31 B：pbr 的片元块（binding 7）。VS 的块在 binding 0，两者同名同形但必须
+// 落在**不同** binding 上 —— descriptor set layout 是管线级的。
+const res::reflect::EntryKey kPbrSceneFSKey{"pbr", "pbrSceneFS", "fragment"};
+// t31 B：cubeVS 的 UBO 块（binding 0）。
+const res::reflect::EntryKey kCubeFSKey{"debug", "cubeFS", "fragment"};
+
+// ---------------------------------------------------------------- t31 B:UBO 槽位
+//
+// 把一条管线的**所有阶段**的反射槽位表合并成管线级的一张。
+//
+// 为什么必须合并而不是各 get 各的：`PipelineDesc::descriptorSlots` 描述的是
+// VkDescriptorSetLayout，而 descriptor set layout 是**管线级**的 ——
+// VS 与 FS 共用同一份。只取其中一个阶段的表，另一个阶段声明的 binding 就
+// 不在 layout 里，vkCmdBindDescriptorSets 绑不上（或绑上了读到垃圾）。
+//
+// 同 (set,binding) 出现在多个阶段时：kind / count / uniform_block_bytes 必须
+// 逐项相同（否则是 shader 自己自相矛盾，此后端建不出合法 layout），
+// stage_mask 取并集 —— 与 mb_shader_tool 在烘焙期做的合并同一条口径
+// （那边对 scene/pbr 打的 "stageFlags 由 0x1 并到 0x11" note 就是这件事）。
+//
+// fail-loud：任何一步拿不到或对不上都 abort。静默丢掉一条槽位的后果是
+// "某个 binding 明明 shader 在用、layout 里却没有"，而那会退化成
+// 静默错色（校验层对"没绑的描述符"不总是报），不是崩溃。
+std::vector<res::DescriptorSlot> reflected_pipeline_slots(
+    const std::vector<res::reflect::EntryKey>& keys) {
+  std::vector<res::DescriptorSlot> merged;
+  for (const res::reflect::EntryKey& key : keys) {
+    auto slots = res::reflect::make_descriptor_slots(key);
+    if (!slots.ok()) {
+      __android_log_print(ANDROID_LOG_ERROR, "MB",
+                          "[MB][pipeline_slots] 反射产出描述符槽位失败（入口 %s）: %s",
+                          res::reflect::describe_key(key).c_str(),
+                          slots.status().message.c_str());
+      std::abort();
+    }
+    for (const res::DescriptorSlot& s : slots.value()) {
+      bool found = false;
+      for (res::DescriptorSlot& have : merged) {
+        if (have.set != s.set || have.binding != s.binding) continue;
+        found = true;
+        // 同一 (set,binding) 的"形状"必须完全一致；只有 stage_mask 允许不同。
+        if (have.kind != s.kind || have.count != s.count ||
+            have.uniform_block_bytes != s.uniform_block_bytes) {
+          __android_log_print(
+              ANDROID_LOG_ERROR, "MB",
+              "[MB][pipeline_slots] set=%u binding=%u 在多个阶段里声明不一致 "
+              "(kind %d/%d, count %u/%u, block %u/%u 字节) —— 入口 %s",
+              s.set, s.binding, static_cast<int>(have.kind), static_cast<int>(s.kind),
+              have.count, s.count, have.uniform_block_bytes, s.uniform_block_bytes,
+              res::reflect::describe_key(key).c_str());
+          std::abort();
+        }
+        have.stage_mask |= s.stage_mask;
+        break;
+      }
+      if (!found) merged.push_back(s);
+    }
+  }
+  return merged;
+}
+
+// 一条管线里被迁到 UBO 的那个**单一块**的尺寸（字节）。
+//
+// 数字一律取自反射的 `uniform_block_bytes`，不写死：C++ 侧要是自己算一遍
+// std140，就又多了一份真值，而这份真值错了不会编译报错 —— 后端的
+// `bytes_used < uniform_block_bytes` 才是那道真防线。
+//
+// 找不到 / 不是 UniformBuffer 槽 / 块大小为 0 全部 abort：
+// 这三个都是"shader 与管线描述不同步"的形态，此时继续跑只会得到
+// 一个"绑上去但读不到"的 UBO。
+res::u32 pipeline_uniform_block_bytes(const std::vector<res::DescriptorSlot>& slots,
+                                      res::u32 set, res::u32 binding) {
+  for (const res::DescriptorSlot& s : slots) {
+    if (s.set != set || s.binding != binding) continue;
+    if (s.kind != res::DescriptorKind::UniformBuffer || s.uniform_block_bytes == 0) {
+      __android_log_print(ANDROID_LOG_ERROR, "MB",
+                          "[MB][pipeline_slots] set=%u binding=%u 不是非空 UBO 槽位"
+                          "(kind=%d, block=%u 字节)",
+                          set, binding, static_cast<int>(s.kind), s.uniform_block_bytes);
+      std::abort();
+    }
+    return s.uniform_block_bytes;
+  }
+  __android_log_print(ANDROID_LOG_ERROR, "MB",
+                      "[MB][pipeline_slots] set=%u binding=%u 没有在反射槽位表里声明",
+                      set, binding);
+  std::abort();
+}
+
+// t34 B：把一帧常量搬进 Uniform 缓冲并绑到指定槽位。
+//
+// 契约（读 vulkan_command.cpp 的实现得出，不是猜的）：
+//   - 写的是**当前 in-flight 帧**那一份描述符集，同一帧内同管线的 draw 共享它 ——
+//     所以调用方必须是"每帧一次"，逐 draw 变化会被静默覆盖；
+//   - 块大小下限按反射校验（bytes_used < uniform_block_bytes → Invalid），
+//     所以缓冲按 16 字节倍数上取，覆盖 std140 的尾部对齐（{vec2}: 8 → 16）；
+//   - 缓冲必须 BufferUsage::Uniform，且先 reserve_pages(Uniform)（独立的桶，
+//     给 Vertex 预取过页不算数）。
+//
+// 缓冲以 unique_ptr 出参交出：命令流只记句柄，必须活到 submit 之后。
+res::Status bind_frame_ubo(res::ICommandList& cmd, res::u32 binding, const void* data,
+                           std::size_t bytes, dev::IRenderDevice& device,
+                           std::unique_ptr<res::IBuffer>* owner) {
+  res::IMemoryAllocator* alloc = device.memory_allocator();
+  if (alloc == nullptr) return res::Status::Invalid("UBO: 设备没有内存分配器");
+  if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) return rs;
+  const std::size_t size = (bytes + 15u) & ~static_cast<std::size_t>(15u);
+  std::vector<unsigned char> buf(size, 0u);
+  std::memcpy(buf.data(), data, bytes);
+  res::BufferDesc bd;
+  bd.size = static_cast<res::u32>(size);
+  bd.usage = res::BufferUsage::Uniform;
+  auto b = device.create_buffer(bd);
+  if (!b.ok()) return b.status();
+  if (auto us = b.value()->upload(buf.data(), size); !us.ok()) return us;
+  b.value()->flush_pending();
+  if (auto bs = cmd.bind_uniform_buffer(b.value()->id(), binding); !bs.ok()) return bs;
+  *owner = std::move(b.value());
+  return res::Status::Ok_();
+}
 
 // 从 shader 反射拿顶点布局，并**当场**用调用方声明的结构体真值对账。
 //
@@ -324,11 +444,18 @@ const res::reflect::EntryKey kPbrSceneVSKey{"pbr", "pbrSceneVS", "vertex"};
 // model/pbr 48B/4 属性）。硬编码成一份 declaration 会让其中一条必然 abort ——
 // 这正是 t27 要修的 "shader 声明 3 个属性，结构体声明 4 个字段"。
 //
-// single_binding_only：只保留 binding == 参数 的那条流。用于"shader 声明了实例流、
-// 但这条绘制路径根本不绑它"的情况（model 管线），详见函数体里的说明。
+// 【t31：single_binding_only 参数已删除】
+// 它曾经让 model_pipeline_desc 只保留 binding 0，理由写得很有说服力
+// （"这条路径只绑 binding 0，声明了 binding 1 却没绑 = 未定义行为"）。
+// 但前提是错的：kL3SceneVS 的 SPIR-V **无条件**读 i.inModel0..3 / i.inBaseColor /
+// i.inMaterial / i.inMaterial2（location 8..14）。把这些流从布局里滤掉，
+// 不是"少声明一条用不到的流"，而是**声明了有、布局里没有** ——
+// 正是 VUID-VkGraphicsPipelineCreateInfo-Input-07904 的触发条件，
+// 而且是每个 location 一条，一次报 7 条。
+// 正确解法是让布局与产物一致、把那条流真绑上（见 ensure_model_instance），
+// 不是继续在布局侧删东西。参数随之失去唯一使用者，删掉而不是留个默认 false。
 res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res::u32 binding,
-                                          const res::reflect::StructDecl& decl,
-                                          bool single_binding_only = false) {
+                                          const res::reflect::StructDecl& decl) {
   auto layout = res::reflect::make_vertex_layout(key);
   if (!layout.ok()) {
     __android_log_print(ANDROID_LOG_ERROR, "MB",
@@ -346,26 +473,6 @@ res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res
     std::abort();
   }
   res::VertexLayout out = layout.value();
-  if (single_binding_only) {
-    // 【只留 binding == binding 的那条流】
-    //
-    // 为什么需要：l3SceneVS / pbrSceneVS 的反射契约里同时有 binding 0（逐顶点）
-    // 和 binding 1（逐实例 112B）。但 model_pipeline_desc 那条路径**只绑 binding 0**
-    // （见 record_into 里唯一的 bind_vertex_buffer(vb->id(), 0, 0)）。
-    // 若把 binding 1 也写进管线声明，Vulkan 会认为管线要求一个逐实例输入，
-    // 而 draw 时没有绑 → 行为未定义 / 驱动报错。
-    //
-    // 这不是"忽略 shader 的声明"：实例流由 pbr_pipeline_desc 单独接管
-    // （那里单独立一条 binding 1 并真绑 pbr_instance_buffer_）。
-    res::VertexLayout filtered;
-    for (const res::VertexInputBinding& b : out.bindings) {
-      if (b.binding == binding) filtered.bindings.push_back(b);
-    }
-    for (const res::VertexAttribute& a : out.attributes) {
-      if (a.binding == binding) filtered.attributes.push_back(a);
-    }
-    out = std::move(filtered);
-  }
   if (const res::Status shape = res::reflect::validate_vertex_layout_shape(out, "reflected_vertex_layout");
       !shape.ok()) {
     __android_log_print(ANDROID_LOG_ERROR, "MB",
@@ -453,7 +560,15 @@ res::PipelineDesc cube_pipeline_desc(res::u32 samples, bool with_depth) {
   // FrontFace::CounterClockwise 一致；开背面剔除时，绕序反了的模型会整片消失。
   // 关掉它可以让任意绕序的模型都正常显示，代价由深度测试兜底。
   desc.raster.cull = res::CullMode::None;
-  desc.push_constant_bytes = static_cast<res::u32>(sizeof(PushConstants));
+  // t31 B：push constant 全量迁到 UBO。块由 shader 的 `[[vk::binding(0,0)]]`
+  // 声明，槽位表直出反射（不手写 binding 号、不手写块大小）。
+  //
+  // push_constant_bytes = 0 是**结论**而不是省事：产物里 cubeVS 的块已经不是
+  // push constant 了，留一个没人推的数字只会让
+  // VUID-vkCmdPushConstants-offset-01796 那一族继续有落脚点。
+  desc.push_constant_bytes = 0;
+  desc.sampled_texture_slots = 0;
+  desc.descriptorSlots = reflected_pipeline_slots({kCubeVSKey, kCubeFSKey});
   // 管线的采样数**必须**与交换链 render pass 的采样数逐项相同,否则
   // create_pipeline_for_shape 会直接拒绝(形状 samples=4 与 desc samples=1 不一致)。
   // 以前这里漏了赋值 → 恒为 1 → 开 ×4 必然建管线失败。
@@ -536,27 +651,26 @@ res::PipelineDesc model_pipeline_desc(res::u32 samples, bool with_depth) {
   // 不是契约。沿用继承来的 sizeof(PushConstants) 等于让"cube 的 push 有多大"
   // 去决定"l3SceneVS 的 push 有多大"——将来 cubeVS 多一个字段，模型管线就会
   // 因为 push 装不下而建管线失败，报错却指向模型。改成按反射逐入口对账。
+  // 【t34 B】l3SceneVS 的 128B 块已迁到 UBO（binding 0）。
+  //
+  // 上面那段"按反射逐入口对账 push 尺寸"的逻辑整体失效 —— 产物里已经没有
+  // push 块，check_push_constants(key, 128) 必然失败。取而代之：
+  //   - push_constant_bytes 归零（结论，不是省事）；
+  //   - 槽位表由反射直出，块大小取 uniform_block_bytes 与 sizeof(PushConstants)
+  //     逐项对账（这才是迁移后仍然要守的那条"两份真值必须相等"）。
+  desc.push_constant_bytes = 0;
+  desc.descriptorSlots = reflected_pipeline_slots({kL3SceneVSKey, kL3SceneFSKey});
   {
-    // 返回值对账（Result<u32> 没有到 Status 的隐式转换，取 .status() 判断）。
-    const res::Status vs_push = res::reflect::check_push_constants(
-        kL3SceneVSKey, static_cast<res::u32>(sizeof(PushConstants))).status();
-    if (!vs_push.ok()) {
+    const res::u32 model_ubo_bytes =
+        pipeline_uniform_block_bytes(desc.descriptorSlots, 0, kSceneUboBinding);
+    if (model_ubo_bytes != sizeof(PushConstants)) {
       std::fprintf(stderr,
-                   "[MB][model_pipeline_desc] l3SceneVS 的 push constant 与 PushConstants 不一致: %s\n",
-                   vs_push.message.c_str());
-      std::abort();
-    }
-    // 片元侧必须**没有** push 块：录制侧用的是 push_constant_stage_mask()，
-    // 只在 FS 真声明了块时才带上 FRAGMENT 位（否则会触发 01795，历史上吃过 54 次）。
-    const res::Status fs_push = res::reflect::check_push_constants(kL3SceneFSKey, 0).status();
-    if (!fs_push.ok()) {
-      std::fprintf(stderr,
-                   "[MB][model_pipeline_desc] l3SceneFS 不应声明 push constant: %s\n",
-                   fs_push.message.c_str());
+                   "[MB][model_pipeline_desc] l3SceneVS 的 UBO 块是 %u 字节，"
+                   "与 PushConstants(%zu) 不一致\n",
+                   model_ubo_bytes, sizeof(PushConstants));
       std::abort();
     }
   }
-  desc.push_constant_bytes = static_cast<res::u32>(sizeof(PushConstants));
   return desc;
 }
 
@@ -655,24 +769,22 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
   // 搬到了「表达成了别的东西」。
   desc.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥（L1 校验会拒绝同时非空）
   desc.descriptorSlots.clear();
-  {
-    const res::reflect::EntryKey fs_key{"pbr", "pbrSceneFS", "fragment"};
-    auto slots = res::reflect::make_descriptor_slots(fs_key);
-    if (!slots.ok()) {
-      // 拿不到就无从建 pipeline layout。静默用空表会让描述符集**少 7 个绑定**，
-      // 后果是 bind_sampled_cube 时找不到槽位 → 每次绘制都在绑定时失败，
-      // 而失败信息会指向"绑定"，把根因（反射表过期）藏起来。所以在这里就炸掉。
-      std::fprintf(stderr,
-                   "[MB][pbr_pipeline_desc] 反射产出描述符槽位失败（入口 pbr/pbrSceneFS/fragment）: %s\n",
-                   slots.status().message.c_str());
-      std::abort();
-    }
-    desc.descriptorSlots = slots.take();
-  }
-  // 逐项与"渲染器实际会去绑的槽位"对账。这张期望表是**下游约定**（record_pbr_scene
-  // 里用的 kPbrBinding* 常量），它和反射是两条独立来源 —— 两边比上了才说明
-  // "shader 声明的位置"与"引擎绑定的位置"是同一个。少了这一步，反射槽位表就算
-  // 正确，绑定代码仍可能照旧写死在错位置，而两边都很"自洽"。
+  // 【t34 B】改成 **管线级**合并表：FS 的 7 条采样槽 + VS/FS 各一条 UBO。
+  //
+  // 必须合并 VS 与 FS：descriptor set layout 是管线级的，两阶段共用同一份。
+  // 只取 FS 的话，VS 的 pbrSceneVSpc（binding 0）就不在 layout 里 —— 绑不上，
+  // 或绑到了 FS 的 irradiance 立方体槽位上（静默错值）。
+  desc.descriptorSlots = reflected_pipeline_slots({kPbrSceneVSKey, kPbrSceneFSKey});
+
+  // 逐项与"渲染器实际会去绑的槽位"对账。这张期望表是**下游约定**
+  // （record_pbr_scene 里用的 kPbrBinding* 常量），它和反射是两条独立来源 ——
+  // 两边比上了才说明"shader 声明的位置"与"引擎绑定的位置"是同一个。
+  // 少了这一步，反射槽位表就算正确，绑定代码仍可能照旧写死在错位置，
+  // 而两边都很"自洽"。
+  //
+  // 【t34 B】表里现在多一条 binding 7 的 UniformBuffer —— 它是本项从 push
+  // constant 迁过来的 FS 块。VS 的块在 binding 0，**不在**这张表里：它属于
+  // 另一条入口（pbrSceneVS），由下面的 reflected_pipeline_slots 并入管线级布局。
   {
     struct Expect {
       res::u32 binding;
@@ -685,6 +797,7 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
     want.push_back({kPbrBindingIrradiance, res::DescriptorKind::Cube, 1});
     want.push_back({kPbrBindingPrefilteredBase, res::DescriptorKind::Cube, kPbrPrefilterLevels});
     want.push_back({kPbrBindingBrdfLut, res::DescriptorKind::Texture2D, 1});
+    want.push_back({kPbrFsUboBinding, res::DescriptorKind::UniformBuffer, 1});
     if (want.size() != desc.descriptorSlots.size()) {
       std::fprintf(stderr,
                    "[MB][pbr_pipeline_desc] 描述符槽位数量对不上：反射 %zu 个，绑定侧约定 %zu 个\n",
@@ -707,7 +820,6 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
       }
     }
   }
-
   // ---- ③ 混合与深度 ----
   desc.blend.enabled = transparent;
   desc.depth.depthTest = with_depth;
@@ -716,9 +828,26 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
   desc.depth.depthOp = res::CompareOp::LessOrEqual;
   desc.raster.cull = res::CullMode::None;  // 与模型管线同口径（绕序来自第三方导出器）
 
-  // push constant 用 96 字节布局（view_proj + viewport + misc），
-  // 与 shaders/pbr_scene.vert/.frag 的声明逐字段对应。
-  desc.push_constant_bytes = static_cast<res::u32>(sizeof(PbrPushConstants));
+  // 【t34 B】pbr 的 112B 块已迁到 UBO。
+  //
+  // 两个阶段各一块，且必须落在**不同** binding 上（VS=0 / FS=7）：
+  // descriptor set layout 是管线级的，同号会被两个不同块抢占。
+  // 槽位表由反射直出，块大小与 sizeof(PbrPushConstants) 逐项对账。
+  desc.push_constant_bytes = 0;
+  desc.descriptorSlots = reflected_pipeline_slots({kPbrSceneVSKey, kPbrSceneFSKey});
+  {
+    const res::u32 vs_bytes =
+        pipeline_uniform_block_bytes(desc.descriptorSlots, 0, kPbrVsUboBinding);
+    const res::u32 fs_bytes =
+        pipeline_uniform_block_bytes(desc.descriptorSlots, 0, kPbrFsUboBinding);
+    if (vs_bytes != sizeof(PbrPushConstants) || fs_bytes != sizeof(PbrPushConstants)) {
+      std::fprintf(stderr,
+                   "[MB][pbr_pipeline_desc] pbr 的 UBO 块是 VS=%u / FS=%u 字节，"
+                   "与 PbrPushConstants(%zu) 不一致\n",
+                   vs_bytes, fs_bytes, sizeof(PbrPushConstants));
+      std::abort();
+    }
+  }
   desc.samples = samples;
   return desc;
 }
@@ -1353,10 +1482,20 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   if (auto s = cmd->bind_pipeline(pipe, pipe_hash); !s.ok()) {
     return fail("bind_pipeline: " + s.message);
   }
-  // stage 位取自当前绑定管线真实声明的 push 块（见 VulkanCommandList::push_constants）。
-  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc);
-      !s.ok()) {
-    return fail("push_constants: " + s.message);
+  // 【t34 B】view_proj + vertex_xform 从 push constant 迁到 UBO（binding 0）。
+  //
+  // cube 与 model 共用这一份 pc，两条管线各在自己的 set 上写 binding 0 ——
+  // 它们描述符集互不相干，不会互相覆盖。
+  //
+  // 每帧一次：record_into 每帧只走到这里一遍（cube 一次 / model 一次），
+  // 写入落在当前 in-flight 帧共享的那份描述符集上。若这个块逐 draw 变化，
+  // 后写的会静默盖掉先写的。
+  {
+    std::unique_ptr<res::IBuffer>* owner = drawing_model ? &model_ubo_ : &cube_ubo_;
+    if (auto s = bind_frame_ubo(*cmd, /*binding=*/0, &pc, sizeof(pc), *device_, owner);
+        !s.ok()) {
+      return fail("绑定场景 UBO: " + s.message);
+    }
   }
   if (auto s = cmd->bind_vertex_buffer(vb->id(), 0, 0); !s.ok()) {
     return fail("bind_vertex_buffer: " + s.message);
@@ -2808,8 +2947,23 @@ bool SceneRenderer::record_pbr_scene(res::ICommandList* cmd, dev::IRenderTarget*
   pc.lighting[1] = 1.0f;
   pc.lighting[2] = 0.f;  // 预留
   pc.lighting[3] = 0.f;  // 预留
-  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
-    return fail("push_constants(pbr): " + s.message);
+  // 【t34 B】pbr 的 112B 块从 push constant 迁到 UBO。
+  //
+  // 两处：VS 在 binding 0、FS 在 binding 7（同一份字节，两条槽位）。
+  // 必须分开绑 —— descriptor set layout 是管线级的，两个阶段各有一个
+  // ConstantBuffer 声明；只绑一个，另一个阶段就读到未写的描述符。
+  //
+  // 位置在 draw 循环**之前**：这个块整帧只有一个值（view_proj / 相机参数 /
+  // 光照强度），逐 draw 不变，符合 UBO 通道"一帧一份 set"的前提。
+  if (auto s = bind_frame_ubo(*cmd, kPbrVsUboBinding, &pc, sizeof(pc), *device_,
+                              &pbr_vs_ubo_);
+      !s.ok()) {
+    return fail("绑定 pbr VS UBO: " + s.message);
+  }
+  if (auto s = bind_frame_ubo(*cmd, kPbrFsUboBinding, &pc, sizeof(pc), *device_,
+                              &pbr_fs_ubo_);
+      !s.ok()) {
+    return fail("绑定 pbr FS UBO: " + s.message);
   }
 
   // ---- 5) 几何：按模型分组，组内一次实例化 draw ----

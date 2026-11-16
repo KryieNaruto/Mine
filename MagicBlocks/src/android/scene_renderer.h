@@ -115,6 +115,23 @@ static_assert(kPbrBindingBrdfLut < res::kMaxDescriptorSlotsPerSet,
 inline constexpr res::u32 kPbrBindingPerVertex = 0;
 inline constexpr res::u32 kPbrBindingPerInstance = 1;
 
+// ---------------------------------------------------------------- t34 B：UBO 槽位
+//
+// push constant 全量迁到 UBO 后，各管线被迁走的块落在这些 binding 上。
+// 数字与 shaders/*.slang 里的 `[[vk::binding(N,0)]]` 逐项对应，
+// 并由 pbr_pipeline_desc / model_pipeline_desc 用反射逐条对账（对不上 abort）。
+//
+// 场景/model/cube 三条：块在 binding 0（它们在此之前没有任何描述符槽位）。
+inline constexpr res::u32 kSceneUboBinding = 0;
+// PBR 的**两个**块必须分居不同 binding：descriptor set layout 是管线级的，
+// VS 与 FS 共用同一份 set，同号会被两个不同块抢占。
+//   VS 的 pbrSceneVSpc —— binding 0（VS 侧此前无槽位）
+inline constexpr res::u32 kPbrVsUboBinding = 0;
+//   FS 的 pbrSceneFSpc —— binding 7（0..6 已被 IBL 三组表占满）
+inline constexpr res::u32 kPbrFsUboBinding = kPbrBindingBrdfLut + 1;
+static_assert(kPbrFsUboBinding < res::kMaxDescriptorSlotsPerSet,
+              "PBR 片元的 UBO 槽位超过了 L1 单集上限");
+
 // 内置立方体的顶点结构：一个面 4 个顶点，6 面共 24 个；每面独立
 // 颜色/法线 → 六面明暗不同。
 //
@@ -741,6 +758,12 @@ class SceneRenderer {
   // 而用户裁定 shader 是权威。这里复用的是 PBR 已经在用的同一份
   // prim::InstanceAttribs（112B）与同一条 bind_vertex_buffer(…, 1, 0)。
   std::unique_ptr<res::IBuffer> model_instance_buffer_;
+  // t34 B：push constant 迁到 UBO 后的每帧常量容器（cube / model / pbr VS / pbr FS）。
+  // 命令流只记句柄，这些缓冲必须活到 submit 之后，所以挂在渲染器上而不是局部变量。
+  std::unique_ptr<res::IBuffer> cube_ubo_;
+  std::unique_ptr<res::IBuffer> model_ubo_;
+  std::unique_ptr<res::IBuffer> pbr_vs_ubo_;
+  std::unique_ptr<res::IBuffer> pbr_fs_ubo_;
 
   // 场景：几何 + 材质 + 变换。空 = 没有 PBR 物体可画（**不回落任何默认材质**）。
   std::vector<SceneItem> scene_items_;
