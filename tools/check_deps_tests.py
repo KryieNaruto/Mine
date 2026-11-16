@@ -19,7 +19,7 @@ import sys
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--expect-files", type=int, default=12,
+    ap.add_argument("--expect-files", type=int, default=13,
                     help="tools/tests 期望的 test_*.py 文件数(精确相等,防止用例被静默删除)")
     args = ap.parse_args(argv)
 
