@@ -1,6 +1,0 @@
-Running main() from D:\workspace\myspace\Mine\third_party\_src\clipper2-Clipper2_2.0.1\CPP\Tests\googletest\googletest\src\gtest_main.cc
-Note: Google Test filter = *Fullscreen*:*Selftest*:*SelfTest*:*L0*
-[==========] Running 0 tests from 0 test suites.
-[==========] 0 tests from 0 test suites ran. (0 ms total)
-[  PASSED  ] 0 tests.
-WARNING: filter "*Fullscreen*:*Selftest*:*SelfTest*:*L0*" did not match any test; no tests were run
