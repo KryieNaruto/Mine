@@ -5,7 +5,10 @@
 离屏自检画面的 golden 基线，由 `magicblocks-l0-cli render --width 320 --height 240
 --frame-index 0` 在 **SwiftShader（历史环境，本机已不再提供软件光栅）** 上产出。
 
-- 格式：PNG，320×240，RGB8 **RGBA**（color type 6），无压缩（zlib store 模式，便于逐像素确定性）
+- 格式：PNG，320×240，8 位 RGBA（IHDR `bitDepth=8`、**color type 6**），无压缩（zlib store 模式，便于逐像素确定性）
+  > **2026-11-18 P3-b 实测复核**：原文写的是「RGB8 **RGBA**」，两个说法自相矛盾（RGB8 是 3 通道）。
+  > 直接读 `golden_l0.png` 的 IHDR：`width=320 height=240 bitDepth=8 colorType=6` —— 即 **8 位 / 4 通道**。
+  > 同一份检查顺带确认了 color type，链接与内容核对不受影响。
 - 内容：4×4 实例化色块网格，实例 0 = 纯红 `(255,0,0,255)`
 
 ### 谁在用它
@@ -282,9 +285,45 @@ diff(flipV(实际), 旧golden)   =    0 px / 0.0000 / max_delta 0     <- 翻转�
 
 也就是说它们**真的在钉读回行序**，重录没有削弱判别力。
 
+### golden 引用对账（2026-11-18，t52 P3-b，裁定七「不重录」）
+
+裁定七决定本轮**不重录** golden，所以这里做的只是「文档 ↔ 用例 ↔ 磁盘」三方对账，
+**没有动任何一个 `.png`**（`git status tests/data/` 无 `M`）。判据是三条命令的输出：
+
+```powershell
+# 1) 磁盘上有哪些
+Get-ChildItem MagicBlocks\tests\data\golden_*.png
+# 2) README 提到哪些 / 3) 用例引用哪些
+Select-String -Path MagicBlocks\tests\data\README.md -Pattern 'golden_[a-z0-9_]+\.png' -AllMatches …
+Get-ChildItem MagicBlocks\tests -Filter *.cpp | Select-String -Pattern 'golden_[a-z0-9_]+\.png' -AllMatches …
+```
+
+| golden | 磁盘 | README | 用例引用 | 结论 |
+| --- | --- | --- | --- | --- |
+| `golden_l0.png` | ✅ | ✅ | ✅ `magicblocks_test.cpp`（`Offscreen.MatchesGoldenSingleBaseline`） | 一致 |
+| `golden_ui.png` | ✅ | ✅ | ✅ `ui_test.cpp`（`ui_Offscreen.MatchesGolden`） | 一致 |
+| `golden_l2.png` | ✅ | ✅ | ✅ `magicblocks_l2_test.cpp`（`L2Golden.MatchesL2Baseline`） | 一致 |
+| `golden_fsk_persp.png` / `_ortho` / `_region` | ✅ | ✅ | ✅ `magicblocks_l4_sketch_test.cpp` | ⚠️ **该文件当前没登记在 `CMakeLists.txt`**，这三条用例不参与构建（见 F4） |
+| `golden_l4_stack_{basic,no_overlay,inner_off,by_layer}.png` | ✅ | ✅ | ✅ `magicblocks_l4_stack_golden_test.cpp`（`kGoldenCases` 四张） | 一致（见下方那一处已订正的措辞） |
+| `golden_blocks.png` | ✅ | ✅ | ✅ CTest `magicblocks_blocks_sim_deterministic`（`cmake/verify_blocks_sim.cmake`，不在 gtest 里） | 一致 |
+
+**本次对账修正的一处不一致**：`tests/magicblocks_l4_stack_golden_test.cpp` 的文件头原本写着
+「另有 `--inner-pass off` 一条**暂不纳入**」，而同一个文件的 `kGoldenCases` 是
+`{"basic", "no_overlay", "inner_off", "by_layer"}` —— 四张全纳入。**以代码为准**，
+已订正文件头那一句（本次只改注释，不改任何判据，也不改任何 golden 文件）。
+
+**仍然未决、且按裁定七本轮不动的一项**：F3（`golden_l0.png` 声称重生成过，git 里查不到那次提交）
+仍标为未决 —— 判定它需要跑一次 `magicblocks-l0-cli render` 与本文 golden 逐字节比对，
+那属于「验证时按需录制」的范畴，不在本轮。
+
 ## 删掉测试登记 = 让护栏静默消失（比测试变红危险一个量级）
 
 这一节独立于下面那张对照表，因为它是**一类故障形态**，不是某一个 golden 的问题。
+
+> **往这节前面插内容会把它「吃掉」（2026-11-18 P3-b 踩到并修回）**：上一小节末尾是
+> 「…重录没有削弱判别力。」再加一行「## …」时，Markdown 把它当成了**段落延续**
+> （懒续行），于是本节的整段正文被并进上一个「##」标题之下 —— 标题还在、内容看着还在，
+> 但它已经**不是这一节的内容**了。任何一个 `##` 前面都必须是空行，插入也是一样。
 
 `81ff884` 以「refactor(baseline): 固化重构前工作区快照」的说明提交，在同一次改动里做了两件事：
 

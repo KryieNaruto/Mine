@@ -27,7 +27,13 @@
 //   ... --grid-overlay off     --output ...golden_l4_stack_no_overlay.png
 //   ... --color-mode by-layer  --output ...golden_l4_stack_by_layer.png
 //
-// 另有 `--inner-pass off` 一条**暂不纳入**（原因见 kGoldenCases 上方的说明）。
+// `--inner-pass off` 那条已于 2026-11-17 **纳入**基线（见 kGoldenCases 上方的说明），
+// 重录时同样要出图并登记：
+//   ... --inner-pass off       --output ...golden_l4_stack_inner_off.png
+//
+// ⚠️ 本文件头此前写的是「另有 `--inner-pass off` 一条**暂不纳入**」，与 kGoldenCases
+// 的实际内容（四张全纳入）矛盾 —— 2026-11-18 P3-b 核对 `tests/data/README.md` 时
+// 按代码订正了这一句。**以 kGoldenCases 为准。**
 //
 // 缺 golden 文件时**直接失败**（不是跳过）：缺基线等于"没有护栏"，那必须响。
 #include <gtest/gtest.h>

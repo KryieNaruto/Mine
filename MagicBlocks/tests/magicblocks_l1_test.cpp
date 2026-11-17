@@ -1820,6 +1820,47 @@ TEST(SyncModel, UiAndSdkChannelsStayIndependent) {
   ASSERT_TRUE(pr.ok()) << pr.message();
   res::IPipeline* pl = pr.value().get();
 
+  const dev::u32 kQuadIndices[6] = {0, 1, 2, 0, 2, 3};
+  const dev::u32 kInstanceId = 0;
+  // ---- 顶点流:两条都必须是**真顶点缓冲**,不能指望设备的兜底 ----
+  //
+  // 【为什么这是 SDK 通道之前全黑的原因(D8 定位,2026-11-18)】
+  // 见上面 `pd.vertexLayout = ...` 那段:迁移到 Slang 之后 fullscreenVS 有
+  // **两个** R32_UINT 顶点属性(Location 0 = gl_VertexIndex、Location 1 =
+  // gl_InstanceIndex),所以管线**必须**声明布局。但只声明布局还不够:
+  //   - 设备只对 binding 0 有兜底(`vulkan_device_frame.cpp` 的 Draw 分支,
+  //     兜底缓冲内容是 0..N-1),而**没有** binding 1 的兜底;
+  //   - 缺 binding 1 时实例号读成 0/未定义,16 个实例全落在实例 0 的位置,
+  //     整张图只剩清屏色 —— 正好表现为 `sdk_lu[0] == 0`。
+  // 所以这里按"顶点布局只认反射"(本次迁移的核心口径)把两条流都绑上。
+  //
+  // Vertex / Staging 桶都按 64 KiB 整页分配,必须先各预取一页
+  // (否则 create_buffer 与 upload 都会直接报内存不足)。
+  ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Vertex, 1).ok());
+  ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Staging, 1).ok());
+  res::BufferDesc vbd0;
+  vbd0.size = sizeof(kQuadIndices);
+  vbd0.usage = res::BufferUsage::Vertex;
+  auto vb0r = d->create_buffer(vbd0);
+  ASSERT_TRUE(vb0r.ok()) << vb0r.message();
+  std::unique_ptr<res::IBuffer> vb0 = std::move(vb0r.value());
+  {
+    auto us = vb0->upload(kQuadIndices, sizeof(kQuadIndices));
+    ASSERT_TRUE(us.ok()) << us.message;
+  }
+  vb0->flush_pending();
+  res::BufferDesc vbd1;
+  vbd1.size = sizeof(kInstanceId);
+  vbd1.usage = res::BufferUsage::Vertex;
+  auto vb1r = d->create_buffer(vbd1);
+  ASSERT_TRUE(vb1r.ok()) << vb1r.message();
+  std::unique_ptr<res::IBuffer> vb1 = std::move(vb1r.value());
+  {
+    auto us = vb1->upload(&kInstanceId, sizeof(kInstanceId));
+    ASSERT_TRUE(us.ok()) << us.message;
+  }
+  vb1->flush_pending();
+
   auto submit_sdk_frame = [&](res::IRenderTarget* tgt) -> dev::Status {
     auto cr = d->create_command_list();
     if (!cr.ok()) return cr.status();
@@ -1828,6 +1869,10 @@ TEST(SyncModel, UiAndSdkChannelsStayIndependent) {
     rp.target = tgt;
     rp.clear_color = true;
     dev::Status s = cl->begin_pass(rp);
+    if (!s.ok()) return s;
+    s = cl->bind_vertex_buffer(vb0->id(), 0, 0);
+    if (!s.ok()) return s;
+    s = cl->bind_vertex_buffer(vb1->id(), 1, 0);
     if (!s.ok()) return s;
     s = cl->bind_pipeline(pl, pl->hash());
     if (!s.ok()) return s;
