@@ -469,13 +469,18 @@ t51 复现是 896 / 112，本轮是 897(HEAD) / 913(工作树)。用例数本身
 | 门禁 | 结果 |
 |---|---|
 | `tools/check_test_registry.py` | ✅ OK，45 条（基线 45 条），无消失/幽灵/注水/过期/缩水 |
-| `tools/check_no_geometry_shader.py`（G1） | ✅ exit 0，扫 288 文件 |
-| `tools/check_layer_purity.py`（G3） | ✅ exit 0，扫 211 文件 |
-| `tools/check_no_raw_alloc.py`（G4） | ✅ exit 0，扫 258 文件 |
+| `tools/check_no_geometry_shader.py`（G1） | ✅ exit 0，扫 289 文件 |
+| `tools/check_layer_purity.py`（G3） | ✅ exit 0，扫 212 + 49 文件 |
+| `tools/check_no_raw_alloc.py`（G4） | ✅ exit 0，扫 259 文件 |
 | `tools/check_l3_no_gameplay_names.py`（G7） | ✅ 通过，扫 42 文件 |
 | `tools/check_l3_command_parity.py`（G8） | ✅ 通过，扫 42 文件 |
-| `tools/check_no_vk_error.py --run ... --also-gtest` | vk-ERROR 阳性路径 **0**；共 6 条全部是负面对照（豁免 6 / 未豁免 **0**）；gtest 失败 9 条（= 上述基线遗留） |
+| `tools/check_no_vk_error.py --run ... --also-gtest` | vk-ERROR 阳性路径 **0**；6 条全部是负面对照（豁免 6 / 未豁免 **0**）；整体 exit 1 的原因见下 |
 
+> `check_no_vk_error.py --also-gtest` 的**整体 exit 1 是既有状态，不是本批引入**：
+> 它把 gtest 的存量红也计入判据。同一个命令跑 HEAD 基线（`build-t2-head`）同样 exit 1，
+> 且报 **26 条** gtest 失败；当前工作树报 **24 条**（同一批 12 个用例，含重复列表行）。
+> 真正属于该门禁的判据 ——「vk-ERROR 阳性路径 == 0、未豁免 == 0」—— 两种状态**完全一致**。
+>
 > 跑 `check_no_vk_error.py` 要设 `PYTHONIOENCODING=utf-8`，否则它的 `✓` 字符在 GBK 控制台
 > 抛 `UnicodeEncodeError`，看起来像门禁崩了、其实是输出编码问题。
 
@@ -488,17 +493,134 @@ t51 复现是 896 / 112，本轮是 897(HEAD) / 913(工作树)。用例数本身
 
 ## 八、本轮踩到的坑（都给后续批次留着）
 
-### 8.1 改头文件后必须 clean rebuild（本仓 ninja 的 dep 追踪不可靠）
+**速查表**（每条细节见对应小节）：
 
-给 `VertexLayout` 加 `bool reflected` 之后，只做增量构建会得到**混合 ABI 的二进制**：
-库里的 `make_vertex_layout` 返回 ok，而测试侧读同一个 `Result<VertexLayout>` 得到 ok=false
-且**消息为空**；随后 `Pipeline.CreateGraphicsPipeline` 直接 SEH `0xc0000005`。
-根因是 44 个测试 `.obj` 全部早于 `pipeline.h`——ninja 的 MSVC `/showIncludes` 依赖扫描在这个仓库里
-漏了头文件（`CMakeLists.txt:258-265` 已有记载）。
+| # | 坑 | 症状 | 处置 | 小节 |
+|---|---|---|---|---|
+| 1 | `ninja -t deps` 报 `#deps 0`，改头文件不重编 | 混合 ABI；「空消息的 Status」；SEH `0xc0000005` | 改前检查 `rules.ninja:17` 前缀 + **一律 `--clean-first`** | 8.1 |
+| 2 | 编辑器吃掉 UTF-8 BOM | `pbr.slang` 中文注释按 GBK 解析；像素差异是**纯蓝 `(0,0,255)`** | 恢复 BOM + **重新生成 shader** + clean rebuild | 8.1b |
+| 3 | `--clean-first` 只重建**指定**目标 | `StackEndToEnd.*`/`MsaaPixel.*` 假失败（CLI 被清掉没重建） | 目标必须写 **`all`**：`_build.cmd all --clean-first` | 7.2 |
+| 4 | Python 门禁在 GBK 控制台写 `✓` | `UnicodeEncodeError`，像门禁崩了其实是输出编码 | 先设 `$env:PYTHONIOENCODING="utf-8"` | 7.3 |
+| 5 | `git add` 漏掉未跟踪的新文件 | 别人 checkout 后**直接编译失败** | **显式点名每个新建文件**，不要靠 `git status` 已跟踪列表 | 8.5 |
 
-**教训：改任何被广泛 include 的头，一律 `--clean-first`；看到「空消息的 Status」先怀疑 ABI 不匹配，
-不要去查反射逻辑。** 同一次 clean rebuild 也把「原来 29 条失败」修正成了真实的 48 → 后来经 D3/D6
-降到 12。
+其中第 5 条本轮真实发生过：`cpu_vertex_structs.h`（被 4 个头 include 的核心新头）
+在主体提交 `378667f` 里漏掉，靠 `f2a75d0` 补回。
+
+### 8.1 `#deps 0`：改头文件不重编的完整机制（实测，可复现）
+
+这一节是本轮踩得最久、也最容易被**半对半错**地总结掉的一个坑，所以把每一条实测都写下来。
+
+#### 现象
+
+`ninja -t deps <某个 .obj>` 报 `#deps 0`，即 ninja **没有记录该编译单元的任何头文件依赖**。
+后果：改头文件不触发重编 → 混合 ABI → 表现为「库里头文件生效、测试侧读到空消息的 Status」，
+随后 SEH `0xc0000005`，崩在一条毫不相干的语句上。
+
+#### 根因（两层）
+
+**第一层：`rules.ninja` 的 `msvc_deps_prefix` 被写成了二次乱码。**
+
+`build-t52p0/CMakeFiles/rules.ninja:17` 的字节是：
+
+```
+E5 A8 89 E3 84 A6 E5 89 B0 3A 20 ...     ← 渲染成 "娉ㄦ剰: 鍖呭惈鏂囦欢:"
+```
+
+而 `cl.exe` 实际输出的是**正确的 UTF-8**：
+
+```
+E6 B3 A8 E6 84 8F 3A 20 E5 8C 85 ...     ← "注意: 包含文件:"
+```
+
+这是 CMake 3.31 在中文 Windows 上的编码 bug：它探测 `cl` 的 `/showIncludes` 前缀时
+把 UTF-8 输出当 GBK 读了，再按 UTF-8 写回 `rules.ninja`，于是"注意"两字变成"娉ㄦ剰"。
+**两边字节不一致 ⇒ ninja 一条依赖也解析不出来 ⇒ `#deps 0`。**
+
+**第二层：这个值每次 `cmake -S .. -B .` 都会被重新生成并覆盖回乱码。**
+本轮实测到两次：手工改成正确值后跑一次 configure，第 17 行立刻变回 `娉ㄦ剰: 鍖呭惈鏂囦欢:`。
+**因此"改了没生效"最常见的原因不是改法错，而是改完又被 configure 覆盖了。**
+
+#### 实测：改前缀**是有效的**（前后值）
+
+对一个确实 `#include "magicblocks/primitives/batch.h"` 的编译单元（`scene_renderer.cpp`）：
+
+| 状态 | `#deps` | 依赖列表里有 `batch.h` |
+|---|---|---|
+| 修正前（`msvc_deps_prefix` 为乱码） | **0** | 否 |
+| 修正后 + 强制重编 | **66** | **是** |
+
+另一个样本（`grid_overlay.cpp`，include `overlay2d.h`）：修正前 0 → 修正后 **24**，且含 `overlay2d.h`。
+
+修好后的行为验证（这是判据，比看数字更硬）：
+
+```
+touch include/magicblocks/resources/cpu_vertex_structs.h   # 该头在 mesh.cpp 的依赖链里
+ninja -n
+→ [2/13] Building CXX object CMakeFiles\magicblocks.dir\src\primitives\mesh.cpp.obj
+```
+
+依赖真的生效了。
+
+#### 关于 scanned / dyndep 规则的澄清
+
+本仓 `rules.ninja` 里**同时存在** `CXX_COMPILER__magicblocks_scanned_Release` 与
+`..._unscanned_Release` 两条规则，差别只在 scanned 多一个
+`@$DYNDEP_MODULE_MAP_FILE`（C++20 模块扫描变体）。
+
+19 个历史构建目录实测结果：**全部 `scanned` 引用数为 0、`unscanned` 为 77~80**。
+也就是说 `build.ninja` 里每个 obj 走的都是 `..._unscanned_Release`。
+所以本工程的 `#deps` 问题**不能归因于 scanned/dyndep 规则** —— unscanned 规则
+同样是 `deps = msvc`，完全依赖 `msvc_deps_prefix` 匹配。
+（如果某个目录实际用了 scanned 规则，那另当别论，需要单独复测。）
+
+#### 一条容易误判的观察（我踩过）
+
+修好前缀后，`touch batch.h` 并不会让所有 obj 重编 —— 这**不是**依赖没生效，
+而是那些 obj 根本不 include `batch.h`（`mesh.cpp`、`grid_overlay.cpp` 都不 include 它）。
+**判据要选一个真的在依赖链里的头文件**（用 `ninja -t deps` 先看列表里有没有它），
+否则会得出"修了也没用"的错误结论。
+
+#### 处置建议（本轮未做，属构建系统改动，不扩大战线）
+
+- **临时**：每次 configure 之后检查 `rules.ninja:17` 是否为 `msvc_deps_prefix = 注意: 包含文件:`，
+  不对就改；或者干脆坚持 `--clean-first`。
+- **根治**：让 CMake 探测到英文前缀（装英文 VS 语言包），或升级到已修此 bug 的 CMake 版本，
+  或在工程里显式设置 `CMAKE_CL_SHOWINCLUDES_PREFIX`。
+
+**留给后续批次的一句话：改任何被广泛 include 的头，一律 `--clean-first`。**
+看到「空消息的 Status」先怀疑 ABI 不匹配，不要去查反射逻辑。
+
+### 8.1b 编辑器吃掉 UTF-8 BOM 会让 shader 中文注释按 GBK 解析
+
+`pbr.slang`、`overlay2d.h`、`mb_shader_tool.cpp` 三个文件原本带 UTF-8 BOM。
+我用编辑工具改写时 BOM 被吃掉，**文件本身没坏、编译也不报错**，但：
+
+- `pbr.slang` 里的中文注释在没有 BOM 时会被 `slangc` 按系统代码页（936/GBK）解析，
+  **污染 shader 编译产物**；
+- 表现是**颜色整体错乱**：`StackGolden` 三条 + `GridOverlay.OverlayPixelsOnTarget` 变红，
+  差异像素逐个是**纯蓝 `(0, 0, 255)`**，而 HEAD 侧同一像素是灰色 `(71, 81, 104)`。
+
+**`(0,0,255)` 是"注释被吃进着色代码"的典型征兆**：字节错位后某个通道被顶到最大值。
+
+处置：恢复三个文件的 BOM（`EF BB BF`）后**重新生成 shader**（删掉
+`shaders/generated/magicblocks_shader_{reflection,shaders}.h` 再 `--target mb_shaders`）
++ clean rebuild，全部转绿。
+
+**检查方法**（不要靠肉眼看）：
+
+```powershell
+cd E:\workspace\myspace\Mine
+foreach ($f in git diff HEAD --name-only -- MagicBlocks/) {
+  $wt = [System.IO.File]::ReadAllBytes($f)
+  $wtBOM = ($wt.Length -ge 3 -and $wt[0] -eq 0xEF -and $wt[1] -eq 0xBB -and $wt[2] -eq 0xBF)
+  cmd /c "git cat-file blob `"HEAD:$f`" > `"$env:TEMP\hb.bin`" 2>nul"
+  $hd = [System.IO.File]::ReadAllBytes("$env:TEMP\hb.bin")
+  $hdBOM = ($hd.Length -ge 3 -and $hd[0] -eq 0xEF -and $hd[1] -eq 0xBB -and $hd[2] -eq 0xBF)
+  if ($hdBOM -and -not $wtBOM) { "丢 BOM: $f" }
+}
+```
+
+本轮用这段脚本查出正好 3 个：`overlay2d.h`、`pbr.slang`、`mb_shader_tool.cpp`。
 
 ### 8.2 归一化标记不能凭直觉写
 
@@ -529,6 +651,30 @@ UTF-8 中文 + CRLF 的文件被 `Set-Content` 写过一次，`git diff --stat` 
 
 这是**设计如此**——多流入口必须显式写出每条流的 binding。mesh 只拥有第 0 条流（实例流属于渲染器），
 所以它该用单流版 `bind_cpu_vertex_stream` + `binding = 0`。
+
+### 8.5 `git add` 必须显式点名每个新建文件
+
+本轮真实事故：主体提交 `378667f` 的 36 个文件里**漏了新建的
+`include/magicblocks/resources/cpu_vertex_structs.h`** —— 它是 `CpuVertexField` /
+`CpuVertexBinding` / `bind_cpu_vertex_stream` 的定义处，被
+`primitives/{batch,mesh,overlay2d,painter}.h` 四个头 include。
+漏了它，**任何人 checkout 后直接编译失败**，而本地因为文件一直在盘上所以毫无察觉。
+
+成因：提交时按 `git status` 里的**已跟踪**修改列表取文件，未跟踪的新文件不在其中。
+
+**规矩**：
+
+```powershell
+# 新建文件必须单独、显式 add（不要用 git add -A / git add .）
+git add -- MagicBlocks/include/magicblocks/resources/cpu_vertex_structs.h
+
+# 提交前自检：暂存区里的文件数 == 你实际改过的文件数
+git status --porcelain -- MagicBlocks/ | Measure-Object
+git diff --cached --name-only | Measure-Object
+```
+
+**跨机器验一遍**（最硬）：提交后在一个干净目录 clone / worktree 出来编译一次，
+或至少 `git ls-tree -r HEAD --name-only | Select-String <新文件名>` 确认它真在树里。
 
 ---
 
