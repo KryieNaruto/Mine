@@ -1239,7 +1239,8 @@ std::unique_ptr<mbp::ILoadedModel> make_test_model(std::string* err, mb::device:
                                                    const char* name) {
   if (auto* alloc = dev.memory_allocator(); alloc != nullptr) {
     for (res::MemoryKind kind :
-         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging,
+        res::MemoryKind::Uniform}) {
       const mb::device::Status s = alloc->reserve_pages(kind, 2);
       if (!s.ok()) {
         if (err) *err = "预取内存页失败: " + s.message;

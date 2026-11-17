@@ -200,7 +200,8 @@ dev::Status build_rig(dev::IRenderDevice& device, dev::u32 instance_count, Frame
   // 先把桶的页预取好（L1 规矩：allocate() 从不自己触发 VMA）。
   res::IMemoryAllocator* alloc = device.memory_allocator();
   for (res::MemoryKind kind :
-       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging,
+        res::MemoryKind::Uniform}) {
     dev::Status s = alloc->reserve_pages(kind, 2);
     if (!s.ok()) return s;
   }
@@ -529,7 +530,8 @@ TEST(SteadyState, MutationEveryFrameCreateBufferIsDetected) {
   dev::IRenderDevice& device = *d.value();
   res::IMemoryAllocator* alloc = device.memory_allocator();
   for (res::MemoryKind kind :
-       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging,
+        res::MemoryKind::Uniform}) {
     ASSERT_TRUE(alloc->reserve_pages(kind, 1).ok());
   }
 

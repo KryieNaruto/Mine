@@ -164,7 +164,8 @@ TEST(PixelRegression, SubmitCommandListActuallyWritesPixels) {
   {
     res::IMemoryAllocator* alloc = device->memory_allocator();
     for (res::MemoryKind kind :
-         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging,
+        res::MemoryKind::Uniform}) {
       ASSERT_TRUE(alloc->reserve_pages(kind, 2).ok());
     }
   }
@@ -270,7 +271,8 @@ TEST(PixelRegression, UploadWithoutFlushIsDetectable) {
 
   {
     res::IMemoryAllocator* alloc = device->memory_allocator();
-    for (res::MemoryKind kind : {res::MemoryKind::Vertex, res::MemoryKind::Staging}) {
+    for (res::MemoryKind kind : {res::MemoryKind::Vertex, res::MemoryKind::Staging,
+                               res::MemoryKind::Uniform}) {
       ASSERT_TRUE(alloc->reserve_pages(kind, 2).ok());
     }
   }

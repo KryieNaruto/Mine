@@ -131,7 +131,8 @@ dev::Result<std::vector<std::uint8_t>> render_slanted(dev::IRenderDevice& device
   {
     res::IMemoryAllocator* alloc = device.memory_allocator();
     for (res::MemoryKind kind :
-         {res::MemoryKind::Vertex, res::MemoryKind::Staging}) {
+         {res::MemoryKind::Vertex, res::MemoryKind::Staging,
+                               res::MemoryKind::Uniform}) {
       dev::Status s = alloc->reserve_pages(kind, 2);
       if (!s.ok()) return s;
     }
@@ -683,7 +684,8 @@ TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
   {
     res::IMemoryAllocator* alloc = device->memory_allocator();
     for (res::MemoryKind kind :
-         {res::MemoryKind::Vertex, res::MemoryKind::Staging}) {
+         {res::MemoryKind::Vertex, res::MemoryKind::Staging,
+                               res::MemoryKind::Uniform}) {
       alloc->reserve_pages(kind, 2);
     }
   }

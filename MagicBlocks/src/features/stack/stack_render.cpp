@@ -651,7 +651,8 @@ class StackRenderer final : public IStackRenderer {
       da.instance_count = n_inst;
       if (auto s = cmd.draw_indexed(da); !s.ok()) {
         return StackStatus::Fail(StackCode::OutOfGrid, "draw_indexed 失败: " + s.message);
-      }      ++stats_.draw_calls;
+      }
+      ++stats_.draw_calls;
 
       if (auto s = cmd.end_pass(); !s.ok()) {
         return StackStatus::Fail(StackCode::OutOfGrid,

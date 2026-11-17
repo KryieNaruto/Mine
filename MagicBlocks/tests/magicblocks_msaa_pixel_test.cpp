@@ -159,7 +159,8 @@ dev::u32 require_msaa_level(dev::IRenderDevice& device) {
 void reserve_common_pages(dev::IRenderDevice& device) {
   res::IMemoryAllocator* alloc = device.memory_allocator();
   for (res::MemoryKind kind :
-       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging,
+        res::MemoryKind::Uniform}) {
     alloc->reserve_pages(kind, 4);
   }
 }

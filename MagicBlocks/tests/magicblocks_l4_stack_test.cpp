@@ -935,11 +935,16 @@ dev::DeviceDesc software_desc() {
 
 // 预取显存页：分配器不自动扩页（见 memory.h reserve_pages），
 // 不预取时第一次 create_buffer 会返回 "内存不足"。
+//
+// 【t34 B】Uniform 是**独立的桶**（MemoryKind::Uniform），
+// 迁移之后每帧的 view_proj 块、覆盖层的面板块都从这条路走，
+// 不把它一起预取，record_frame 会在 bind_uniform_buffer 处直接失败。
 bool reserve_pages(dev::IRenderDevice* device) {
   res::IMemoryAllocator* alloc = device->memory_allocator();
   if (alloc == nullptr) return false;
   for (res::MemoryKind kind :
-       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+       {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging,
+        res::MemoryKind::Uniform}) {
     if (!alloc->reserve_pages(kind, 4).ok()) return false;
   }
   return true;
