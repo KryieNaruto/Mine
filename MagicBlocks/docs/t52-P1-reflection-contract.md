@@ -497,7 +497,7 @@ t51 复现是 896 / 112，本轮是 897(HEAD) / 913(工作树)。用例数本身
 
 | # | 坑 | 症状 | 处置 | 小节 |
 |---|---|---|---|---|
-| 1 | `ninja -t deps` 报 `#deps 0`，改头文件不重编 | 混合 ABI；「空消息的 Status」；SEH `0xc0000005` | 改前检查 `rules.ninja:17` 前缀 + **一律 `--clean-first`** | 8.1 |
+| 1 | `ninja -t deps` 报 `#deps 0`，改头文件不重编 | 混合 ABI；「空消息的 Status」；SEH `0xc0000005` | 改前检查 `rules.ninja:17` 前缀 + **确认改动没被 configure 覆盖** + **一律 `--clean-first`** | 8.1 |
 | 2 | 编辑器吃掉 UTF-8 BOM | `pbr.slang` 中文注释按 GBK 解析；像素差异是**纯蓝 `(0,0,255)`** | 恢复 BOM + **重新生成 shader** + clean rebuild | 8.1b |
 | 3 | `--clean-first` 只重建**指定**目标 | `StackEndToEnd.*`/`MsaaPixel.*` 假失败（CLI 被清掉没重建） | 目标必须写 **`all`**：`_build.cmd all --clean-first` | 7.2 |
 | 4 | Python 门禁在 GBK 控制台写 `✓` | `UnicodeEncodeError`，像门禁崩了其实是输出编码 | 先设 `$env:PYTHONIOENCODING="utf-8"` | 7.3 |
@@ -534,11 +534,19 @@ E6 B3 A8 E6 84 8F 3A 20 E5 8C 85 ...     ← "注意: 包含文件:"
 
 这是 CMake 3.31 在中文 Windows 上的编码 bug：它探测 `cl` 的 `/showIncludes` 前缀时
 把 UTF-8 输出当 GBK 读了，再按 UTF-8 写回 `rules.ninja`，于是"注意"两字变成"娉ㄦ剰"。
-**两边字节不一致 ⇒ ninja 一条依赖也解析不出来 ⇒ `#deps 0`。**
+**乱码后"注意"两个汉字完全对不上 ⇒ ninja 一条依赖也解析不出来 ⇒ `#deps 0`。**
+（注意：ninja 做的是**前缀包含**判断，不要求逐字节相同 —— 冒号用全角还是半角都能匹配，
+只要中文字符是正确的那几个字。详见下面「关于冒号的全角/半角」。）
 
-**第二层：这个值每次 `cmake -S .. -B .` 都会被重新生成并覆盖回乱码。**
-本轮实测到两次：手工改成正确值后跑一次 configure，第 17 行立刻变回 `娉ㄦ剰: 鍖呭惈鏂囦欢:`。
-**因此"改了没生效"最常见的原因不是改法错，而是改完又被 configure 覆盖了。**
+> ## ⚠ 第二层：这个值每次 configure 都会被覆盖回乱码
+>
+> `msvc_deps_prefix` 是 CMake 探测 `cl` 能力时写进生成物的，**每次 `cmake -S .. -B .`
+> 都会重新探测并重写**。本轮实测到两次：手工改成正确值 → 跑一次 configure →
+> 第 17 行立刻变回 `娉ㄦ剰: 鍖呭惈鏂囦欢:`。
+>
+> **因此「改了没生效」最常见的原因不是改法错，而是改完又被 configure 覆盖了。**
+> 改之前先确认你在改的是当前那次 configure 的产物；改完不要再跑 configure。
+> 这条比前后值更能救人。
 
 #### 实测：改前缀**是有效的**（前后值）
 
@@ -561,17 +569,47 @@ ninja -n
 
 依赖真的生效了。
 
-#### 关于 scanned / dyndep 规则的澄清
+#### 关于 scanned / dyndep 规则：定义 ≠ 使用
 
-本仓 `rules.ninja` 里**同时存在** `CXX_COMPILER__magicblocks_scanned_Release` 与
-`..._unscanned_Release` 两条规则，差别只在 scanned 多一个
-`@$DYNDEP_MODULE_MAP_FILE`（C++20 模块扫描变体）。
+本仓 `rules.ninja` 里 scanned 与 unscanned **两条规则都定义**，差别只在 scanned 多一个
+`@$DYNDEP_MODULE_MAP_FILE`（C++20 模块扫描变体）。但**实际使用的是 unscanned**：
 
-19 个历史构建目录实测结果：**全部 `scanned` 引用数为 0、`unscanned` 为 77~80**。
-也就是说 `build.ninja` 里每个 obj 走的都是 `..._unscanned_Release`。
-所以本工程的 `#deps` 问题**不能归因于 scanned/dyndep 规则** —— unscanned 规则
-同样是 `deps = msvc`，完全依赖 `msvc_deps_prefix` 匹配。
-（如果某个目录实际用了 scanned 规则，那另当别论，需要单独复测。）
+```
+rules.ninja  里的【定义】数：  scanned = 13   unscanned = 13     ← 两条都在
+build.ninja  里逐 obj 的【引用】数：scanned = 0    unscanned = 139   ← 只用 unscanned
+例：mesh.cpp.obj → : CXX_COMPILER__magicblocks_unscanned_Release   (build.ninja:515)
+```
+
+19 个历史构建目录复核结果一致：**`scanned` 引用一律为 0，`unscanned` 为 77~139**。
+
+> **结论：本工程的 `#deps` 完全由 `msvc_deps_prefix` 决定。**
+> unscanned 规则同样是 `deps = msvc`，依赖解析全靠那个前缀匹配。
+> scanned/dyndep 分支在本仓是「定义了但从不使用」，**与 `#deps 0` 无关**。
+
+##### ★ 归因案例：只搜规则定义、不查 obj 实际引用，会得出完全错误的结论
+
+这个坑真实发生过（本轮排查中，另一位协作者和我先后踩）：
+
+1. 用 `Select-String -Pattern "CXX_COMPILER__.*_scanned_" build.ninja` 搜到了结果 →
+2. 于是断定「本工程编译走 scanned 变体，依赖走 dyndep 中间文件，所以改
+   `msvc_deps_prefix` 治标不治本」→
+3. 结论错误。因为第 1 步搜到的其实是**别的东西**（rules.ninja 里的规则定义，
+   或 build.ninja 里 `scanned` 作为其它单词的一部分），而**没有一个 obj 真的引用 scanned 规则**。
+
+**正确查法**——必须查「每个 obj 冒号后面跟的到底是哪条规则」：
+
+```powershell
+# 定义数（rules.ninja）
+(Select-String -Path CMakeFiles\rules.ninja -Pattern "^rule CXX_COMPILER__.*_scanned_"   | Measure-Object).Count
+(Select-String -Path CMakeFiles\rules.ninja -Pattern "^rule CXX_COMPILER__.*_unscanned_" | Measure-Object).Count
+
+# ★ 实际引用数（build.ninja，注意模式要以 ": " 开头限定是 build 行的规则位）
+(Select-String -Path build.ninja -Pattern ": CXX_COMPILER__\w[\w.-]*_scanned_"   | Measure-Object).Count
+(Select-String -Path build.ninja -Pattern ": CXX_COMPILER__\w[\w.-]*_unscanned_" | Measure-Object).Count
+```
+
+**「工具存在」不等于「工具在被用」。** 判断某条规则/编解码/兼容路径是否生效，
+必须去找**它的调用点**，而不是它的定义处。这条教训比 `#deps` 本身更通用。
 
 #### 一条容易误判的观察（我踩过）
 
@@ -580,10 +618,20 @@ ninja -n
 **判据要选一个真的在依赖链里的头文件**（用 `ninja -t deps` 先看列表里有没有它），
 否则会得出"修了也没用"的错误结论。
 
+#### 关于冒号的全角/半角
+
+`cl.exe` 实际输出的是**半角冒号**：`注意: 包含文件:`（字节 `...3A 20...`）。
+写进 `rules.ninja` 时半角 `注意: 包含文件:` 与全角 `注意：包含文件：` **都能匹配**
+（ninja 这里做的是前缀包含判断，不要求逐字节相同）。
+
+**所以判据是「中文不能乱码」，不是「必须逐字节一致」。**
+乱码（`娉ㄦ剰`）之所以致命，是因为连"注意"两个汉字都对不上，任何冒号写法都救不回来。
+
 #### 处置建议（本轮未做，属构建系统改动，不扩大战线）
 
-- **临时**：每次 configure 之后检查 `rules.ninja:17` 是否为 `msvc_deps_prefix = 注意: 包含文件:`，
-  不对就改；或者干脆坚持 `--clean-first`。
+- **临时**：每次 configure 之后检查 `rules.ninja:17` 是否为
+  `msvc_deps_prefix = 注意: 包含文件:`（中文字符正确即可，冒号全/半角不论），
+  不对就改；**改完不要再跑 configure**；或者干脆坚持 `--clean-first`。
 - **根治**：让 CMake 探测到英文前缀（装英文 VS 语言包），或升级到已修此 bug 的 CMake 版本，
   或在工程里显式设置 `CMAKE_CL_SHOWINCLUDES_PREFIX`。
 
