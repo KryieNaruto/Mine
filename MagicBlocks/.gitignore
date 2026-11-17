@@ -1,5 +1,30 @@
 build/
 build-*/
+# 构建目录**只允许**是 build/ 或 build-*/。下面这几条挡住"把 CMake 配置到源码目录本身"
+# 这类事故：一旦在 MagicBlocks/ 下裸跑 `cmake -B .` 或 `ninja`，就会在这里生成
+# build.ninja / CMakeCache.txt / CMakeFiles/ / cmake_install.cmake。
+#
+# 2026-11-17 实测后果：MagicBlocks/ 根下曾躺着一整套 2026-11-16 13:27 的构建产物
+# （build.ninja、CMakeCache.txt、CMakeFiles/、magicblocks*.exe、magicblocks_test.exe）。
+# 在 MagicBlocks/ 下不带 `-C <dir>` 跑 ninja 就会命中这份**过期且与源码不同步**的构建，
+# 用旧二进制跑测试，看到的现象与源码无关。已清理，并用下面几条防止复发。
+/build.ninja
+/CMakeCache.txt
+/CMakeFiles/
+/cmake_install.cmake
+/Makefile
+/.ninja_deps
+/.ninja_log
+/CTestTestfile.cmake
+# 同一批事故的其余产物（2026-11-17 清理时实际见到的）：
+#   cli_out/            CMake 给 cli 目标用的输出目录
+#   mb_shader_tool.exe  构建出的着色器工具
+#   _probe_spv*         临时探针源码及其可执行文件
+#   t26build/           某次任务的临时构建目录（早已过时）
+/cli_out/
+/t26build/
+/_probe_spv*
+/mb_shader_tool.exe
 
 *.o
 *.a
