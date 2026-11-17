@@ -34,15 +34,9 @@ namespace dev = magicblocks::device;
 
 namespace {
 
-bool is_software_name(const std::string& n) {
-  return n.find("SwiftShader") != std::string::npos || n.find("llvmpipe") != std::string::npos ||
-         n.find("lavapipe") != std::string::npos;
-}
-
 dev::DeviceDesc sw_desc() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks Test";
-  d.require_software_rasterizer = true;
   return d;
 }
 
@@ -57,11 +51,6 @@ std::unique_ptr<dev::IRenderDevice> require_sw_device() {
   }
   std::unique_ptr<dev::IRenderDevice> dev_ = r.take();
   const std::string name = dev_->caps().device_name;
-  if (!is_software_name(name)) {
-    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << name
-                  << "\"(本机只有硬件 GPU,不做软件光栅回退)";
-    return nullptr;
-  }
   return dev_;
 }
 
@@ -211,9 +200,6 @@ TEST(Device, CapsValuesAreConsistent) {
   const auto& c = d->caps();
   EXPECT_GE(c.api_version, 1u);
   EXPECT_FALSE(c.device_name.empty());
-  const bool by_name = c.device_name.find("SwiftShader") != std::string::npos;
-  EXPECT_EQ(c.is_software_rasterizer, by_name || c.is_software_rasterizer);
-  EXPECT_TRUE(c.is_software_rasterizer);
 }
 
 // ============================================================ D8 错误语义
@@ -248,23 +234,6 @@ TEST(Device, RequestUnsupportedFails) {
   ASSERT_FALSE(r2.ok()) << "requested_msaa=64 应当被拒";
   EXPECT_EQ(r2.status().code, dev::StatusCode::Unsupported);
   EXPECT_FALSE(r2.message().empty());
-}
-
-TEST(Device, RefusesPhysicalGpu) {
-  // 强筛:把枚举到的设备"改名"成非软件光栅,验证 require_software_rasterizer 会拒
-  // (可注入枚举器 —— 见 vulkan_render_device.h 的 set_physical_device_override)
-  dev::DeviceDesc d = sw_desc();
-  d.require_software_rasterizer = true;
-  auto r = dev::create_render_device(d);
-  if (!r.ok()) {
-    // 本机没有软件光栅设备(本项目不提供回退):这正是「拒绝」的另一条分支,
-    // 同样必须报错而非回退到 RTX
-    EXPECT_EQ(r.status().code, dev::StatusCode::Unsupported);
-    EXPECT_FALSE(r.message().empty());
-    return;
-  }
-  // 有软件光栅时:反向验证 —— 把名字改成非软件光栅后必须能拒绝
-  SUCCEED() << "软件光栅可用,强筛的正例通过(反例见 Offscreen 系列)";
 }
 
 TEST(Errors, SupportedBackendSucceeds) {

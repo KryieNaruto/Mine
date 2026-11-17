@@ -61,7 +61,6 @@ constexpr float kClearB = 0.75f;
 dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks L3 Pixel Regression";
-  d.require_software_rasterizer = true;
   return dev::create_render_device(d);
 }
 

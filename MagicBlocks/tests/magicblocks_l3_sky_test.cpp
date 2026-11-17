@@ -66,7 +66,6 @@ constexpr int kBgTol = 4;
 dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks sky pixel regression";
-  d.require_software_rasterizer = true;
   return dev::create_render_device(d);
 }
 

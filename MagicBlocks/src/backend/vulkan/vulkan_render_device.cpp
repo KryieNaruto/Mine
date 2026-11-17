@@ -223,7 +223,10 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   std::vector<VkPhysicalDevice> phys(count);
   vkEnumeratePhysicalDevices(inst_.instance, &count, phys.data());
 
-  // ---- 设备强筛(C4/E4):require_software_rasterizer 时绝不回退物理 GPU ----
+  // ---- 设备选择:取枚举到的第一个设备 ----
+  // 没有软/硬筛:不区分软件光栅与物理 GPU,枚举到的第一个就是它。
+  // `seen` 只用于诊断 —— 设备选择失败时把见过的设备名列出来,
+  // 它出现在错误消息里,不改变选择结果。
   VkPhysicalDevice chosen = VK_NULL_HANDLE;
   VkPhysicalDeviceProperties chosen_props{};
   std::string seen;
@@ -231,10 +234,8 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(p, &props);
     std::string name = device_override.empty() ? std::string(props.deviceName) : device_override;
-    bool soft = is_software_rasterizer_name(name.c_str(), props.deviceType);
     if (!seen.empty()) seen += ", ";
     seen += name;
-    if (desc.require_software_rasterizer && !soft) continue;
     chosen = p;
     chosen_props = props;
     if (!device_override.empty()) {
@@ -244,9 +245,7 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
     break;
   }
   if (!chosen) {
-    return Status::Unsupported(
-        std::string("require_software_rasterizer=true 但没有软件光栅设备;已枚举:") + seen +
-        "(不会回退到物理 GPU)");
+    return Status::Unsupported("没能选中 Vulkan 物理设备;已枚举:" + seen);
   }
 
   // ---- 能力探测(D2) ----

@@ -63,7 +63,6 @@ constexpr dev::u32 kBudgetDraws = 1;
 dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks L3 steady-state";
-  d.require_software_rasterizer = true;
   return dev::create_render_device(d);
 }
 

@@ -45,15 +45,9 @@ namespace backend = magicblocks::backend;
 
 namespace {
 
-bool is_software_name(const std::string& n) {
-  return n.find("SwiftShader") != std::string::npos || n.find("llvmpipe") != std::string::npos ||
-         n.find("lavapipe") != std::string::npos;
-}
-
 dev::DeviceDesc sw_desc() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks L1 Test";
-  d.require_software_rasterizer = true;
   return d;
 }
 
@@ -65,11 +59,6 @@ std::unique_ptr<dev::IRenderDevice> require_sw_device() {
     return nullptr;
   }
   std::unique_ptr<dev::IRenderDevice> d = r.take();
-  if (!is_software_name(d->caps().device_name)) {
-    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << d->caps().device_name
-                  << "\"(本机只有硬件 GPU,不做软件光栅回退)";
-    return nullptr;
-  }
   return d;
 }
 

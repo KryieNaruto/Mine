@@ -924,12 +924,11 @@ PixelStats analyze(const std::vector<std::uint8_t>& rgba, int w, int h,
 
 
 // 测试侧的设备描述（l3_cli 里同名函数是文件内静态的，库外不可见）。
-// 要求软件光栅器：CI 无 GPU；本项目不提供回退，本机只有硬件 GPU 时这组就是红项。
+// 设备选择不设软/硬筛：取枚举到的第一个可用设备（本机是硬件 GPU）。
 dev::DeviceDesc software_desc() {
   dev::DeviceDesc d;
   d.backend = dev::BackendType::Vulkan;
   d.enable_validation = false;
-  d.require_software_rasterizer = true;
   return d;
 }
 

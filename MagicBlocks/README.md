@@ -22,7 +22,7 @@ Buffer / Texture / Sampler / Pipeline / CommandList 资源对象。
 | G4 | 全仓零裸分配 | 门控 G4 扫描全部源码：无 `malloc/new` 裸分配；`vkAllocateMemory` 等 0 处；`vk_mem_alloc.h` 只在 `vulkan_allocator.cpp` include |
 | M5 | 稳态零 VMA 调用 | `vma_alloc_count`/`vma_free_count` 增量在稳态帧必须为 0 |
 | M6 | 超预算即报错 | over-budget 返回 `OutOfMemory`，消息含「需要/已有/预算」 |
-| 不回退 | 能力不足就报错 | 设备强筛：`require_software_rasterizer=true` 时**绝不**回退物理 GPU |
+| 不回退 | 能力不足就报错 | 请求项（reverse-Z / MSAA / 帧环）不可满足即 `Unsupported`，不静默降级 |
 
 ## 目录
 
@@ -124,14 +124,12 @@ python tools/check_scene_no_clock.py     --root MagicBlocks   # L2 场景层不�
 
 ## 设备选择
 
-本机枚举顺序为 `GPU0 = RTX 5060`，且顺序不受保证。SDK **不做** `devices[0]`，
-而是强筛软件光栅（`VK_PHYSICAL_DEVICE_TYPE_CPU` 或 `deviceName` 含
-`SwiftShader`/`llvmpipe`/`lavapipe`）；`require_software_rasterizer=true`
-时找不到就返回 `Unsupported`，**绝不**回退到物理 GPU。
+设备选择不设软/硬筛：直接取枚举到的第一个可用设备。本机只有 `GPU0 = RTX 5060`，
+枚举顺序不受保证，但既然只有一台，顺序也就无从影响结果。
 
 > 本项目**不提供软件光栅后端**：`swiftshader` 依赖已从 `third_party/deps.yaml`
-> 移除，本机也不再注册它的 ICD。`require_software_rasterizer=true` 保留为
-> L0 设备层的**筛选契约**（强筛 CPU 设备、绝不静默降级），不是可用的运行模式。
+> 移除，本机也不再注册它的 ICD。原先区分「软件光栅 / 物理 GPU」的那套强筛机制
+> （请求项、能力项的标记位，连同识别设备名的辅助函数）已整体删除。
 
 `VK_EXT_memory_budget` 在 CPU 型 ICD 上**不存在**（实测扩展共 83 个，无此项），
 因此 `DeviceCaps` 的内存预算双来源：有扩展时取 `heapBudget` 之和，

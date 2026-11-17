@@ -1090,7 +1090,6 @@ bool SceneRenderer::init(std::string* err) {
   dd.app_name = "MagicBlocksPad";
   dd.enable_validation = false;
   // pad 上是真实的 Mali GPU —— 不能用软件光栅筛选。
-  dd.require_software_rasterizer = false;
 
   auto dr = dev::create_render_device(dd);
   if (!dr.ok()) return fail("创建设备失败: " + dr.message());

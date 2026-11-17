@@ -68,9 +68,6 @@ struct DeviceDesc {
   bool request_rev_z = false;          // 请求 reverse-Z(能力不足即 Unsupported)
   u32 requested_msaa = 1;              // 请求 MSAA 采样数(不在 supported_msaa_levels 即 Unsupported)
   u32 in_flight_frames = 3;            // 帧环大小,必须 ∈ {2,3}
-  // 软件光栅强筛:true 时只接受 is_software_rasterizer 的设备,
-  // 否则 CreateRenderDevice 返回 Unsupported(绝不回退到物理 GPU)。
-  bool require_software_rasterizer = true;
 };
 
 // ---------------------------------------------------------------- 能力探测(D2)
@@ -96,9 +93,6 @@ struct DeviceCaps {
   u64 memory_budget = 0;
   u64 memory_heap_total = 0;
   bool memory_budget_from_extension = false;  // true=来自 heapBudget;false=来自 heap size
-
-  // 软件光栅标记:与 require_software_rasterizer 配合做设备强筛。
-  bool is_software_rasterizer = false;
 };
 
 // ---------------------------------------------------------------- 平台 surface(D3)

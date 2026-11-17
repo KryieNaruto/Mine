@@ -341,7 +341,6 @@ int main(int argc, char** argv) {
 
   dev::DeviceDesc dd;
   dd.app_name = "MagicBlocks sky CLI";
-  dd.require_software_rasterizer = true;
   auto dev_r = dev::create_render_device(dd);
   if (!dev_r.ok()) {
     std::fprintf(stderr, "创建设备失败: %s\n", dev_r.message().c_str());

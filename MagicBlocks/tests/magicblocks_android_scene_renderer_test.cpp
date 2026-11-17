@@ -80,15 +80,9 @@ namespace {
 // 为什么强筛软件光栅(而非物理 GPU)：这组用例验的是"C++ 侧
 // 数据链路对不对"，不是显卡兼容性。混进物理驱动会让同一份断言在不同 CI
 // 机器上给出不同结论，而且抢 GPU 会干扰本机其它验证。
-bool is_software_name(const std::string& n) {
-  return n.find("SwiftShader") != std::string::npos || n.find("llvmpipe") != std::string::npos ||
-         n.find("lavapipe") != std::string::npos;
-}
-
 mb::device::DeviceDesc sw_desc() {
   mb::device::DeviceDesc d;
   d.app_name = "MagicBlocks SceneRenderer Test";
-  d.require_software_rasterizer = true;
   return d;
 }
 
@@ -98,7 +92,6 @@ std::unique_ptr<mb::device::IRenderDevice> require_sw_device() {
   auto r = mb::device::create_render_device(sw_desc());
   if (!r.ok()) return nullptr;
   std::unique_ptr<mb::device::IRenderDevice> d = r.take();
-  if (!is_software_name(d->caps().device_name)) return nullptr;
   return d;
 }
 

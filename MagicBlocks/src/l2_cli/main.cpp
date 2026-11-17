@@ -65,7 +65,6 @@ void print_usage() {
 dev::DeviceDesc sw_desc() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks L2 CLI";
-  d.require_software_rasterizer = true;  // 强筛,绝不回退物理 GPU
   return d;
 }
 

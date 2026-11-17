@@ -1,7 +1,6 @@
 // MagicBlocks —— Vulkan 后端:实例 / 物理设备选择 / 逻辑设备 / 能力探测
 //
 // 关键设计点(对应 spec L0 D1/D2/D8):
-//  - 设备**强筛**:require_software_rasterizer 时只接受软件光栅设备,绝不回退物理 GPU;
 //  - 能力探测是**纯读取**,不依赖 VMA;
 //  - 所有失败路径返回带 code + message 的 Status。
 #include "backend/vulkan/vk_common.h"
@@ -46,14 +45,6 @@ std::string vk_result_str(VkResult r) {
 
 std::string fmt_err(const char* what, VkResult r) {
   return std::string("[vk] ") + what + ": " + vk_result_str(r);
-}
-
-bool is_software_rasterizer_name(const char* name, std::uint32_t device_type) {
-  if (!name) return false;
-  if (device_type == VK_PHYSICAL_DEVICE_TYPE_CPU) return true;
-  const std::string n(name);
-  return n.find("SwiftShader") != std::string::npos || n.find("swiftshader") != std::string::npos ||
-         n.find("llvmpipe") != std::string::npos || n.find("lavapipe") != std::string::npos;
 }
 
 namespace {
@@ -183,7 +174,6 @@ void fill_device_caps(VkPhysicalDevice phys, const VkPhysicalDeviceProperties& p
   }
   (void)has_memory_budget_ext;
 
-  out->is_software_rasterizer = is_software_rasterizer_name(props.deviceName, props.deviceType);
 }
 
 }  // namespace magicblocks::backend

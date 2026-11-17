@@ -61,7 +61,6 @@ std::string models_dir() { return asset_root() + "/models"; }
 dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks model catalog test";
-  d.require_software_rasterizer = true;
   return dev::create_render_device(d);
 }
 

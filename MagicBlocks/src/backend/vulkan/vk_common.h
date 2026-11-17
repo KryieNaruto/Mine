@@ -24,9 +24,6 @@ std::string vk_result_str(VkResult r);
 // 追加错误:统一格式 "[vk] <what>: <detail>"
 std::string fmt_err(const char* what, VkResult r);
 
-// 判断设备名是否软件光栅(CPU 类型 / SwiftShader / lavapipe / llvmpipe)。
-bool is_software_rasterizer_name(const char* name, std::uint32_t device_type);
-
 // 把物理设备能力填进公共 DeviceCaps(D2)。
 void fill_device_caps(VkPhysicalDevice phys, const VkPhysicalDeviceProperties& props,
                       const VkPhysicalDeviceMemoryProperties& mem, bool has_memory_budget_ext,

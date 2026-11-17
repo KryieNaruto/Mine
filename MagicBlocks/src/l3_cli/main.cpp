@@ -414,7 +414,6 @@ dev::DeviceDesc software_desc() {
   d.backend = dev::BackendType::Vulkan;
   d.enable_validation = false;
   // 不做软件光栅回退:没有硬件 Vulkan 设备就失败,golden 才有意义。
-  d.require_software_rasterizer = true;
   return d;
 }
 

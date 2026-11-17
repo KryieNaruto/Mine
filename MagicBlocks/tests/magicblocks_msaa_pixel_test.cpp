@@ -151,7 +151,6 @@ constexpr int kBgTol = 6;
 dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks MSAA pixel regression";
-  d.require_software_rasterizer = true;
   return dev::create_render_device(d);
 }
 

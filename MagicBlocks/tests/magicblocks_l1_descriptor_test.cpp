@@ -401,26 +401,16 @@ TEST(DescriptorSlots, SoftPipelineExposesDeclaredCount) {
 
 namespace {
 
-bool is_software_name(const std::string& n) {
-  return n.find("SwiftShader") != std::string::npos || n.find("llvmpipe") != std::string::npos ||
-         n.find("lavapipe") != std::string::npos;
-}
-
 // 软件光栅强筛(与 magicblocks_l1_test.cpp 的 require_sw_device 同口径)。
 std::unique_ptr<mb::device::IRenderDevice> require_sw_device() {
   mb::device::DeviceDesc d;
   d.app_name = "MagicBlocks L1 Descriptor Test";
-  d.require_software_rasterizer = true;
   auto r = mb::device::create_render_device(d);
   if (!r.ok()) {
     ADD_FAILURE() << "创建设备失败: " << r.message();
     return nullptr;
   }
   std::unique_ptr<mb::device::IRenderDevice> dev = r.take();
-  if (!is_software_name(dev->caps().device_name)) {
-    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << dev->caps().device_name << "\"";
-    return nullptr;
-  }
   // C7:VMA 是**分页**分配器,每类桶要先 reserve_pages() 才能分配子块,
   // 否则 CreateTexture 会报"当前页无空位"。l3_cli 每个子命令开头都做了这一步,
   // 这里原先漏了 —— 表现为本文件两条 OnDevice 用例在 `make_texture` 处直接失败,

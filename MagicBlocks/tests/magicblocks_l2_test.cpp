@@ -56,7 +56,6 @@ bool bits_eq(float a, float b) {
 dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks L2 Test";
-  d.require_software_rasterizer = true;
   return dev::create_render_device(d);
 }
 

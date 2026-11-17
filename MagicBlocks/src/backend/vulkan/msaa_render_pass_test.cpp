@@ -79,7 +79,6 @@ TEST(Msaa, CapsMatchRealFormatSupport) {
   // 而驱动对 B8G8R8A8_UNORM 只支持 {1,4} —— 这里的 8 断言立刻变红。
   device::DeviceDesc d;
   d.app_name = "MagicBlocks MSAA caps probe";
-  d.require_software_rasterizer = true;
 
   auto dev_r = device::create_render_device(d);
   if (!dev_r.ok()) {
@@ -160,7 +159,6 @@ TEST(Msaa, CapsMatchRealFormatSupport) {
 TEST(Msaa, CapsRespectEveryFormatIntersection) {
   device::DeviceDesc d;
   d.app_name = "MagicBlocks MSAA intersect probe";
-  d.require_software_rasterizer = true;
 
   auto dev_r = device::create_render_device(d);
   if (!dev_r.ok()) {
@@ -228,7 +226,6 @@ TEST(Msaa, ColorFormatSampleProbeMatchesDriver) {
   //   - 多拦 → 明明能用的 4x 被退回 1x(用户又"看不到效果")
   device::DeviceDesc d;
   d.app_name = "MagicBlocks MSAA probe consistency";
-  d.require_software_rasterizer = true;
 
   auto dev_r = device::create_render_device(d);
   if (!dev_r.ok()) {
@@ -276,7 +273,6 @@ TEST(Msaa, ColorFormatSampleProbeMatchesDriver) {
 TEST(Msaa, SampleCountHelperRejectsNonLevels) {
   device::DeviceDesc d;
   d.app_name = "MagicBlocks MSAA sample-count probe";
-  d.require_software_rasterizer = true;
 
   auto dev_r = device::create_render_device(d);
   if (!dev_r.ok()) {

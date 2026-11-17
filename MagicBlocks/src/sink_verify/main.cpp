@@ -31,7 +31,6 @@ namespace {
 
 dev::DeviceDesc software_device() {
   dev::DeviceDesc d;
-  d.require_software_rasterizer = true;
   d.app_name = "magicblocks-sink-verify";
   return d;
 }

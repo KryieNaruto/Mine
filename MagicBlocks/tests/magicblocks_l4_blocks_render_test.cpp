@@ -530,7 +530,6 @@ bool has_software_device() {
   dev::DeviceDesc d;
   d.backend = dev::BackendType::Vulkan;
   d.enable_validation = false;
-  d.require_software_rasterizer = true;
   auto r = dev::create_render_device(d);
   return r.ok();
 }
@@ -561,7 +560,6 @@ TEST(BlocksRender, RendersAndRespectsDrawBudget) {
   dev::DeviceDesc dd;
   dd.backend = dev::BackendType::Vulkan;
   dd.enable_validation = false;
-  dd.require_software_rasterizer = true;
   auto dev_r = dev::create_render_device(dd);
   ASSERT_EQ(dev_r.status().code, dev::StatusCode::Ok) << dev_r.message();
   std::unique_ptr<dev::IRenderDevice> device = std::move(dev_r).take();
@@ -686,7 +684,6 @@ TEST(BlocksRender, SteadyStateDoesNotGrowInstanceBuffer) {
   dev::DeviceDesc dd;
   dd.backend = dev::BackendType::Vulkan;
   dd.enable_validation = false;
-  dd.require_software_rasterizer = true;
   auto dev_r = dev::create_render_device(dd);
   ASSERT_EQ(dev_r.status().code, dev::StatusCode::Ok) << dev_r.message();
   std::unique_ptr<dev::IRenderDevice> device = std::move(dev_r).take();
@@ -778,7 +775,6 @@ TEST(BlocksRender, PerFrameDescriptorSlotsAreWrittenWithoutInFlightHolds) {
   dev::DeviceDesc dd;
   dd.backend = dev::BackendType::Vulkan;
   dd.enable_validation = false;
-  dd.require_software_rasterizer = true;
   auto dev_r = dev::create_render_device(dd);
   ASSERT_EQ(dev_r.status().code, dev::StatusCode::Ok) << dev_r.message();
   std::unique_ptr<dev::IRenderDevice> device = std::move(dev_r).take();

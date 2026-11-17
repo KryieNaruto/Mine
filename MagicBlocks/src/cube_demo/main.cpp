@@ -328,7 +328,6 @@ class CubeRenderer {
     dev::DeviceDesc dd;
     dd.app_name = "MagicBlocks Cube Demo";
     // 不做软件光栅回退:没有硬件 Vulkan 设备就在这里失败,不静默降级。
-    dd.require_software_rasterizer = true;
     auto dr = dev::create_render_device(dd);
     if (!dr.ok()) {
       *err = "创建设备失败: " + dr.message();

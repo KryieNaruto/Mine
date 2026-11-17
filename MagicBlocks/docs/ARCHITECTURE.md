@@ -53,7 +53,7 @@ L3 要开始时的第一件事：读 §7「给后续层的接口契约」，别�
 | **C6** | 命令模式 + **离屏是一等公民** | 离屏不需要窗口/显示服务，CLI 可无头出图 | `OffscreenTarget` + CLI `render` |
 | **C7** | VMA v3.5.0 大块 + 偏移子分配 | **L1 已落地**：`VulkanPagingAllocator`（设备页 64 MB / Host 页 8 MB）。L0 的 `// VMA-injection` 标记已全部消除 | G4 门控 |
 | **D8** | 失败即报错，不静默降级 | `Result<T>`/`Status` 带 code + message | 全部入口 |
-| 不回退 | 能力不足就报错，**绝不**回退物理 GPU | `require_software_rasterizer=true` 时强筛软件光栅 | `Device.RefusesPhysicalGpu` |
+| 不回退 | 请求项不可满足即报错，不静默降级 | reverse-Z / MSAA / 帧环 不可满足返回 `Unsupported` | `Device.RequestUnsupportedFails` |
 | 层纯净 | 上层不碰下层细节 | 公共头 `include/magicblocks/`，backend 私有 | G3 门控 |
 | 无裸分配 | 全仓不得直接分配内存 | 全仓 0 处裸分配；`vk_mem_alloc.h` 只在 `vulkan_allocator.cpp` include | G4 门控 |
 | 依赖稳定 | 既有测试不回归 | 191 个既有测试必须保持 0 失败 0 跳过 | G5 门控 |
@@ -166,18 +166,17 @@ create_render_device(DeviceDesc) -> Result<unique_ptr<IRenderDevice>>   // 公�
 | 帧序号→槽位 + fence 等待 | `IFrameSync` | 只是环形分配，不含呈现 |
 | `IMemoryAllocator` / `ICommandList` | **L1**，不在 L0 | L0 刻意不出现这两个接口名 |
 
-### 4.5 设备选择：强筛，不取 devices[0]
+### 4.5 设备选择：取枚举到的第一个设备
 
-本机枚举顺序实测为 `GPU0 = RTX 5060`，**顺序无保证**。
-SDK 只在所有物理设备中按条件强筛软件光栅（`VK_PHYSICAL_DEVICE_TYPE_CPU`
-或 deviceName 含 `SwiftShader`/`llvmpipe`/`lavapipe`）。
+设备选择不设软/硬筛：直接取枚举到的第一个可用设备。本机枚举顺序实测为
+`GPU0 = RTX 5060`，顺序无保证，但目前只有这一台。
 
-`require_software_rasterizer=true`（默认）时找不到就返回 `Unsupported` 并列出见过的设备名，
-**绝不回退到 RTX**。测试钩子 `set_physical_device_override()` 用于 `Device.RefusesPhysicalGpu`。
+枚举过程中收集的设备名（`seen`）只用于诊断——选择失败时出现在错误消息里，
+不参与选择判定。测试钩子 `set_physical_device_override()` 仍保留，用于给选中的设备改名。
 
 > 本项目**不提供软件光栅后端**：`swiftshader` 依赖已从 `third_party/deps.yaml` 移除，
-> 本机也不再注册它的 ICD，枚举里不会出现 CPU 设备。这段强筛逻辑保留为设备选择的
-> **筛选契约**（强筛 CPU 设备、绝不静默降级），不是可用的运行模式。
+> 本机也不再注册它的 ICD，枚举里不会出现 CPU 设备。原先区分「软件光栅 / 物理 GPU」
+> 的那套强筛机制（请求项、能力项的标记位，连同识别设备名的辅助函数）已整体删除。
 
 ### 4.6 内存预算双来源
 
@@ -357,7 +356,7 @@ MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
 
 | 套件 | 用例 | 守的是 |
 |---|---|---|
-| Device | CreateAndDestroy · ValidationCountsAreMeasured · CapsAreComplete · CapsBudgetSourceMatchesExtension · CapsValuesAreConsistent · UnsupportedBackendFails · RequestUnsupportedFails · RefusesPhysicalGpu | D1/D2/D8 + 不回退 |
+| Device | CreateAndDestroy · ValidationCountsAreMeasured · CapsAreComplete · CapsBudgetSourceMatchesExtension · CapsValuesAreConsistent · UnsupportedBackendFails · RequestUnsupportedFails | D1/D2/D8 + 不回退 |
 | Errors | SupportedBackendSucceeds | D8 |
 | Target | OffscreenReadbackIsRgba8 · WindowAndOffscreenSameInterface | D4 |
 | FrameSync | InFlightCountFromDesc · SlotReuseAfterSignal · RunsFifteenFrames | D5 |

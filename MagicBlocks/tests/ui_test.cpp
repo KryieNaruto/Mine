@@ -1481,7 +1481,6 @@ struct SwEnv {
     auto r = dev::create_render_device([] {
       dev::DeviceDesc d;
       d.app_name = "MagicBlocks UI Test";
-      d.require_software_rasterizer = true;
       return d;
     }());
     if (!r.ok()) {
@@ -1489,12 +1488,6 @@ struct SwEnv {
       return false;
     }
     device = r.take();
-    if (device->caps().device_name.find("SwiftShader") == std::string::npos &&
-        device->caps().device_name.find("llvmpipe") == std::string::npos &&
-        device->caps().device_name.find("lavapipe") == std::string::npos) {
-      ADD_FAILURE() << "要求软件光栅设备,实际 " << device->caps().device_name;
-      return false;
-    }
 
     dev::TargetDesc td;
     td.kind = dev::TargetDesc::Kind::Offscreen;

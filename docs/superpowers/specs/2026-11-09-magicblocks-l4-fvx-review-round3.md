@@ -355,3 +355,13 @@ $ (解析 CMakeLists.txt，UTF-8) add_test count=21 first=463 last=544
 | 读 `primitive_renderer.cpp` | `:102` `instance_count > 1` 才绑 binding 1；`:117` 0→1 归一 |
 | 读 `l3_cli/main.cpp` | `:157` require_software_rasterizer；`with_depth=true` 在 `:690`/`:1182`/`:1786`；`cmd_sketch` `:1714-2044`；分派 `:2060-2063` |
 | 读 `alloc.h` | `:74` `kMaxDrawCalls = 300`；`:75` `kMaxPipelineSwitches = 16` |
+
+
+---
+
+> 【历史】本文件是 2026-11-09 的设计/审阅记录，原文保留不修改。
+> 文中提到的 `require_software_rasterizer` 设备强筛机制
+> （连同 `DeviceCaps::is_software_rasterizer` 与识别软件光栅设备名的辅助函数）
+> 已于 2026-11-17 按用户裁定「B，必须强力去除」整体移除。
+> 现行实现见 `MagicBlocks/docs/ARCHITECTURE.md §4.5`：设备选择不设软/硬筛，
+> 直接取枚举到的第一个可用设备。

@@ -784,3 +784,13 @@ StackEndToEnd.CliDryRunMatchesFullRun
 4. §10.4 第 7 条的「内面排序」如与实现者的实测结论不符,请**改本文档**而不是改实现 —— 这条是契约,不是建议。
 5. **门禁口令建议带 `--root MagicBlocks`**:`check_l3_no_gameplay_names.py:158` 的 `--root` **默认值即 `MagicBlocks`**,故不带 `--root` 从仓库根跑**同样正确**(实测两种跑法均「扫描 32 个文件」exit 0)。显式写 `--root` 只为无歧义;仍建议断言输出扫描文件数 **N > 0** 作为低成本自检。(此前「不带 `--root` 会扫 0 文件」的说法经第二轮实测**已证伪并撤销**。)
 6. **`depthBounds` 特性全 0 是设备级风险**:`vulkan_render_device.cpp:150,157` 的 `VkPhysicalDeviceFeatures feats{}` 把 `depthBounds`/`depthClamp`/`fillModeNonSolid`/`wideLines`/`logicOp` 等**全部默认特性一并关掉**。现行代码恰好没用到它们,属运气。登记为风险,任何功能**不得**依赖其中任意一项。
+
+
+---
+
+> 【历史】本文件是 2026-11-09 的设计/审阅记录，原文保留不修改。
+> 文中提到的 `require_software_rasterizer` 设备强筛机制
+> （连同 `DeviceCaps::is_software_rasterizer` 与识别软件光栅设备名的辅助函数）
+> 已于 2026-11-17 按用户裁定「B，必须强力去除」整体移除。
+> 现行实现见 `MagicBlocks/docs/ARCHITECTURE.md §4.5`：设备选择不设软/硬筛，
+> 直接取枚举到的第一个可用设备。

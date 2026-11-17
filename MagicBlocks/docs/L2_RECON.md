@@ -459,7 +459,7 @@ Presenter 自计数（`:213`）。
 | 参数解析风格：手写 `for` 循环 + `next()` lambda 取下一 token；**未知参数直接 `return 2`** | `src/cli/main.cpp:81-110` |
 | UI CLI：`Args` 结构 + `--width/--height/--frames/--output/--feature`，未知参数 → 2 | `src/ui_cli/main.cpp:88-110,289-300` |
 | CTest 用 `WILL_FAIL TRUE` 断言"未知参数 = 非 0 退出" | `CMakeLists.txt:282-284` |
-| 设备强筛 `require_software_rasterizer = true`（绝不回退物理 GPU） | `src/cli/main.cpp:59-64` |
+| 设备选择不设软/硬筛，直接取枚举到的第一个可用设备 | `src/l2_cli/main.cpp`（`sw_desc()`） |
 | 离屏目标创建模板：`TargetDesc{kind=Offscreen, extent, with_depth=false, format=RGBA8_UNORM}` | `src/cli/main.cpp:127-137` |
 | PNG 落盘：`magicblocks::write_png_rgba8(path, ImageRgba8, &err)` | `src/cli/main.cpp:163-167`；`src/core/image_io.h` |
 

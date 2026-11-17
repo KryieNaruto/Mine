@@ -550,7 +550,6 @@ dev::DeviceDesc software_desc() {
   d.backend = dev::BackendType::Vulkan;
   d.enable_validation = false;
   // 不做软件光栅回退：没有硬件 Vulkan 设备就失败（与 L0/L2/L3 CLI 同口径）。
-  d.require_software_rasterizer = true;
   return d;
 }
 

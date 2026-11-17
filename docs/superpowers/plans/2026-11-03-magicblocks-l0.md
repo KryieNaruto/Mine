@@ -291,3 +291,14 @@ GLES/Metal 后端实现（仅 `BackendType` 枚举留位）、iOS 工程、GLFW 
 | 5 | 统一 `AndroidTuCompiles` 的 stub 头与 CMake 开关 | ✅ §6 + `src/backend/vulkan/stub/anativewindow.h`、`MB_ANDROID_TU_COMPILE_CHECK=ON` |
 | 6 | 「零泄漏」改可计量 | ✅ §6（`VkValidationFeaturesEXT` + `best_practices`，error==0 且 回调总数>0） |
 | 7 | §9.8 补 lavapipe 落地与 CI 条件 | ✅ §9.8 |
+
+
+---
+
+> 【历史】本文件是 2026-11-03 的计划记录，原文保留不修改。
+> 文中 L55 / L125 / L126 / L202 / L205 描述的那套「设备强筛」机制
+> （`require_software_rasterizer` 请求项、`DeviceCaps::is_software_rasterizer` 能力项、
+> 识别软件光栅设备名的辅助函数，以及 `Device.RefusesPhysicalGpu` 用例）
+> 已于 2026-11-17 按用户裁定「B，必须强力去除」整体移除。
+> 现行实现见 `MagicBlocks/docs/ARCHITECTURE.md §4.5`：设备选择不设软/硬筛，
+> 直接取枚举到的第一个可用设备。

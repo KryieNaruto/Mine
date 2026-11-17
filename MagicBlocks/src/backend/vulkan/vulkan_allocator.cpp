@@ -1528,7 +1528,7 @@ VulkanPagingAllocator::allocate_image_page(const ImagePageRequest& req) {
   // info.pMappedData。**优先用它**,不要无脑再 vmaMapMemory 一次 —— 那会让
   // MapCount 变成 2,释放时必须还两次,是个纯粹自找的对称负担。
   // 只在 pMappedData 为空时(某些主机可见堆不保证常驻)才自己 map。
-  if (!p.host_ptr && m.vma_ready && m.vma != VK_NULL_HANDLE) {
+  if (!p.host_ptr && !req.device_local && m.vma_ready && m.vma != VK_NULL_HANDLE) {
     if (info.pMappedData != nullptr) {
       p.host_ptr = static_cast<std::uint8_t*>(info.pMappedData);
       p.host_mapped = true;

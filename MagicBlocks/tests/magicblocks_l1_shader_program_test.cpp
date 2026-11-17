@@ -78,13 +78,7 @@ using res::ShaderStage;
 dev::DeviceDesc sw_desc() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks L1 ShaderProgram Test";
-  d.require_software_rasterizer = true;
   return d;
-}
-
-bool is_software_name(const std::string& n) {
-  return n.find("SwiftShader") != std::string::npos || n.find("llvmpipe") != std::string::npos ||
-         n.find("lavapipe") != std::string::npos;
 }
 
 // 与 magicblocks_test.cpp 的 require_sw_device 同口径:缺软件光栅 **失败**,
@@ -98,11 +92,6 @@ std::unique_ptr<dev::IRenderDevice> require_sw_device(dev::u32 in_flight = 3) {
     return nullptr;
   }
   std::unique_ptr<dev::IRenderDevice> out = r.take();
-  if (!is_software_name(out->caps().device_name)) {
-    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << out->caps().device_name
-                  << "\"(不允许回退物理 GPU)";
-    return nullptr;
-  }
   return out;
 }
 

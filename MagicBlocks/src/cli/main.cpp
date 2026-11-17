@@ -35,7 +35,6 @@ std::string caps_to_json(const DeviceCaps& c) {
   s += "  \"device_name\": \"" + c.device_name + "\",\n";
   s += "  \"api_version\": " + std::to_string(c.api_version) + ",\n";
   s += "  \"driver_version\": " + std::to_string(c.driver_version) + ",\n";
-  s += "  \"is_software_rasterizer\": " + std::string(c.is_software_rasterizer ? "true" : "false") + ",\n";
   s += "  \"rev_z_supported\": " + std::string(c.rev_z_supported ? "true" : "false") + ",\n";
   s += "  \"max_push_constant_size\": " + std::to_string(c.max_push_constant_size) + ",\n";
   s += "  \"max_uniform_buffer_range\": " + std::to_string(c.max_uniform_buffer_range) + ",\n";
@@ -59,7 +58,6 @@ std::string caps_to_json(const DeviceCaps& c) {
 DeviceDesc default_desc() {
   DeviceDesc d;
   d.app_name = "MagicBlocks CLI";
-  d.require_software_rasterizer = true;  // 强筛:绝不静默跑物理 GPU
   return d;
 }
 

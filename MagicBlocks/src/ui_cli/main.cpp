@@ -226,7 +226,6 @@ std::string resolve_asset_root(const std::string& explicit_root) {
 dev::DeviceDesc sw_desc() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks UI CLI";
-  d.require_software_rasterizer = true;  // 强筛,绝不回退物理 GPU
   return d;
 }
 
