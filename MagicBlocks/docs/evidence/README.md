@@ -10,7 +10,7 @@
 
 | 报告 | 覆盖的提交区间 | 说的什么 |
 |---|---|---|
-| [`t34-t35-ubo-migration-and-vkerr-attribution.md`](t34-t35-ubo-migration-and-vkerr-attribution.md) | `5188779~1` → 本报告落盘时的工作树（含 `da7dec3` 的 t39 增补节） | push constant → std140 UBO 的**全量账本**：10 个块 + 3 处补齐 + 5 处同类缺陷，`[vk-ERROR]` 三类归因，ring_slot 分份写，真机验证 |
+| [`t34-t35-ubo-migration-and-vkerr-attribution.md`](t34-t35-ubo-migration-and-vkerr-attribution.md) | `5188779~1` → 本报告落盘时的工作树（含 `da7dec3` 的 t39 增补节、`c36c961` 的守卫节与 §5.1 天空盒条纹三方对照） | push constant → std140 UBO 的**全量账本**：10 个块 + 3 处补齐 + 5 处同类缺陷，`[vk-ERROR]` 三类归因，ring_slot 分份写，描述符槽位 A ⊋ B 守卫，真机验证 |
 | [`t37-golden-regen.md`](t37-golden-regen.md) | `5188779` → `6ee4676`（分支 `t37-golden-regen`，共 5 个提交，基线 `5188779`） | 重录 4 张 stack golden；`tests/data/README.md` 的 5 处不一致（F1–F5）；「删测试登记 = 让护栏静默消失」闸门 |
 
 ## 两份报告的区间不是同一条链

@@ -583,8 +583,12 @@ VulkanPipeline: 描述符槽位两张表分叉 —— .slang 反射声明了、l
 - [ ] `desc()` 返回"声明了什么"而不是"实际布局"，读它的 5 处调用点
       （`vulkan_command.cpp:825 / 831 / 1110 / 1238 / 1245`）问的都是后者
 - [ ] `has_ctx_` 为假时反射分支整段不跑，纯逻辑用例看到的表与设备态不是同一张
+- [ ] **D1** 立方体贴图无 mip 链：`vulkan_cubemap.cpp:140` `ici.mipLevels = 1;` 硬编码，
+      `CubeMapDesc` 无 mip 字段，全后端无 mip 生成通路 → 天空盒全屏缩小采样走样（§5.1）
+- [ ] **D2** `SamplerDesc` 无 LOD 控制（`min_lod`/`max_lod`/`lod_bias`），无法在不改 mip 的前提下做 LOD clamp 验证
 
 后三条要动的话，仍是 §4.5.3 的 P2 → P1 两步走。本轮**没动**。
+D1/D2 属渲染质量债，与本轮描述符槽位主题正交，同样**没动**。
 
 ---
 
@@ -595,6 +599,73 @@ VulkanPipeline: 描述符槽位两张表分叉 —— .slang 反射声明了、l
   `0.0 not greater than 0` —— 既有。
 - `ui_Offscreen.MatchesGolden`：像素差 27118/76800（HEAD 上是 26926/76800）—— 既有红。
 - `refs/heads/main` 的 worktree 不编译（`scene_renderer.cpp(301): error C2039: "set_render_scale"`）—— 既有。
+- **`sky.png` 横向条纹：既有，非本轮/非 UBO 迁移引入** —— 详见 §5.1。
+
+### 5.1 `sky.png` 横向条纹 —— 三方对照实证（既有）
+
+上一轮我把 `sky.png` 只报成"跑了、exit 0、守卫没拦"，**没验条纹是不是本轮引入**。
+这里补验：三个代码状态各重建一次 `magicblocks-sky-cli`，**参数完全一致**:
+
+```
+--output <p> --asset-root <MB>/assets/res --scene qwantani_dusk_2_puresky_1k --sky on
+```
+
+| 标签 | commit | 含义 | exe SHA256（前16） | PNG SHA256 |
+|---|---|---|---|---|
+| A_5188779 | `5188779` | UBO 迁移**之前** | `26838DC1F57B5E64` | `2D9D238B36059CF4E9EE9DE061B07E79631FD9B372DB843822F252CF2C306E7C` |
+| B_da7dec3 | `da7dec3` | UBO 迁移**之后**、守卫**之前** | `102DD343B86F0DF4` | `2D9D238B36059CF4E9EE9DE061B07E79631FD9B372DB843822F252CF2C306E7C` |
+| C_c36c961 | `c36c961` | 守卫**之后**（HEAD） | `CCDB9B39F29A755E` | `2D9D238B36059CF4E9EE9DE061B07E79631FD9B372DB843822F252CF2C306E7C` |
+
+逐像素差异（原样输出）:
+
+```
+A_5188779   vs B_da7dec3    diff_px=      0 /  256000 (0.00%)  maxdelta=  0  meanabs=0.0000
+A_5188779   vs C_c36c961    diff_px=      0 /  256000 (0.00%)  maxdelta=  0  meanabs=0.0000
+B_da7dec3   vs C_c36c961    diff_px=      0 /  256000 (0.00%)  maxdelta=  0  meanabs=0.0000
+```
+
+**三个不同二进制（哈希互不相同）产出同一张图，三对逐像素差全为 0。**
+→ 条纹**在 UBO 迁移之前就有**，本轮守卫与 UBO 迁移都没有改变这条渲染路径。
+
+二进制来源核验（防拿错 exe）:
+
+- A/B 在独立 worktree 重建（主 checkout 未动）:`.worktrees/sky-5188779`、`.worktrees/sky-da7dec3`，
+  各 `-DCMAKE_BUILD_TYPE=Release -DMINE_ROOT=E:\workspace\myspace\Mine`，目标 `magicblocks-sky-cli`，
+  两份 `build exit=0`。
+  （注:worktree 里 `MINE_ROOT` 缓存默认指向 worktree 根，那里没有 `third_party`；
+  必须显式传 `-DMINE_ROOT`，否则 configure 在 `find_package(GTest)` 处失败。）
+- C 用上一轮 `build-t39` 的 exe，**核验它含本轮守卫**:`vulkan_pipeline.cpp.obj` 时间戳 `11:01:10`
+  晚于 `67d1066` 提交时间 `10:59:20`；且守卫报错串「描述符槽位两张表分叉」在该 exe 中
+  **存在**、在 A 的 exe 中**不存在**（逐字节搜索）。
+
+**根因（不是猜的，四条可证伪观察）:**
+
+1. **贴图源干净**：六面 PNG 高频能量 `std≈0.10~0.14`；渲染结果 `std=12.381`。
+   输入无噪声、输出有噪声 → 噪声在渲染期产生。
+2. **噪声强度随分辨率单调下降** —— 缩小采样走样的指纹（贴图/绑定有噪声则与分辨率无关）:
+
+   ```
+   sz_64x40      high-pass std= 25.259
+   sz_160x100    high-pass std= 21.313
+   sz_320x200    high-pass std= 19.667
+   sz_640x400    high-pass std= 12.381
+   sz_1280x800   high-pass std=  4.865
+   ```
+3. **噪声与立方体面接缝无关**：1280x800 的 `|高频|` 按 8x8 瓦片取峰画字符图后噪声**均匀铺满全图**，
+   没有在对角线（立方体 8 角）聚集；`tile peak: max=42.4 median=14.7`，中位数就 14.7 → 全局现象。
+4. **代码层面 mip 链不存在**：
+   - `vulkan_cubemap.cpp:140` —— `ici.mipLevels = 1;` 硬编码；
+   - `include/magicblocks/resources/texture.h` 的 `CubeMapDesc` **没有 mip 字段**；
+   - 全 `src/backend/vulkan/*.cpp` 搜 `vkCmdBlitImage` / `GenerateMip` —— **没有任何 mip 生成通路**；
+   - `sky.cpp:54` 采样器 `mip_filter = Nearest`，注释自陈「mip_levels = 1，不参与」；
+   - `shaders/sky.frag:32` `texture(uSkyCube, dir)` 按方向采样，`dir` 随像素连续变化 → 天然有缩小。
+
+**定性**：不是本轮引入，不是 UBO 迁移引入，是**迁移之前就有**的既有缺陷；根因为
+「立方体贴图只有 1 级 mip + 方向采样」造成的全屏缩小采样走样。
+
+**边界（说清楚没做到什么）**：以上因果链是**推断**，未做"补 mip 后重出图"的直接对照 ——
+那属于**修问题**，不是**归属判定**，不在本任务范围。故该图仍**不能**作为"天空盒画面正确"的证据，
+只能作为"管线跑通、参数到达、输出确定且可复现"的证据。两条债见 §4.5.3 之后的 D1/D2。
 
 ---
 
