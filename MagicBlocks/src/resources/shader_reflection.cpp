@@ -206,6 +206,58 @@ device::Result<const PushConstantSpec*> find_push_constants_by_entry(const char*
   return found;
 }
 
+// 与 find_push_constants_by_entry 完全同构，只是取 descriptors 而不是 push_constants。
+// t34 B 之后管线布局必须跟着 .slang 走，后端只有入口名可用，所以这个口子是必须的。
+device::Result<const DescriptorSpec*> find_descriptors_by_entry(const char* entry_name) {
+  const std::string where = "reflect::find_descriptors_by_entry(" +
+                            std::string(entry_name == nullptr ? "<null>" : entry_name) + ")";
+  if (entry_name == nullptr || entry_name[0] == '\0') {
+    return Status::Invalid(where + ": 入口名为空");
+  }
+  const ShaderEntrySpec* const entries = detail::AdaptedEntries();
+  const u32 count = detail::AdaptedEntryCount();
+  const DescriptorSpec* found = nullptr;
+  for (u32 i = 0; i < count; ++i) {
+    if (!EntryKey::same(entries[i].key.entry, entry_name)) continue;
+    if (found != nullptr) {
+      return Status::Invalid(where + ": 入口名在反射表里不唯一（至少出现在 " +
+                             describe_key(found->key) + " 与 " +
+                             describe_key(entries[i].key) +
+                             "）。表结构被改坏了？先重新生成 magicblocks_shader_reflection.h");
+    }
+    found = &entries[i].descriptors;
+  }
+  if (found == nullptr) {
+    return Status::Invalid(where + ": 反射表里没有这个入口名。" +
+                           "烘焙产物与源码不同步？先重新生成 magicblocks_shader_reflection.h");
+  }
+  return found;
+}
+
+// 取某个入口里指定 set/binding 的 UNIFORM_BUFFER 块。push constant 迁 UBO 之后，
+// "C++ 结构体大小 == shader 块大小"这条契约就只剩这里能表达（block_bytes 是 std140 大小）。
+device::Result<const DescriptorBinding*> find_uniform_block(const EntryKey& key, u32 set,
+                                                           u32 binding) {
+  const std::string where = "reflect::find_uniform_block(" + describe_key(key) + ", set=" +
+                            num(set) + ", binding=" + num(binding) + ")";
+  auto spec = find_descriptors(key);
+  if (!spec.ok()) return spec.status();
+  for (u32 i = 0; i < spec.value()->binding_count; ++i) {
+    const DescriptorBinding& d = spec.value()->bindings[i];
+    if (d.set != set || d.binding != binding) continue;
+    if (d.descriptor_type != kUniformBuffer) {
+      return Status::Invalid(where + ": 该 binding 上声明的是描述符类型 " + num(d.descriptor_type) +
+                             "（" + (d.name == nullptr ? "<unnamed>" : d.name) +
+                             "），不是 UNIFORM_BUFFER(" + num(kUniformBuffer) + ")");
+    }
+    return &d;
+  }
+  return Status::Invalid(where + ": 该入口没有在 set=" + num(set) + " binding=" + num(binding) +
+                         " 上声明常量块。push constant 迁 UBO 之后，块必须显式落在某个"
+                         " binding 上；找不到说明 .slang 改了而反射头没重新生成，"
+                         "或者调用方记错了 binding 号");
+}
+
 device::Result<u32> max_push_constant_bytes(const ShaderModule* stages, u32 count) {
   if (stages == nullptr || count == 0) return 0u;
   u32 max_bytes = 0;

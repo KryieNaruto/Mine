@@ -376,6 +376,26 @@ device::Result<const PushConstantSpec*> find_push_constants(const EntryKey& key)
 // 绝不返回"最像的那个"。
 device::Result<const PushConstantSpec*> find_push_constants_by_entry(const char* entry_name);
 
+// 按**入口名**取描述符契约。与 find_push_constants_by_entry 同理：后端
+// `VulkanPipeline` 只有 `ShaderModule::entry_point`，拿不到 (module, stage) 三元组。
+// t34 B 项（push constant 全量迁 UBO）之后，管线布局必须跟着 .slang 走 ——
+// 后端就是靠这个口子把"shader 里声明了的描述符"并进 set layout。找不到 → Invalid。
+device::Result<const DescriptorSpec*> find_descriptors_by_entry(const char* entry_name);
+
+// 取某个入口里**指定 set/binding** 的 UNIFORM_BUFFER 块（push constant 迁 UBO
+// 之后的常规形态）。返回的是那条 DescriptorBinding，`block_bytes` 就是 std140
+// 下的块大小 —— 也就是 C++ 侧常量缓冲至少要开多大。
+//
+// 为什么要这个口子：t34 B 之后 `push_constant_bytes` 在 shader 侧已经全部归零，
+// 于是 "C++ 结构体大小 == shader 块大小" 这条老契约**再也没有地方表达能力**。
+// 只断言 `push_constant_bytes == 0` 是测不出东西的（块被删掉也满足）。
+// 契约从"push 尺寸"搬到了"UBO 块的 std140 大小 + 它落在哪个 binding"，
+// 消费方（渲染器 / 测试）都必须按新形态核对。
+//
+// 找不到该 binding / 它不是一个 UNIFORM_BUFFER 槽位 → Invalid（绝不返回 0）。
+device::Result<const DescriptorBinding*> find_uniform_block(const EntryKey& key, u32 set,
+                                                           u32 binding);
+
 // 取一组阶段声明的 push 块尺寸的**最大值**（没有任何声明 → 0）。
 //
 // 为什么要"最大者"而不是"某个阶段的尺寸"：Vulkan 的 push constant range 是

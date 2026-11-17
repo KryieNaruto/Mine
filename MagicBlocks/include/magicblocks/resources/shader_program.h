@@ -391,6 +391,21 @@ Result<std::vector<DescriptorSlot>> make_declared_descriptors(const char* module
 Result<std::vector<DescriptorSlot>> make_declared_descriptors(
     const char* module, const std::vector<ShaderEntry>& entries);
 
+// 从反射生成**整条管线**的槽位表,口径与 make_declared_descriptors 相同,但
+// **逐项核对** kind / count / uniform_block_bytes,而不是只比 kind。
+//
+// t34 B(push constant 全量迁 UBO)之后,常量块从"管线级的 push range"变成了
+// "set=0 的某条 binding"。它出现在 layout 里的唯一途径就是这张表 —— 而漏掉的
+// 后果是 VUID-VkGraphicsPipelineCreateInfo-layout-07988:
+// vkCreateGraphicsPipelines **照样返回成功**,运行时那块常量读到全 0
+// (相机不动、IBL 全黑),没有任何报错。所以这条路径不能慢慢漂移。
+//
+// 与 make_declared_descriptors 的差别只有一处:同 (set,binding) 被多个阶段看到时,
+// 除了 kind 还要比 count(数组长度)与 uniform_block_bytes(块大小);对不上直接
+// InvalidArgument,不替任何一方兜底。
+Result<std::vector<DescriptorSlot>> reflect_declared_pipeline_slots(
+    const char* module, const std::vector<ShaderEntry>& entries);
+
 // 设备侧的"这个着色器程序 / 这条管线用了几组周期性资源"。
 //
 // 实现口径:后端 in-flight 槽位数(来自 DeviceDesc::in_flight_frames,2 或 3),

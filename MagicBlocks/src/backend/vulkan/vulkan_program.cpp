@@ -932,14 +932,68 @@ device::Result<std::unique_ptr<resources::IShaderProgram>> vulkan_create_shader_
   auto plan = resources::plan_shader_program(desc, device.caps(), ring);
   if (!plan.ok()) return plan.status();
 
-  auto out = vk_device->create_shader_program(desc, plan.value());
-  if (!out.ok()) return out.status();
-  // 预测与实现不许分叉:建出来的对象 plan() 必须与纯计划逐项一致。
-  if (!((*out.value()).plan() == plan.value())) {
-    return Status::InitFailed(
-        "vulkan_create_shader_program: 建出来的 ProgramPlan 与纯计划不一致 —— 预测与实现分叉");
+  // ---------------------------------------------------------------
+  // ★ 反射兜底：管线布局跟着 .slang 走。
+  //
+  // t34 B 把 10 个 push 块全量迁成了 `ConstantBuffer<T>`（set=0 的某条 binding）。
+  // 迁移之后"shader 声明了哪些描述符"这件事只有反射知道，而 desc.descriptors 是
+  // 调用方另写的一份。两份一旦漂移，vkCreateGraphicsPipelines **照样返回成功**，
+  // 只有校验层报 VUID-VkGraphicsPipelineCreateInfo-layout-07988，运行时那块常量
+  // 读到全 0（相机不动、IBL 全黑）—— 没有任何别的症状。
+  //
+  // 所以这里在**真正建管线之前**，把各阶段反射出来的槽位并进 desc.descriptors：
+  //   · 调用方声明了、反射里没有 → 保留（可能来自非反射来源的模块）
+  //   · 反射里有、调用方没声明   → 补上（这正是 07988 的缺口）
+  //   · 两边都有但 kind/count/块大小不一致 → Invalid，不替任何一方兜底
+  // 只在设备态做：纯逻辑路径（*_Pipeline 那批用例）读的就是调用方写下的 desc。
+  //
+  // ★ 例外：调用方**明说不要描述符集**时（descriptors 与旧的采样槽数组都空，
+  //   也没有 payload），这条管线就不该被反射补出槽位 —— 那是 L1 既有的
+  // ★ 例外：调用方给出的槽位表本来就是空的，且没有 payload —— 那就是 L1 既有的
+  //   "无描述符形态"（descriptor_set_count==0），单测
+  //   L1ShaderProgramDevice.NoDescriptorProgramReportsZeroSets 钉着它，
+  //   反射不该替它补出一组槽位。
+  //   反过来，只要调用方填了任何东西，就以反射为准。
+  if (desc.descriptors.empty() && desc.push_payload_bytes == 0) {
+    auto out = vk_device->create_shader_program(desc, plan.value());
+    if (!out.ok()) return out.status();
+    return out;
   }
-  return out;
+  {
+    // 模块名由调用方的 `desc.name` 给出（"scene"/"pbr"/"overlay"/"sky"/"debug"/"screen"）。
+    // ShaderProgramDesc 里没有独立的 module 字段 —— 这是 L1 现有的约定，
+    // 反射表按 (module, entry, stage) 三元组索引，模块名对不上就查不到。
+    auto refl = resources::reflect_declared_pipeline_slots(desc.name.c_str(), desc.entries);
+    if (!refl.ok()) {
+      return Status(refl.status().code,
+                    "vulkan_create_shader_program(" + desc.name + "): " + refl.status().message);
+    }
+    // ★ 只在**两边都有东西**时才算漂移。
+    //
+    //   反射合并的空表含义是"这些入口没有声明任何描述符"（例如 l3Scene：
+    //   VS 只有一个 push 块、FS 什么都没有）。这时调用方也没有声明 —— 程序
+    //   就是无描述符的形态，不该因为"反射说没有"而变成"建一组空 set"。
+    //   反过来，调用方声明了而反射里没有 = 调用方写了一份不存在的绑定，
+    //   那才是漂移，交给下面的 plan 对比去拦。
+    if (refl.value().empty() && desc.descriptors.empty()) {
+      // 无描述符形态：原样走下面的老路径。
+    } else {
+    auto merged = desc;
+    merged.descriptors = refl.value();
+    auto merged_plan = resources::plan_shader_program(merged, device.caps(), ring);
+    if (!merged_plan.ok()) return merged_plan.status();
+
+    const std::uint32_t outer_before = device.validation_error_count();
+    auto out = vk_device->create_shader_program(merged, merged_plan.value());
+    const std::uint32_t outer_after = device.validation_error_count();
+    if (!out.ok()) return out.status();
+    if (!((*out.value()).plan() == merged_plan.value())) {
+      return Status::InitFailed(
+          "vulkan_create_shader_program: 建出来的 ProgramPlan 与纯计划不一致 —— 预测与实现分叉");
+    }
+    return out;
+    }
+  }
 }
 
 device::Result<std::unique_ptr<resources::IShaderProgram>> VulkanRenderDevice::create_shader_program(

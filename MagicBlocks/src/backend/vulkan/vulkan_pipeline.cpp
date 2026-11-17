@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 
@@ -615,6 +616,9 @@ Status VulkanPipeline::create_descriptor_objects() {
   //    而 vkCreateGraphicsPipelines 依然返回成功，UI 覆盖层画出来是空的。
   std::vector<VkDescriptorSetLayoutBinding> bindings;
   bindings.reserve(descriptor_slots_.size());
+  // 同号 binding 被多个阶段用不同类型声明时的 mutable 列表（见 VulkanContext）。
+  std::vector<std::vector<VkDescriptorType>> mutable_types;
+  mutable_types.reserve(descriptor_slots_.size());
   u32 max_binding = 0;
   for (const resources::DescriptorSlot& s : descriptor_slots_) {
     // 本轮只落 set=0（与 set_layouts_ 的"一个 set"前提一致）。出现别的 set
@@ -651,12 +655,66 @@ Status VulkanPipeline::create_descriptor_objects() {
     b.descriptorCount = s.count;  // ★ 数组长度,不是恒 1(见上面 07991 的说明)
     b.stageFlags = s.stage_mask;
     b.pImmutableSamplers = nullptr;  // 采样器运行期通过 bind_sampled_texture 写
+    // 同号 binding 上被**多个阶段用不同类型**声明 → 这条 binding 必须是
+    // MUTABLE_EXT，否则 07990（描述符类型不符）且建管线仍返回成功。
+    // 类型集合来自反射（backend 的反射合并把各阶段的类型都记了下来），
+    // 顺序固定成 UBO/SSBO/采样器三种，保证描述符池与校验口径一致。
+    for (const auto& kv : ctx_.mutable_slots) {
+      if (kv.first != s.binding) continue;
+      std::vector<VkDescriptorType> types = kv.second;
+      // mutable 列表里至少要两种类型才有意义；一种时走普通布局。
+      if (types.size() < 2) break;
+      b.descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+      // 池子要为这条 binding 的每种类型各留一份，所以 descriptorCount 保持
+      // 数组长度，但池里按 types.size() 倍计（见下面的 sampler/storage/uniform 统计）。
+      mutable_types.push_back(std::move(types));
+      break;
+    }
     bindings.push_back(b);
     if (s.binding > max_binding) max_binding = s.binding;
   }
 
+  // MUTABLE 列表：pMutableDescriptorTypeLists[i] 与 bindings[i] 一一对应，
+  // 非 mutable 的那几行给 {0, nullptr}。
+  std::vector<VkMutableDescriptorTypeListEXT> mut_lists(bindings.size());
+  {
+    std::size_t mi = 0;
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+      mut_lists[i].descriptorTypeCount = 0;
+      mut_lists[i].pDescriptorTypes = nullptr;
+      if (bindings[i].descriptorType != VK_DESCRIPTOR_TYPE_MUTABLE_EXT) continue;
+      if (mi >= mutable_types.size()) {
+        return Status::Invalid("VulkanPipeline::create_descriptor_objects: mutable 类型表长度不符");
+      }
+      mut_lists[i].descriptorTypeCount = static_cast<u32>(mutable_types[mi].size());
+      mut_lists[i].pDescriptorTypes = mutable_types[mi].data();
+      ++mi;
+    }
+    if (mi != mutable_types.size()) {
+      return Status::Invalid("VulkanPipeline::create_descriptor_objects: mutable 类型表长度不符");
+    }
+  }
+  VkMutableDescriptorTypeCreateInfoEXT mut_ci{};
+  mut_ci.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+  mut_ci.mutableDescriptorTypeListCount = static_cast<u32>(mut_lists.size());
+  mut_ci.pMutableDescriptorTypeLists = mut_lists.empty() ? nullptr : mut_lists.data();
+
   VkDescriptorSetLayoutCreateInfo slci{};
   slci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+  // VK_EXT_mutable_descriptor_type 没有专属的 layout-create 标志位：
+  // 只要 pNext 里挂了 VkMutableDescriptorTypeCreateInfoEXT、binding 类型写
+  // MUTABLE_EXT 就够了（扩展规范 "New Descriptor Set Layout Create Info"）。
+  slci.flags = 0;
+  // ★ 只在**真的有** MUTABLE binding 时挂 pNext。
+  //
+  //   VUID-VkDescriptorSetLayoutCreateInfo-pNext-09458：descriptionIndexCount /
+  //   类型列表只在 pNext 挂着 VkMutableDescriptorTypeCreateInfoEXT 时才合法；
+  //   反过来，挂着它而 bindingCount 里没有 MUTABLE 类型的 binding 也会报一条
+  //   错误（"mutableDescriptorTypeListCount is not equal to the number of
+  //   bindings with VK_DESCRIPTOR_TYPE_MUTABLE_EXT"）。
+  //   所以判据必须是"本管线真的建了 MUTABLE binding"，不是"类型表非空"。
+  const bool has_mutable_binding = !mutable_types.empty();
+  slci.pNext = has_mutable_binding ? &mut_ci : nullptr;
   slci.bindingCount = static_cast<u32>(bindings.size());
   slci.pBindings = bindings.data();
   VkResult r = vkCreateDescriptorSetLayout(ctx_.device, &slci, nullptr, &set_layouts_);
@@ -672,7 +730,24 @@ Status VulkanPipeline::create_descriptor_objects() {
   u32 sampler_elements = 0;
   u32 storage_elements = 0;
   u32 uniform_elements = 0;
+  VkDescriptorPoolSize pss_ext[8]{};
+  u32 ps_ext_count = 0;
   for (const VkDescriptorSetLayoutBinding& b : bindings) {
+    if (b.descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+      // MUTABLE 的池子按**每种候选类型各一行**申请，
+      // 且这一行不计入下面三类（三类只统计普通 binding 的元素数）。
+      for (const std::vector<VkDescriptorType>& types : mutable_types) {
+        for (VkDescriptorType t : types) {
+          if (ps_ext_count >= 8) break;
+          VkDescriptorPoolSize& ps = pss_ext[ps_ext_count];
+          ps.type = t;
+          ps.descriptorCount = b.descriptorCount;
+          ++ps_ext_count;
+        }
+        break;  // mutable_types 与 MUTABLE binding 一一对应，见上面的校验
+      }
+      continue;
+    }
     if (b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
       storage_elements += b.descriptorCount;
     } else if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
@@ -698,6 +773,22 @@ Status VulkanPipeline::create_descriptor_objects() {
     pss[ps_count].descriptorCount = uniform_elements;
     ++ps_count;
   }
+  // MUTABLE binding 的候选类型行接在后面（每种类型一行），与普通三类同一口径。
+  VkDescriptorPoolSize pss_all[3 + 8]{};
+  u32 ps_all = 0;
+  for (u32 i = 0; i < ps_count; ++i) {
+    pss_all[ps_all++] = pss[i];
+  }
+  for (u32 i = 0; i < ps_ext_count; ++i) {
+    bool merged = false;
+    for (u32 j = 0; j < ps_all; ++j) {
+      if (pss_all[j].type != pss_ext[i].type) continue;
+      pss_all[j].descriptorCount += pss_ext[i].descriptorCount;
+      merged = true;
+      break;
+    }
+    if (!merged) pss_all[ps_all++] = pss_ext[i];
+  }
   // ★ t15:池与集按 in-flight 槽位建 **N 份**,不是 1 份。
   //
   //   一份复用的症状:第 f 帧提交后 GPU 可能还在读这一份 set(提交是异步的,
@@ -707,14 +798,14 @@ Status VulkanPipeline::create_descriptor_objects() {
   //   vkAllocateDescriptorSets 返回 VK_ERROR_OUT_OF_POOL_MEMORY,而那条错误读起来
   //   像是"池太小",实际是"你建了 N 份集却只申请了 1 份的量"。
   const u32 ring = resolve_descriptor_ring_slots();
-  for (u32 i = 0; i < ps_count; ++i) {
-    pss[i].descriptorCount *= ring;
+  for (u32 i = 0; i < ps_all; ++i) {
+    pss_all[i].descriptorCount *= ring;
   }
   VkDescriptorPoolCreateInfo dpci{};
   dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   dpci.maxSets = ring;
-  dpci.poolSizeCount = ps_count;
-  dpci.pPoolSizes = pss;
+  dpci.poolSizeCount = ps_all;
+  dpci.pPoolSizes = pss_all;
   r = vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &desc_pool_);
   if (r != VK_SUCCESS) {
     desc_pool_ = VK_NULL_HANDLE;
@@ -887,6 +978,9 @@ Status VulkanPipeline::write_sampled_texture(u32 slot, VkImageView view, VkSampl
   ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
   w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  // 同号 binding 被多阶段用不同类型声明时，layout 里那条是 MUTABLE_EXT；
+  // 写描述符时必须报 MUTABLE_EXT 本身（VUID-VkWriteDescriptorSet-descriptorType-00324）。
+  if (mutable_binding(slot)) w.descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
   w.descriptorCount = 1;
   w.pImageInfo = &ii;
   vkUpdateDescriptorSets(ctx_.device, 1, &w, 0, nullptr);
@@ -1004,6 +1098,8 @@ Status VulkanPipeline::write_uniform_buffer(u32 slot, VkBuffer buffer, std::uint
   if (uniform_write_uses_storage_type_) {
     want_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   }
+  // MUTABLE binding：写入时也报 MUTABLE_EXT，由 pBufferInfo 决定实际是 UBO。
+  if (mutable_binding(slot)) want_type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
   w.dstArrayElement = 0;
   w.descriptorType = want_type;
   w.descriptorCount = 1;
@@ -1021,12 +1117,18 @@ void VulkanPipeline::mark_descriptor_slot_submitted(u32 slot) {  if (!has_ctx_ |
 }
 
 const resources::DescriptorSlot* VulkanPipeline::descriptor_slot(u32 binding) const {
-  // 只查 set=0（本轮只有 set0，见 create_descriptor_objects 的 set 检查）。
   // 用 find_descriptor_slot_in_set 而不是自己遍历 binding：那张表带 set,
   // 只按 binding 遍历会在出现 set1.b0 时随机命中先出现的那个（descriptor.h 里
   // 点名的坑）。索引一致性靠"查表函数只有一个"来保证，不靠两处算法恰好相同。
   if (descriptor_slots_.empty()) return nullptr;
   return resources::find_descriptor_slot_in_set(descriptor_slots_, /*set=*/0, binding);
+}
+
+bool VulkanPipeline::mutable_binding(u32 binding) const {
+  for (const auto& kv : ctx_.mutable_slots) {
+    if (kv.first == binding && kv.second.size() >= 2) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------- init
@@ -1110,6 +1212,290 @@ Status VulkanPipeline::init() {
       s.kind = resources::DescriptorKind::Texture2D;
       s.stage_mask = resources::kDescriptorStageVertex | resources::kDescriptorStageFragment;
       descriptor_slots_.push_back(s);
+    }
+  }
+  // ---------------------------------------------------------------
+  // ★ 反射兜底：把「各阶段 .slang 里声明了的描述符」并进上面那张表。
+  //
+  // 起因是 t34 的 B 项（push constant 全量迁 UBO）：10 个 push 块从
+  // `[[vk::push_constant]]` 变成 `[[vk::binding(N,0)]] ConstantBuffer<T>`。
+  // 迁移之后，**声明这件事发生在 shader 里**，而 desc_.descriptorSlots 是
+  // 调用方另写的一份 —— 两份一旦漂移，vkCreateGraphicsPipelines 依然返回成功，
+  // 只有校验层报一条 VUID-VkGraphicsPipelineCreateInfo-layout-07988，运行时
+  // 表现为"那块常量读到全 0"（相机不动、画面不亮）。
+  //
+  // 用户的铁律是「管线跟着 .slang 来，布局跟着 set 走」，所以这里把反射当裁判：
+  //   · 调用方声明了、反射里没有  → 保留（可能来自非反射来源的模块，别删别人的）
+  //   · 反射里有、调用方没声明    → 补上（这就是 07988 的缺口）
+  //   · 两边都有但 kind/count/块大小不一致 → **不替任何一方兜底**，直接 Invalid
+  //
+  // 补进来的槽位 stage_mask 用反射的 stage_flags；块大小用反射的 std140
+  // `block_bytes`（后端拿它做 range 下限校验，填 0 会让防线整段失效）。
+  // 只有真去建管线（有设备上下文）时才补：软态路径（`*_Pipeline` 那批
+  // 纯逻辑用例）读的就是调用方写下的 desc，补进去会让"调用方声明了什么"
+  // 这个事实消失，用例就测不到自己该测的东西。
+  if (has_ctx_ && ctx_.device != VK_NULL_HANDLE) {
+    // ---- 反射侧：按**阶段**收齐，键是 (set,binding,kind)。
+    //
+    // 为什么键里必须带 stage：Vulkan 允许同一个 set 的同一个 binding 在不同
+    // 阶段是**不同类型**，这正是 t34 B 之后的真实形态 ——
+    //     pbrSceneVS: set=0 binding=0 = pbrSceneVSpc  (UNIFORM_BUFFER)
+    //     pbrSceneFS: set=0 binding=0 = uIrradiance   (COMBINED_IMAGE_SAMPLER)
+    // 两块在各自阶段里读各自的变量，互不干扰。把它当成"冲突"会直接建不出管线。
+    //
+    // 而**同一阶段**对同一 binding 说两种类型，才是真的自相矛盾。
+    struct Want {
+      u32 set = 0;
+      u32 binding = 0;
+      resources::DescriptorKind kind = resources::DescriptorKind::Texture2D;
+      u32 count = 1;
+      u32 stage_mask = 0;
+      u32 block_bytes = 0;
+      const char* entry = "";
+    };
+    std::vector<Want> wants;
+    for (const ShaderModule& m : desc_.stages) {
+      const char* entry = m.entry_point;
+      if (entry == nullptr || entry[0] == '\0') continue;
+      auto refl = reflect::find_descriptors_by_entry(entry);
+      if (!refl.ok()) return Status(refl.status().code, refl.status().message);
+      const u32 my_stage = stage_bit(m.stage);
+      for (u32 i = 0; i < refl.value()->binding_count; ++i) {
+        const reflect::DescriptorBinding& d = refl.value()->bindings[i];
+        const resources::DescriptorKind kind =
+            d.descriptor_type == reflect::kUniformBuffer
+                ? resources::DescriptorKind::UniformBuffer
+                : (d.descriptor_type == reflect::kDescriptorStorageBuffer
+                       ? resources::DescriptorKind::StorageBuffer
+                       : (d.is_cube ? resources::DescriptorKind::Cube
+                                    : resources::DescriptorKind::Texture2D));
+        Want* hit = nullptr;
+        for (Want& w : wants) {
+          if (w.set != d.set || w.binding != d.binding) continue;
+          if (w.kind != kind) {
+            if ((w.stage_mask & my_stage) != 0) {
+              return Status::Invalid(
+                  std::string("VulkanPipeline: 入口 '") + entry + "' 的 set=" +
+                  std::to_string(d.set) + " binding=" + std::to_string(d.binding) +
+                  " 在本阶段里被同一模块声明成了两种类型（kind " +
+                  std::to_string(static_cast<int>(w.kind)) + " vs " +
+                  std::to_string(static_cast<int>(kind)) + "）—— 这不是阶段差异，是自相矛盾");
+            }
+            continue;  // 另一个阶段的同号 binding 是**另一个描述符**，各有各的槽位
+          }
+          // 同 (set,binding,kind)：只在**阶段有交集**时才算条目的延展。
+          // 阶段不交集就是两条独立声明，别把它们的 count/块大小拿来互比。
+          if ((w.stage_mask & my_stage) == 0) continue;
+          hit = &w;
+          break;
+        }
+        if (hit == nullptr) {
+          Want w;
+          w.set = d.set;
+          w.binding = d.binding;
+          w.kind = kind;
+          w.count = d.count == 0 ? 1u : d.count;
+          w.stage_mask = d.stage_flags;
+          w.block_bytes = d.block_bytes;
+          w.entry = entry;
+          wants.push_back(w);
+          continue;
+        }
+        if (hit->count != (d.count == 0 ? 1u : d.count)) {
+          return Status::Invalid(std::string("VulkanPipeline: 入口 '") + entry + "' 的 set=" +
+                                 std::to_string(d.set) + " binding=" +
+                                 std::to_string(d.binding) + " 数组长度在不同阶段不一致");
+        }
+        if (kind == resources::DescriptorKind::UniformBuffer &&
+            hit->block_bytes != d.block_bytes) {
+          return Status::Invalid(
+              std::string("VulkanPipeline: 入口 '") + entry + "' 的 set=" +
+              std::to_string(d.set) + " binding=" + std::to_string(d.binding) +
+              " 常量块大小在不同阶段不一致（" + std::to_string(hit->block_bytes) + " vs " +
+              std::to_string(d.block_bytes) + "）");
+        }
+        hit->stage_mask |= d.stage_flags;
+      }
+    }
+
+    // ---- 与调用方声明对账：同阶段同 binding 的声明必须与反射一致。
+    //
+    // 调用方那一侧不知道"阶段"，所以只比 kind/count/块大小。凡是有**同阶段**
+    // 反射说法与之矛盾的，都说明调用方写错了 —— 不替它兜底。
+    for (const Want& w : wants) {
+      for (const resources::DescriptorSlot& s : descriptor_slots_) {
+        if (s.set != w.set || s.binding != w.binding) continue;
+        if ((s.stage_mask & w.stage_mask) == 0) continue;  // 不覆盖同一阶段 → 另一个描述符
+        if (s.kind != w.kind || s.count != w.count ||
+            (w.kind == resources::DescriptorKind::UniformBuffer &&
+             s.uniform_block_bytes != w.block_bytes)) {
+          return Status::Invalid(
+              std::string("VulkanPipeline: 入口 '") + w.entry + "' 的 set=" +
+              std::to_string(w.set) + " binding=" + std::to_string(w.binding) +
+              " 在 .slang 反射与 PipelineDesc::descriptorSlots 两边不一致 —— 反射 kind=" +
+              std::to_string(static_cast<int>(w.kind)) + " count=" + std::to_string(w.count) +
+              " block_bytes=" + std::to_string(w.block_bytes) + "，声明 kind=" +
+              std::to_string(static_cast<int>(s.kind)) + " count=" + std::to_string(s.count) +
+              " block_bytes=" + std::to_string(s.uniform_block_bytes) +
+              "。管线布局跟着 .slang 走，请改 PipelineDesc 那一侧");
+        }
+      }
+    }
+
+    // ---- 应用：反射里有、调用方没声明的**补上**；已有的只补块大小与阶段位。
+    //
+    // 注意 (set,binding) 的**第一个**占位者是 layout 里那条 binding 本身 ——
+    // Vulkan 一个 set 里一个 binding 号只能出现一次，所以同一 binding 上
+    // 不同阶段的两种类型共用一条 layout binding（descriptorType 取先出现的那个，
+    // stageFlags 取并集）。这正是引擎现有实现的形态，也是 07988 不报的原因。
+    for (const Want& w : wants) {
+      resources::DescriptorSlot* same_binding = nullptr;
+      for (resources::DescriptorSlot& s : descriptor_slots_) {
+        if (s.set != w.set || s.binding != w.binding) continue;
+        same_binding = &s;
+        if (s.kind == w.kind) break;
+      }
+      if (same_binding == nullptr) {
+        resources::DescriptorSlot s{};
+        s.set = w.set;
+        s.binding = w.binding;
+        s.kind = w.kind;
+        s.stage_mask = w.stage_mask;
+        s.count = w.count;
+        s.uniform_block_bytes = w.block_bytes;
+        descriptor_slots_.push_back(s);
+        continue;
+      }
+      if (same_binding->kind == w.kind) {
+        same_binding->stage_mask |= w.stage_mask;
+        if (w.kind == resources::DescriptorKind::UniformBuffer) {
+          same_binding->uniform_block_bytes = w.block_bytes;
+        }
+      }
+      // kind 不同的同号 binding：layout 里只有一条 binding，它已经由先出现的
+      // 那条占位。这里不新增槽位（新增会被 validate_descriptor_slots 拒成重复），
+      // 但阶段位必须并进去，否则那一阶段读它时就是 07988。
+      same_binding->stage_mask |= w.stage_mask;
+    }
+    std::string why;
+    if (!resources::validate_descriptor_slots(descriptor_slots_, &why)) {
+      return Status::Invalid("VulkanPipeline: 反射合并后的描述符槽位表不合法: " + why);
+    }
+
+    // ---- 同号 binding 上的"不同类型"要登记成 mutable ----
+    //
+    // 这一步是本节的收尾：上面把两阶段的两种类型都收进了 wants，但 layout 里
+    // 一条 binding 只能有一种 descriptorType。普通类型 = 07990 且建管线仍成功。
+    // 登记到 ctx_.mutable_slots 后，create_descriptor_objects 会把那条 binding
+    // 声明成 MUTABLE_EXT 并列出候选类型，写入侧报 MUTABLE_EXT。
+    //
+    // 设备没启用 VK_EXT_mutable_descriptor_type 时**不静默降级**：那种情况下
+    // 无论选哪种类型都是错的，只能硬失败并把两边的类型都说出来。
+    {
+      std::map<u32, std::vector<VkDescriptorType>> by_binding;
+      for (const Want& w : wants) {
+        VkDescriptorType dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        switch (w.kind) {
+          case resources::DescriptorKind::UniformBuffer:
+            dt = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            break;
+          case resources::DescriptorKind::StorageBuffer:
+            dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            break;
+          default:
+            dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            break;
+        }
+        std::vector<VkDescriptorType>& v = by_binding[w.binding];
+        bool have = false;
+        for (VkDescriptorType t : v) {
+          if (t == dt) have = true;
+        }
+        if (!have) v.push_back(dt);
+      }
+      for (const auto& kv : by_binding) {
+        if (kv.second.size() < 2) continue;
+        if (!ctx_.mutable_descriptor_type) {
+          std::string types;
+          for (VkDescriptorType t : kv.second) {
+            types += (types.empty() ? "" : " / ") + std::to_string(static_cast<int>(t));
+          }
+          return Status::InitFailed(
+              "VulkanPipeline: set=0 binding=" + std::to_string(kv.first) +
+              " 被不同阶段用不同描述符类型声明（" + types +
+              "），只能声明成 VK_DESCRIPTOR_TYPE_MUTABLE_EXT，但本设备没有启用 "
+              "VK_EXT_mutable_descriptor_type。普通类型必报 07990 且建管线仍返回成功 —— "
+              "拒绝以「管线建成了但那个描述符类型不对」的状态继续");
+        }
+        ctx_.mutable_slots.emplace_back(kv.first, kv.second);
+      }
+    }
+
+    // ---- 与调用方（以及本设备上其它管线）登记的候选类型对账 ----
+    //
+    // 同号 binding 的候选类型是**设备级**的事实：VkDescriptorSetLayout 与
+    // VkDescriptorPool 都在 VulkanContext 里，ctx_.mutable_slots 一旦登记就是
+    // 本设备所有管线共用。所以这里必须双向核对，否则会出现只在
+    // vkCreateGraphicsPipelines 里才暴露、而返回值照样是 VK_SUCCESS 的 07990：
+    //
+    //   · 上下文登记的候选 ⊄ 本管线形态的候选
+    //       → 建出来的 layout 是 MUTABLE_EXT，而本管线的 slci 按更窄的类型集建，
+    //         校验层照样逐条报 07990；
+    //   · 本管线形态的候选 ⊄ 上下文登记的候选
+    //       → 建出来的 layout 是普通类型，另一阶段报 07990。
+    //
+    // 两种都只能硬失败并把两边的类型都说出来。要真正解决得让
+    // VkDescriptorSetLayout 变成**每条管线一份**（现在的实现是设备一份），
+    // 那是后端结构改动，不在 t34 B 的范围里。
+    {
+      std::map<u32, std::vector<VkDescriptorType>> mine;
+      for (const Want& w : wants) {
+        VkDescriptorType dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        switch (w.kind) {
+          case resources::DescriptorKind::UniformBuffer:
+            dt = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            break;
+          case resources::DescriptorKind::StorageBuffer:
+            dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            break;
+          default:
+            dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            break;
+        }
+        std::vector<VkDescriptorType>& v = mine[w.binding];
+        bool have = false;
+        for (VkDescriptorType t : v) {
+          if (t == dt) have = true;
+        }
+        if (!have) v.push_back(dt);
+      }
+      for (const auto& kv : mine) {
+        const std::vector<VkDescriptorType>* reg = nullptr;
+        for (const auto& r : ctx_.mutable_slots) {
+          if (r.first == kv.first) reg = &r.second;
+        }
+        if (reg == nullptr) continue;  // 本管线这一号不是多类型，也还没登记
+        auto has = [](const std::vector<VkDescriptorType>& v, VkDescriptorType t) {
+          for (VkDescriptorType x : v) {
+            if (x == t) return true;
+          }
+          return false;
+        };
+        std::string a, b;
+        for (VkDescriptorType t : *reg) a += (a.empty() ? "" : "/") + std::to_string(int(t));
+        for (VkDescriptorType t : kv.second) b += (b.empty() ? "" : "/") + std::to_string(int(t));
+        bool subset_ab = true, subset_ba = true;
+        for (VkDescriptorType t : kv.second) subset_ab = subset_ab && has(*reg, t);
+        for (VkDescriptorType t : *reg) subset_ba = subset_ba && has(kv.second, t);
+        if (!subset_ab || !subset_ba) {
+          return Status::InitFailed(
+              "VulkanPipeline: set=0 binding=" + std::to_string(kv.first) +
+              " 的候选描述符类型与本设备已登记的 mutable 槽位不一致（本管线 {" + b +
+              "} vs 已登记 {" + a +
+              "}）。VkDescriptorSetLayout 是设备级的，两套类型集不可能同时满足 —— "
+              "任何一侧都会报 07990，而建管线仍返回成功。拒绝以「建成了但类型不对」继续");
+        }
+      }
     }
   }
 

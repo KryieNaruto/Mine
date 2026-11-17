@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "backend/vulkan/vk_common.h"
 #include "backend/vulkan/vulkan_frame_target.h"
@@ -32,6 +34,22 @@ class VulkanContext {
   // L1 分页分配器(非拥有):由 VulkanRenderDevice 持有,存活期覆盖所有资源与目标。
   // 所有显存分配都必须经它(G4:全仓零裸分配)。
   VulkanPagingAllocator* allocator = nullptr;
+  // VK_EXT_mutable_descriptor_type 是否已启用。
+  //
+  // 为什么需要它（t34 B，push constant 全量迁 UBO 之后才浮现）：
+  //   pbr 的两条入口在 **set=0 binding=0** 上各有一个描述符 ——
+  //   pbrSceneVS 的 pbrSceneVSpc（UNIFORM_BUFFER）与 pbrSceneFS 的
+  //   uIrradiance（COMBINED_IMAGE_SAMPLER）。VkDescriptorSetLayout 里同一个
+  //   binding 号只能出现一次，两阶段可见性取并集，但**描述符类型只有一个**。
+  //   普通类型必报 VUID-VkGraphicsPipelineCreateInfo-layout-07990
+  //   （"which has a VkDescriptorType mismatch"），而 vkCreateGraphicsPipelines
+  //   照样返回成功 —— 与 07988 同一类"绿了但脏了"。
+  //   这类形态只有一个正解：把那条 binding 声明成 MUTABLE_EXT，写入时按实际
+  //   类型写。所以它是**能力**，不是可选优化。
+  bool mutable_descriptor_type = false;
+  // 同号 binding 上被多个阶段用不同类型声明时，按 (set,binding) 记下要接受
+  // 哪些类型。没有条目 = 单类型，走普通布局（不影响既有的 5 张 golden 结构）。
+  std::vector<std::pair<std::uint32_t, std::vector<VkDescriptorType>>> mutable_slots;
 };
 
 // 找一段满足 typeBits 与 flags 的内存类型;找不到返回 UINT32_MAX。

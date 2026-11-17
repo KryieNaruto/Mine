@@ -262,6 +262,11 @@ class VulkanPipeline final : public IPipeline {
   // 真正返回 nullptr 的只有"该 binding 既没声明也不在合成范围内"。
   const resources::DescriptorSlot* descriptor_slot(u32 binding) const;
 
+  // 这条 binding 在 layout 里是否为 MUTABLE_EXT（= 同号 binding 被多个阶段
+  // 用不同类型声明过，见 VulkanContext::mutable_slots）。写描述符时要报
+  // MUTABLE_EXT 本身，不能报实际类型。
+  bool mutable_binding(u32 binding) const;
+
   // 校验 PipelineDesc。单测可直接调以拿到具体错误码与 message:
   //   stages 空 → InvalidArgument;图形管线缺 Vertex/Fragment → InvalidArgument;
   //   图形管线混入 Compute → InvalidArgument;计算管线混入 Vertex/Fragment → InvalidArgument;

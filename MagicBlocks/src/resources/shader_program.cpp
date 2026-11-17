@@ -336,6 +336,98 @@ Result<std::vector<DescriptorSlot>> make_declared_descriptors(const char* module
   return reflect::make_descriptor_slots(key);
 }
 
+Result<std::vector<DescriptorSlot>> reflect_declared_pipeline_slots(
+    const char* module, const std::vector<ShaderEntry>& entries) {
+  // 逐入口取反射槽位，按 (set,binding) 并成管线级一张表。
+  //
+  // 为什么必须是**管线级并集**而不是某个阶段的表：descriptor set layout 由
+  // VkPipelineLayout 决定，VS 与 FS 共用同一份。只取 FS 的话，VS 声明在
+  // binding 0 的常量块（例如 pbrSceneVSpc）就不在 layout 里 ——
+  // VUID-VkGraphicsPipelineCreateInfo-layout-07988，而
+  // vkCreateGraphicsPipelines **照样返回成功**，运行时那块常量读到全 0。
+  std::vector<DescriptorSlot> merged;
+  if (entries.empty()) return merged;
+
+  const char* mod = module != nullptr ? module : "";
+  for (const ShaderEntry& e : entries) {
+    const char* stage = nullptr;
+    switch (e.stage) {
+      case ShaderStage::Vertex:
+        stage = "vertex";
+        break;
+      case ShaderStage::Fragment:
+        stage = "fragment";
+        break;
+      case ShaderStage::Compute:
+        stage = "compute";
+        break;
+    }
+    if (stage == nullptr) {
+      return Status::Invalid(std::string("reflect_declared_pipeline_slots(") + mod +
+                             "): 入口 " + e.entry_point + " 的阶段没有对应的反射阶段名");
+    }
+    auto one = reflect::make_descriptor_slots(reflect::EntryKey{mod, e.entry_point.c_str(), stage});
+    if (!one.ok()) return Status(one.status().code, one.status().message);
+    for (const DescriptorSlot& s : one.value()) {
+      // 找同 (set,binding,kind) 的那条；找不到再看同 (set,binding) 的别的 kind。
+      //
+      // ★ 键里必须带 kind：Vulkan 允许**不同阶段**对同一 set/binding 声明
+      //   不同类型，t34 B 之后 pbr 就是这种形态 ——
+      //       pbrSceneVS: set=0 binding=0 = pbrSceneVSpc (UNIFORM_BUFFER, 112B)
+      //       pbrSceneFS: set=0 binding=0 = uIrradiance  (COMBINED_IMAGE_SAMPLER)
+      //   把它们当成"同一槽位的两种说法"会让 pbr 程序根本建不出来。
+      //   VkDescriptorSetLayout 只允许一个 binding 号出现一次，所以最终表里
+      //   **同一 (set,binding) 只留一条**，kind 取 UniformBuffer（常量块是
+      //   range 下限校验的对象，采样器没有这条约束）。
+      const auto same_kind = std::find_if(
+          merged.begin(), merged.end(), [&s](const DescriptorSlot& m) {
+            return m.set == s.set && m.binding == s.binding && m.kind == s.kind;
+          });
+      if (same_kind != merged.end()) {
+        // 同一描述符被多个阶段看到：数组长度 / 块大小必须一致，否则是 shader
+        // 自己自相矛盾；stage_mask 取并集（漏一位就是 07988）。
+        if (same_kind->count != s.count ||
+            same_kind->uniform_block_bytes != s.uniform_block_bytes) {
+          return Status::Invalid(
+              std::string("reflect_declared_pipeline_slots(") + mod + "): set " +
+              std::to_string(s.set) + " 的 binding " + std::to_string(s.binding) +
+              " 在多个入口里被声明成了不同形态 —— kind " +
+              std::to_string(static_cast<int>(same_kind->kind)) + "/" +
+              std::to_string(static_cast<int>(s.kind)) + "，count " +
+              std::to_string(same_kind->count) + "/" + std::to_string(s.count) +
+              "，块大小 " + std::to_string(same_kind->uniform_block_bytes) + "/" +
+              std::to_string(s.uniform_block_bytes) + "。这不是合并，是两份互相矛盾的声明");
+        }
+        same_kind->stage_mask |= s.stage_mask;
+        continue;
+      }
+
+      const auto same_binding = std::find_if(
+          merged.begin(), merged.end(), [&s](const DescriptorSlot& m) {
+            return m.set == s.set && m.binding == s.binding;
+          });
+      if (same_binding == merged.end()) {
+        merged.push_back(s);
+        continue;
+      }
+      // 同一 binding 上的**另一个描述符**（不同阶段各自读各自的变量）。
+      // layout 里只有一条 binding，所以只并阶段位；kind 若换成 UniformBuffer，
+      // 顺带把块大小（常量块下限校验要用）带过来。
+      same_binding->stage_mask |= s.stage_mask;
+      if (s.kind == DescriptorKind::UniformBuffer) {
+        same_binding->kind = DescriptorKind::UniformBuffer;
+        same_binding->uniform_block_bytes = s.uniform_block_bytes;
+        same_binding->count = s.count;
+      }
+    }
+  }
+  std::string why;
+  if (!validate_descriptor_slots(merged, &why)) {
+    return Status::Invalid(std::string("reflect_declared_pipeline_slots(") + mod + "): " + why);
+  }
+  return merged;
+}
+
 Result<std::vector<DescriptorSlot>> make_declared_descriptors(
     const char* module, const std::vector<ShaderEntry>& entries) {
   // 空的 entries 是合法形态(没有阶段的程序由 validate_shader_program_desc 单独拒绝),

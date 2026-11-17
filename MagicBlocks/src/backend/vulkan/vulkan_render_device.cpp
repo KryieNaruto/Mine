@@ -375,6 +375,21 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   // （见上面那段实测），是最难查的那类失效。
   VkPhysicalDeviceVulkan11Features feats11{};
   bool device_supports_draw_params = false;
+  // VK_EXT_mutable_descriptor_type：t34 B 之后 pbr 在 set=0 binding=0 上
+  // 两个阶段各读一种类型（UNIFORM_BUFFER / COMBINED_IMAGE_SAMPLER），
+  // 普通布局必报 07990。先查询再启用，与本文件其余特性同一口径。
+  VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT feats_mut{};
+  feats_mut.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+  bool device_supports_mutable = false;
+  bool have_mutable_ext = false;
+  {
+    for (const auto& e : wexts) {
+      if (std::strcmp(e.extensionName, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME) == 0) {
+        have_mutable_ext = true;
+        break;
+      }
+    }
+  }
   {
     auto get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
         vkGetInstanceProcAddr(inst_.instance, "vkGetPhysicalDeviceFeatures2"));
@@ -387,6 +402,10 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
     }
     VkPhysicalDeviceVulkan11Features supported11{};
     supported11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT supported_mut{};
+    supported_mut.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+    supported11.pNext = have_mutable_ext ? &supported_mut : nullptr;
     VkPhysicalDeviceFeatures2 query2{};
     query2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     query2.pNext = &supported11;
@@ -396,6 +415,10 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
     device_supports_draw_params = supported11.shaderDrawParameters != 0;
     feats11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     feats11.shaderDrawParameters = supported11.shaderDrawParameters;
+    if (have_mutable_ext) {
+      device_supports_mutable = supported_mut.mutableDescriptorType != 0;
+      feats_mut.mutableDescriptorType = supported_mut.mutableDescriptorType;
+    }
   }
   // ---- 把 feats / feats11 挂成一条 pNext 链交给 vkCreateDevice ----
   //
@@ -422,6 +445,12 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   features2.features = feats;
   features2.pNext = &feats11;
+  if (have_mutable_ext && device_supports_mutable) {
+    // 链尾追加 1.3 之后的扩展特性结构（VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT）。
+    feats11.pNext = &feats_mut;
+    dev_exts.push_back(VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME);
+    ctx_.mutable_descriptor_type = true;
+  }
 
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
