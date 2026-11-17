@@ -1219,6 +1219,54 @@ TEST(SceneRendererMaterial, ParamSetWorksAndSyncsTransparency) {
   EXPECT_FALSE(err.empty());
 }
 
+// ---------------------------------------------------------------- t52-D2
+//
+// 按**名字**改材质参数：参数集合由 `kMaterialParamSpecs` 决定，不经过枚举。
+TEST(SceneRendererMaterial, ParamSetByNameReachesTheMaterial) {
+  mba::SceneRenderer r;
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+  r.set_material_table(table.get());
+  std::string err;
+  ASSERT_TRUE(r.set_material_preset(mbp::kMaterialPresetDefault, &err)) << err;
+
+  ASSERT_TRUE(r.set_material_param_by_name("roughness", 0.31f, &err)) << err;
+  EXPECT_FLOAT_EQ(r.material().params.roughness, 0.31f);
+
+  ASSERT_TRUE(r.set_material_param_by_name("metallic", 0.62f, &err)) << err;
+  EXPECT_FLOAT_EQ(r.material().params.metallic, 0.62f);
+
+  ASSERT_TRUE(r.set_material_param_by_name("base_color_g", 0.17f, &err)) << err;
+  EXPECT_FLOAT_EQ(r.material().params.base_color[1], 0.17f);
+  // 相邻通道不得被踩到（偏移寻址最容易在这里出错）。
+  EXPECT_FLOAT_EQ(r.material().params.base_color[0], 1.0f);
+  EXPECT_FLOAT_EQ(r.material().params.base_color[2], 1.0f);
+
+  // ★ 自定义参数（**不在** MaterialParamId 枚举里）也必须能改到 ——
+  // 这是"固定枚举路线不成立"在渲染器层的直接体现。
+  ASSERT_TRUE(r.set_material_param_by_name("clearcoat", 0.44f, &err))
+      << "clearcoat 不在枚举里，但必须能按名字设置: " << err;
+  EXPECT_FLOAT_EQ(r.material().params.clearcoat, 0.44f);
+
+  // 不认识的名字 → 明确失败，且**不改动**任何字段。
+  const mbp::StandardParams before = r.material().params;
+  err.clear();
+  EXPECT_FALSE(r.set_material_param_by_name("roughnes", 0.9f, &err));
+  EXPECT_FALSE(err.empty());
+  EXPECT_EQ(r.material().params, before) << "写失败不得改任何字段";
+
+  // 越界与 NaN 与编号入口同口径：报错且不写入。
+  err.clear();
+  EXPECT_FALSE(r.set_material_param_by_name("roughness", 1.5f, &err));
+  EXPECT_FALSE(err.empty());
+  EXPECT_FLOAT_EQ(r.material().params.roughness, 0.31f) << "越界时不能钳制或写入";
+
+  err.clear();
+  EXPECT_FALSE(r.set_material_param_by_name("metallic",
+                                            std::numeric_limits<float>::quiet_NaN(), &err));
+  EXPECT_FALSE(err.empty());
+}
+
 // 透明预设切过去 → transparent 必须为 true，并且栅格状态要放开背面剔除。
 // 这两个字段是"玻璃看起来像实心砖"的直接原因。
 TEST(SceneRendererMaterial, TransparentPresetSetsBlendFriendlyRaster) {

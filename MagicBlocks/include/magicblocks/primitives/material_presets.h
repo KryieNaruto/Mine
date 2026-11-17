@@ -56,11 +56,13 @@
 // 两者之间**只在这一处**互相换算。
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "magicblocks/device/result.h"
+#include "magicblocks/primitives/batch.h"
 #include "magicblocks/primitives/material.h"
 #include "magicblocks/primitives/shader_library.h"
 
@@ -114,12 +116,193 @@ struct MaterialPreset {
   }
 };
 
+// ============================ D2:t52 裁定后的参数寻址 ============================
+//
+// 用户裁定(2026-11-17,不可再议):
+//
+//   「Shader 由 Slang 自动反射,布局是 CPU 侧人为手动绑定。Material 自然可以拿
+//     这套人为绑定的参数作为可变量来改。**固定枚举完全是错误的**。」
+//
+// 也就是说:参数集合**不能**由枚举写死。约定俗成的正确形态是三段:
+//
+//     反射产物(成员名/偏移/类型) → CPU 侧人为绑定成一张参数表 → Material 按名字读写
+//
+// 下面 `MaterialParamTable` 就是中间那张"CPU 侧人为绑定"的表,`material_param_specs`
+// 是它的**唯一定义处**;枚举 `MaterialParamId` 退化成"给既有 UI/JNI 用的稳定别名",
+// 不再是参数集合的真值来源 —— 加参数时**只动这张表**,枚举可以完全不看。
+// =================================================================================
+
+// 一个可调参数的**声明式绑定**。
+//
+// 四个字段回答"这个参数是谁":
+//   name_zh / name_en  —— UI 标签(中文给面板,英文给日志/存档键)
+//   offset             —— 落在 `StandardParams` 里的字节偏移(offsetof 写,不猜对齐)
+//   range              —— [min, max],越界由 validate 统一拒绝(**不钳制**,D8)
+//
+// 为什么 offset 而不是成员指针:表要是 constexpr 常量表(能 `static_assert` 规模、
+// 能被单元测试逐字段对账),成员指针不满足常量表达式的要求。
+struct MaterialParamSpec {
+  const char* name_en = "";
+  const char* name_zh = "";
+  u32 offset = 0;
+  float min_value = 0.0f;
+  float max_value = 1.0f;
+};
+
+// ================================================ 参数 → 实例顶点流（t52-D2 的搬运）
+//
+// ★ 这是裁定二「CPU 侧人为手动绑定」真正落地的那张表。
+//
+// 上面 `kMaterialParamSpecs` 只是**元数据**（名字/偏移/range），它回答"这个参数叫什么、
+// 在 CPU 结构体的哪儿、合法范围是多少"。但材质值要送到 shader 里，还得经过一条
+// **搬运路径**：`StandardParams` → `InstanceAttribs`（逐实例顶点流）。
+//
+// 改动前那段搬运是手抄的（scene_renderer.cpp 的 upload_material_instance 里
+// 一句一句 `ia.base_color[0] = p.base_color[0];` …）。手抄的后果和 D5 里那些结构体表
+// 一模一样：**加一个参数，值不会自己过去**，而 GPU 那边读到的是脏数据，Vulkan 不报错。
+// 这正是 `clearcoat` 曾经"到了 CPU 结构体却没到 GPU"的原因。
+//
+// 现在改成表驱动：每个"要送给 shader 的"参数在这里登记一行，
+// `upload_material_instance` 只按这张表搬，不再认识任何具体字段名。
+//
+// 三列的含义：
+//   param_name   —— `kMaterialParamSpecs` 里的名字（真值来源，不重复写偏移）
+//   dest_offset  —— 落在 `InstanceAttribs`（顶点流里的那一行）的字节偏移
+//   dest_width   —— 占几个 float；>1 时把标量**广播**到各通道
+//                   （shader 里 emissive 是 float3 而 CPU 是标量，就是靠这个）
+//
+// 注意：这张表与下面的 kMaterialParamSpecs 是**两张表、两个方向**——
+//   kMaterialParamSpecs 回答"参数叫什么、CPU 在哪儿"（UI/校验用）；
+//   kMaterialParamRoutes 回答"哪个参数要送到 GPU、送到哪"（搬运用）。
+// 不是每个参数都需要送 GPU（比如 color_slot 只影响选色，不上传），
+// 所以不能强行合并成一张。真正的定义见文件后半段（在 Spec 表之后）。
+struct MaterialParamRoute {
+  const char* param_name = "";
+  u32 dest_offset = 0;
+  u32 dest_width = 1;
+};
+
+// 参数表的**真值来源**。加一个可调参数 = 往这里加一行(外加 shader/CPU 结构体
+// 各自的声明),**不需要动任何枚举**。
+//
+// 目前承载的是 `StandardParams` 的标量成员。注意 base_color 的 4 个通道是按
+// `float[N]` 展开成 4 行的 —— 它们各自独立可调(UI 上就是 R/G/B/A 四根滑条),
+// 所以按"一个滑条 = 一行"建模,而不是"一个参数 = 一组成员"。
+inline constexpr MaterialParamSpec kMaterialParamSpecs[] = {
+    {"base_color_r", "基色 R", static_cast<u32>(offsetof(StandardParams, base_color) + 0 * sizeof(float)), 0.0f, 1.0f},
+    {"base_color_g", "基色 G", static_cast<u32>(offsetof(StandardParams, base_color) + 1 * sizeof(float)), 0.0f, 1.0f},
+    {"base_color_b", "基色 B", static_cast<u32>(offsetof(StandardParams, base_color) + 2 * sizeof(float)), 0.0f, 1.0f},
+    {"base_color_a", "不透明度", static_cast<u32>(offsetof(StandardParams, base_color) + 3 * sizeof(float)), 0.0f, 1.0f},
+    {"roughness", "粗糙度", static_cast<u32>(offsetof(StandardParams, roughness)), 0.0f, 1.0f},
+    {"metallic", "金属度", static_cast<u32>(offsetof(StandardParams, metallic)), 0.0f, 1.0f},
+    {"emissive", "自发光", static_cast<u32>(offsetof(StandardParams, emissive)), 0.0f, 1.0f},
+    // ↓ 这一行就是「加一个自定义参数的全部代价」:字段声明 + 这一行。
+    //   注意它**不在** `MaterialParamId` 枚举里 —— 枚举不再是参数集合的真值来源。
+    {"clearcoat", "清漆层", static_cast<u32>(offsetof(StandardParams, clearcoat)), 0.0f, 1.0f},
+};
+
+// 表规模。**没有** `kMaterialParamCount` 那个手写数字了 —— 它是从表算出来的,
+// 加行即变,不可能与表脱节。
+inline constexpr u32 kMaterialParamSpecCount =
+    static_cast<u32>(sizeof(kMaterialParamSpecs) / sizeof(kMaterialParamSpecs[0]));
+
+// 兼容别名:旧代码(UI/JNI/滑条顺序)还在用这个名字。它现在**只是表长**,
+// 不再是一个独立写死的 7。
+inline constexpr u32 kMaterialParamCount = kMaterialParamSpecCount;
+
+namespace detail {
+inline constexpr bool material_param_table_fits() {
+  for (u32 i = 0; i < kMaterialParamSpecCount; ++i) {
+    if (kMaterialParamSpecs[i].offset + sizeof(float) > sizeof(StandardParams)) return false;
+  }
+  return true;
+}
+}  // namespace detail
+
+// 表里每一行都必须落在 `StandardParams` 之内 —— 越界的 offset 会在运行时
+// 静默踩坏相邻字段,所以移到编译期硬失败。
+static_assert(detail::material_param_table_fits(),
+              "kMaterialParamSpecs 里有 offset + sizeof(float) 越出 StandardParams 的条目");
+
+// ------------------------------------------------ 参数 → 实例顶点流（搬运表）
+//
+// 这张表定义在 `kMaterialParamSpecs` **之后**，因为它要按名字引用那些行。
+inline constexpr MaterialParamRoute kMaterialParamRoutes[] = {
+    {"base_color_r", static_cast<u32>(offsetof(InstanceAttribs, base_color) + 0 * sizeof(float)), 1},
+    {"base_color_g", static_cast<u32>(offsetof(InstanceAttribs, base_color) + 1 * sizeof(float)), 1},
+    {"base_color_b", static_cast<u32>(offsetof(InstanceAttribs, base_color) + 2 * sizeof(float)), 1},
+    {"base_color_a", static_cast<u32>(offsetof(InstanceAttribs, base_color) + 3 * sizeof(float)), 1},
+    // emissive 在 shader 里按 vec3 用；StandardParams 只有一个标量 → 广播到 3 个通道。
+    {"emissive", static_cast<u32>(offsetof(InstanceAttribs, emissive)), 3},
+    {"roughness", static_cast<u32>(offsetof(InstanceAttribs, roughness)), 1},
+    {"metallic", static_cast<u32>(offsetof(InstanceAttribs, metallic)), 1},
+    // ★ clearcoat 就是"加这一行就够了"的那一行 —— 不再需要改搬运代码。
+    //   它落在 InstanceAttribs 尾部那块原本叫 _pad 的 16B 里，
+    //   对应 shader 侧 inMaterial2.z，因此 stride 不变、既有 golden 不受影响。
+    {"clearcoat", static_cast<u32>(offsetof(InstanceAttribs, clearcoat)), 1},
+};
+
+inline constexpr u32 kMaterialParamRouteCount =
+    static_cast<u32>(sizeof(kMaterialParamRoutes) / sizeof(kMaterialParamRoutes[0]));
+
+namespace detail {
+// constexpr 的字符串相等（`std::strcmp` 不是 constexpr；`std::string_view` 比它轻，
+// 但这里只要"能不能在编译期比对"，自己写最省事也最不依赖标准库细节）。
+inline constexpr bool material_param_names_equal(const char* a, const char* b) {
+  if (a == nullptr || b == nullptr) return false;
+  while (*a != '\0' && *a == *b) { ++a; ++b; }
+  return *a == '\0' && *b == '\0';
+}
+
+// 每一条 route 的 param_name 都必须真的存在于 kMaterialParamSpecs 里 ——
+// 否则就是"搬运一个不存在的参数"，运行期会静默搬 0。
+inline constexpr bool material_routes_reference_known_params() {
+  for (u32 r = 0; r < kMaterialParamRouteCount; ++r) {
+    bool found = false;
+    for (u32 i = 0; i < kMaterialParamSpecCount; ++i) {
+      if (material_param_names_equal(kMaterialParamRoutes[r].param_name,
+                                     kMaterialParamSpecs[i].name_en)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+// 每一条 route 的目标区间都必须落在 InstanceAttribs 之内。
+inline constexpr bool material_routes_fit_instance() {
+  for (u32 r = 0; r < kMaterialParamRouteCount; ++r) {
+    const MaterialParamRoute& rt = kMaterialParamRoutes[r];
+    if (rt.dest_width == 0) return false;
+    if (rt.dest_offset + rt.dest_width * sizeof(float) > sizeof(InstanceAttribs)) return false;
+  }
+  return true;
+}
+}  // namespace detail
+
+static_assert(detail::material_routes_reference_known_params(),
+              "kMaterialParamRoutes 里有一行的 param_name 不在 kMaterialParamSpecs 中");
+static_assert(detail::material_routes_fit_instance(),
+              "kMaterialParamRoutes 里有一行搬到了 InstanceAttribs 之外");
+
+// 把 `StandardParams` 按 `kMaterialParamRoutes` 搬进一串 `InstanceAttribs`。
+//
+// 这是**唯一**的材质参数搬运入口：`upload_material_instance` 里不再出现任何
+// 具体字段名。加参数 = 在 kMaterialParamSpecs 加一行 + 在 kMaterialParamRoutes
+// 加一行（若它需要送到 GPU），搬运代码一行都不用改。
+//
+// 返回实际搬运成功的 route 条数（== kMaterialParamRouteCount 或 0，便于断言）。
+u32 upload_material_params(const StandardParams& params, InstanceAttribs* out);
+
 // ---------------------------------------------------------------- 参数 id(UI 滑条用)
 //
-// 材质面板上的每个滑条对应一个参数。为什么要有 id 而不是让 UI 直接写
-// `params.roughness = x`:UI 层(Kotlin/JNI)拿不到 C++ 结构体的偏移,
-// 只能传"要改哪个参数"的编号。把编号定义在这里,两边就有一份共同的真值表,
-// 加参数时不会出现"UI 改了 A、引擎改的是 B"。
+// 【t52-D2】以下枚举**不再是参数集合的真值来源**,只保留为"既有 UI/JNI 约定的稳定编号"。
+// 新代码请直接用名字寻址(find_material_param / material_param_get_by_name)。
+// 这些常量之所以还在:Android 侧的 Kotlin `MaterialParam` 对象与 JNI 签名已经
+// 按整型编号签好了,一次全量迁移会把 UI 一起拖进来(D7 是 P2 的事)。
+// 它们的值由下面的 static_assert 钉在表的前 7 行上,漂移会编译失败。
 enum MaterialParamId : u32 {
   kMaterialParamBaseColorR = 0,
   kMaterialParamBaseColorG = 1,
@@ -130,7 +313,39 @@ enum MaterialParamId : u32 {
   kMaterialParamEmissive   = 6,
 };
 
-inline constexpr u32 kMaterialParamCount = 7;
+// 枚举与表的前 7 行必须逐位对齐(matrix 越界会在下面 static_assert 抓到)。
+static_assert(kMaterialParamBaseColorR == 0 && kMaterialParamSpecs[0].offset ==
+                                                  offsetof(StandardParams, base_color) + 0,
+              "MaterialParamId::kMaterialParamBaseColorR 与 kMaterialParamSpecs[0] 脱节");
+static_assert(kMaterialParamRoughness == 4 &&
+                  kMaterialParamSpecs[4].offset == offsetof(StandardParams, roughness),
+              "MaterialParamId::kMaterialParamRoughness 与 kMaterialParamSpecs[4] 脱节");
+static_assert(kMaterialParamMetallic == 5 &&
+                  kMaterialParamSpecs[5].offset == offsetof(StandardParams, metallic),
+              "MaterialParamId::kMaterialParamMetallic 与 kMaterialParamSpecs[5] 脱节");
+static_assert(kMaterialParamEmissive == 6 &&
+                  kMaterialParamSpecs[6].offset == offsetof(StandardParams, emissive),
+              "MaterialParamId::kMaterialParamEmissive 与 kMaterialParamSpecs[6] 脱节");
+
+// ---------------------------------------------------------------- 按名字寻址(D2 主路径)
+//
+// 名字是**数据**(不是枚举),小写 ASCII,下划线分词。找不到 → nullptr,
+// **绝不**回退到"最像的那个"或默认值 —— 名字打错必须是明确的失败。
+const MaterialParamSpec* find_material_param(const char* name_en);
+const MaterialParamSpec* find_material_param(const std::string& name_en);
+
+// 按序号取一行(0..kMaterialParamSpecCount-1)。越界 → nullptr。
+// 顺序属于表内顺序(UI 面板从上到下),调用方不应把它当作稳定 ABI。
+const MaterialParamSpec* material_param_spec_at(u32 index);
+
+// 按名字读/写。名字不存在 → false 且不改动。
+bool material_param_get_by_name(const StandardParams& params, const char* name_en, float* out);
+bool material_param_set_by_name(StandardParams* params, const char* name_en, float value);
+
+// 参数名 → 数值的**快照**(给 UI 回读/日志:一张有序的 name→value 表)。
+// 返回行数(== kMaterialParamSpecCount)。
+u32 material_params_snapshot(const StandardParams& params, float* out_values,
+                             u32 capacity);
 
 // 参数的 [min, max] 与中文名(UI 标签)。id 越界 → false 且不写。
 bool material_param_range(u32 param, float* min_out, float* max_out);

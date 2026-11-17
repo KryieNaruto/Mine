@@ -204,6 +204,17 @@ res::PipelineDesc model_pipeline_desc(res::u32 samples, bool with_depth);
 // 与 3 个命名描述符槽位（IBL 三张表）。transparent=true 时 alpha 混合 + 不写深度。
 res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool transparent);
 
+// 内置立方体的顶点流（24 个顶点，每面 4 个，面序 +X,-X,+Y,-Y,+Z,-Z）。
+//
+// 【为什么对外暴露】t52-D9 的缺陷描述里"黄褐色"三个字直接来自这份数据的
+// 顶点色（改之前 +Z 面是 0.95/0.80/0.20、-Z 面是 0.95/0.55/0.15，都是黄褐系）。
+// 那是**兜底通路 cube.frag 真正读的数据**，必须能被用例量出来，否则任何人
+// 再改一次配色都只能靠肉眼在 pad 上"看着像不像"。
+//
+// 这不是为了测试方便而开的洞：这份顶点流是"内置立方体长什么样"的唯一来源，
+// 它的可见契约（顶点格式 36B、面法线朝向、面朝向系数）本来就该被断言。
+std::vector<Vertex> cube_vertices_for_test();
+
 // ---------------------------------------------------------------- 场景 item
 //
 // 一个要画的东西 = **几何 + 材质 + 变换** 三件套绑在一起。
@@ -281,6 +292,29 @@ class SceneRenderer {
                     float pan_y, std::string* err);
 
   bool surface_ready() const { return swapchain_ != nullptr; }
+
+  // ---------------------------------------------------------------- 离屏（t52 D9）
+  //
+  // **这里不会渲染出图，而是明确拒绝** —— 见 .cpp 里 run_offscreen_frame 的
+  // 能力边界说明：离屏目标与上屏交换链在 Vulkan 提交路径上不是同一类目标
+  // （present 布局），复用上屏录制去渲离屏会直接崩在 submit_device_frame。
+  // 明知会崩还留一个"能调用"的函数比没有更糟，所以它在没有 surface 时
+  // 返回 false 并把原因说全。
+  //
+  // 这条声明保留的意义：它是 D9 定位过程中**验证过并写下的边界**，
+  // 而不是"本来想做但没做完"。将来若真需要离屏出图，正确做法是给后端加一条
+  // 按 AttachmentShape::from_swapchain=false 的独立提交通道，而不是在这里
+  // 复用上屏那一条。
+  bool run_offscreen_frame(int width, int height, float qx, float qy, float qz, float qw,
+                           float scale, float pan_x, float pan_y,
+                           std::vector<std::uint8_t>* out_rgba8, std::string* err);
+
+  // 本渲染器当前持有的设备（只读借用，用于诊断/探针）。
+  //
+  // 存在的理由：离屏验收要量"这块像素是不是被 PBR 画的"，就得问设备要同一个
+  // 分配器/能力表；重新 create_render_device() 会造出第二块设备，量到的不是
+  // 同一份状态。返回 nullptr 表示尚未 init 成功。
+  dev::IRenderDevice* device() const { return device_.get(); }
 
   // ---------------------------------------------------------------- 预设模型
   //
@@ -413,7 +447,12 @@ class SceneRenderer {
   bool set_material(const prim::MaterialDesc& desc, std::string* err);
   // 改当前材质的单个参数。字段名见 MaterialParam（与 UI 滑条一一对应）。
   // 值越界 → false 且不改（不钳制：用户拖到 1.5 应当看到报错，而不是"拖到头了"）。
+  //
+  // 【t52-D2】编号入口保留给既有滑条（Kotlin `MaterialParam` 按编号签好了）。但编号
+  // 到参数的映射现在是查 `kMaterialParamSpecs`，不是枚举 —— 枚举只是前 7 行的别名。
+  // 新代码请用下面的按名字入口：名字不认识就是明确失败，没有隐含上限。
   bool set_material_param(prim::MaterialParamId param, float value, std::string* err);
+  bool set_material_param_by_name(const char* name_en, float value, std::string* err);
 
   // ---------------------------------------------------------------- 场景 item
   //
@@ -545,6 +584,21 @@ class SceneRenderer {
   // 纯文件名扫描，失败返回空表（不报错 —— 目录不存在是合法状态）。
   static std::vector<std::string> list_sky_boxes(const std::string& cube_map_dir);
 
+  // 相机公式的**单一来源**（record_into 与离屏路径共用）。
+  //
+  // 【为什么是 public】t52-D9 的取证用例必须能用"生产那一份"相机去算"哪个面
+  // 在屏幕上朝上、哪几个面可见"。让测试自己乘一遍 Ry(yaw)*Rx(pitch) 是错的：
+  // 生产路径 build 的是 make_look_at(eye = dist*back, target = 0, up = R 列1)，
+  // 相机基在世界里的朝向是 **-back**，自推差一个符号，于是测试会为看不见的
+  // 那一面写满断言还全绿。这不是"为了方便暴露内部"，而是**证据可迁移**：
+  // 离屏图/数值断言要能代表 pad 上那一帧，就必须与上屏路径用同一份计算。
+  //
+  // aspect 是**屏幕上实际呈现**的宽高比（见 record_into 里对 ROTATE_90 的说明），
+  // 离屏路径传的是离屏图自己的宽高比 —— 那也是同一台 pad 在 2160x1440 交换链
+  // 上的宽高比（1.5），所以两边看到的是同一帧几何。
+  prim::Mat4 camera_view_proj(float qx, float qy, float qz, float qw, float scale,
+                              float pan_x, float pan_y, float aspect, prim::Mat4* view_out) const;
+
  private:
   // 把"文档变了"这件事落到 GPU 网格上。**只能在渲染线程、且已持 mutex_ 时**调用。
   void rebuild_sketch_mesh_locked();
@@ -580,7 +634,12 @@ class SceneRenderer {
                                       const std::string& base_name,
                                       prim::IblEnvironment* out, std::string* err);
   // 建/重建天空盒通道与 PBR 管线（依赖交换链形状，所以要在 attach 之后）。
-  bool rebuild_pbr_pipelines(std::string* err);
+  //
+  // `force=false` 时若当前管线的形状三元组（颜色格式 / has_depth / samples /
+  // from_swapchain）与请求的完全一致，**直接返回不打** —— 形状相同则新管线
+  // 逐字节等价，而 4x MSAA 下建一份约 1 秒，离屏诊断要逐帧出图，付不起。
+  // `force=true` 无条件重建（attach_surface 用它，保证换面之后一定是新管线）。
+  bool rebuild_pbr_pipelines(std::string* err, bool force = true);
   // 材质校验 + 落值到**场景里所有 item** 的公共实现。**只能在已持 mutex_ 时**调用。
   // 它把 desc intern 进材质表拿槽位，再改写每个 item 的 material。
   bool set_material_locked(const prim::MaterialDesc& desc, std::string* err);
@@ -818,6 +877,18 @@ class SceneRenderer {
   std::uint64_t play_pipeline_hash_ = 0;
   // 当前交换链是否真的带深度附件（决定玩法管线的深度开关，见 pipeline_desc）。
   bool swapchain_has_depth_ = false;
+  // PBR 管线是按**哪个附件形状**建的（t52 D9 引入"按形状重建"的通道时顺手记下）。
+  //
+  // ⚠️ 这四个字段**不参与"要不要重建"的判定** —— 那种早退曾经让 sky_pass_ 的
+  //   后续重建被吞掉（见 rebuild_pbr_pipelines 里那段教训）。它们只用于状态自述
+  //   与诊断，让"当前这份管线是按什么形状建的"这个问题可查。
+  bool pbr_pipeline_shape_valid_ = false;
+  device::Format pbr_pipeline_shape_color_ = device::Format::RGBA8_UNORM;
+  bool pbr_pipeline_shape_depth_ = false;
+  std::uint32_t pbr_pipeline_shape_samples_ = 1;
+  bool pbr_pipeline_shape_from_swapchain_ = false;
+  // 当前管线的形状是离屏目标给的（而不是交换链）。只用于状态自述，不参与判定。
+  bool offscreen_pipeline_in_use_ = false;
   // 涂鸦文档改过、但 GPU 网格还是旧的。
   // UI 线程改文档时只置这个标志，重建留给渲染线程的下一帧 —— 否则 UI 线程会
   // 一边持锁一边做几十毫秒的几何构建 + 缓冲上传，渲染线程排队等锁，

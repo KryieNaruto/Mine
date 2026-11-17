@@ -26,6 +26,7 @@
 #include "magicblocks/primitives/types.h"
 #include "magicblocks/resources/buffer.h"
 #include "magicblocks/resources/command.h"
+#include "magicblocks/resources/cpu_vertex_structs.h"
 #include "magicblocks/resources/memory.h"
 #include "magicblocks/resources/pipeline.h"
 #include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
@@ -34,6 +35,7 @@
 namespace dev = magicblocks::device;
 namespace res = magicblocks::resources;
 namespace mbp = magicblocks::primitives;
+namespace reflect = magicblocks::resources::reflect;
 
 namespace {
 
@@ -215,6 +217,17 @@ struct SolidVertex {
 };
 static_assert(sizeof(SolidVertex) == 28, "位置 12B + 颜色 16B");
 
+// solidVS 的 CPU 字段台账（t52-D3/D6 的 CPU 那一半）。
+//
+// 与 reflection 里 solidVS 的顶点流（location 0 = float3 inPosition、
+// location 1 = float4 inColor）逐字段对账。注意与 src/primitives 里的
+// OverlayVertex 属性名完全一样（inPosition/inColor），靠**声明宽度**区分：
+//   这里 12B + 16B（stride 28）；OverlayVertex 是 8B + 4B（stride 24）。
+constexpr res::reflect::CpuVertexField kSolidVertexFields[] = {
+    {"inPosition", static_cast<dev::u32>(offsetof(SolidVertex, pos)), 12u, false},
+    {"inColor", static_cast<dev::u32>(offsetof(SolidVertex, color)), 16u, false},
+};
+
 // 以相机为中心,沿视线 d 处画 count 个方块(屏幕风车排布)。
 // 它们的作用只有一个:证明天空**不写深度**,实体像素能盖住天空。
 std::vector<SolidVertex> build_blocks(const mbp::CameraSnapshot& cam, int count) {
@@ -248,23 +261,26 @@ std::vector<SolidVertex> build_blocks(const mbp::CameraSnapshot& cam, int count)
 
 res::PipelineDesc solid_pipeline_desc(int samples) {
   res::PipelineDesc d;
-  res::VertexInputBinding vb;
-  vb.binding = 0;
-  vb.stride = sizeof(SolidVertex);
-  vb.instanced = false;
-  d.vertexLayout.bindings.push_back(vb);
-  res::VertexAttribute a0;
-  a0.location = 0;
-  a0.binding = 0;
-  a0.format = res::VertexFormat::Float3;
-  a0.offset = 0;
-  d.vertexLayout.attributes.push_back(a0);
-  res::VertexAttribute a1;
-  a1.location = 1;
-  a1.binding = 0;
-  a1.format = res::VertexFormat::Float4;
-  a1.offset = sizeof(float) * 3;
-  d.vertexLayout.attributes.push_back(a1);
+  // 顶点布局来自 reflection（solidVS 的顶点流）+ kSolidVertexFields 逐字段对账
+  // （t52-D6）。曾经手抄 stride/format/offset，与 shader 漂移时静默错位。
+  {
+    const auto binding = res::reflect::cpu_vertex_binding<SolidVertex>(
+        "sky_cli::SolidVertex", kSolidVertexFields, 0);
+    auto bound = res::reflect::bind_cpu_vertex_stream(
+        res::reflect::EntryKey{"debug", "solidVS", "vertex"}, binding);
+    if (!bound.ok()) {
+      std::fprintf(stderr, "[sky_cli] 实体顶点布局对账失败: %s\n",
+                   bound.status().message.c_str());
+    } else {
+      res::VertexInputBinding vb;
+      vb.binding = bound.value().binding;
+      vb.stride = bound.value().stride;
+      vb.instanced = bound.value().instanced;
+      d.vertexLayout.bindings.push_back(vb);
+      d.vertexLayout.attributes = bound.value().attributes;
+      d.vertexLayout.reflected = true;
+    }
+  }
   res::ShaderModule vs;
   vs.stage = res::ShaderStage::Vertex;
   vs.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kSolidVS);

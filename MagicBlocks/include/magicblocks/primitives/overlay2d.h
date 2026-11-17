@@ -19,14 +19,18 @@
 //   最后由渲染器一次性 `build()` 成顶点缓冲 + 一个 draw。
 //   这样"谁画了什么"与"怎么提交"彻底解耦，gizmo 不需要知道渲染器存在。
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 #include "magicblocks/primitives/alloc.h"
 #include "magicblocks/primitives/types.h"
+#include "magicblocks/resources/cpu_vertex_structs.h"
 
 namespace magicblocks::primitives {
+
+namespace reflect = resources::reflect;
 
 // ---------------------------------------------------------------- 图元描述
 
@@ -103,6 +107,42 @@ struct OverlayVertex {
   float _pad[3] = {0.0f, 0.0f, 0.0f};
 };
 static_assert(sizeof(OverlayVertex) == 24, "OverlayVertex 必须是 24 字节");
+
+// OverlayVertex 的字段台账（t52-D3/D6 的 CPU 那一半，见 resources/cpu_vertex_structs.h）。
+//
+// 与 reflection 里 overlay2dVS 的顶点流（location 0 = float2 inPosition、
+// location 1 = inColor）逐字段对账：
+//   inPosition @0 8B R32G32_SFLOAT          （产物：{"inPosition",0,103,0,8,0}）
+//   inColor    @8 4B RGBA8 归一化           （产物：{"inColor",1,37,8,4,12}）
+//
+// ★ inColor **不是**压缩字段：产物给的宽度就是 4B（format 37 = VK_FORMAT_R8G8B8A8_UNORM），
+//   与 CPU 侧 `uint8_t color[4]` 的 4B 一字不差，所以用普通 MB_VERTEX_FIELD。
+//   早先这里写的是 MB_VERTEX_FIELD_NORMALIZED，理由是"shader 里声明了 float4" ——
+//   那个理由把**源码里的类型**当成了**产物的宽度**。产物因为 [[vk::format]]
+//   已经把这一位压成 RGBA8，对账期两条宽度相等，normalized 标记就成了自相矛盾，
+//   bind_cpu_vertex_stream 直接判：
+//     "location 1 'inColor': 声明了 normalized=true，但宽度与 shader 一致（4B）"
+//   —— 三门 MSAA / StackGolden / GridOverlay 用例当场变红。
+//
+// ★ 这个结构体与 StrokeVertex（见 painter.h）在 overlay.slang 里**反射同形**：
+//   overlay2dVS / strokeRibbonVS 都是 `float2 inPosition + inColor`。
+//   区分它们的只有 CPU 侧这份声明（这里 inColor 是 4B@8、stride 24，
+//   那里是 4B@16、stride 32）。所以"哪个入口绑哪个结构体"必须由人写下来 ——
+//   见 primitives::overlay_vertex_binding() / stroke_vertex_binding()。
+inline constexpr reflect::CpuVertexField kOverlayVertexFields[] = {
+    MB_VERTEX_FIELD("inPosition", OverlayVertex, position),
+    MB_VERTEX_FIELD("inColor", OverlayVertex, color),
+};
+// 编译期钉死：inColor 绝不是压缩字段。万一有人把它改回 NORMALIZED，
+// 这里直接编译失败，而不是等三门像素用例变红才发现。
+static_assert(!kOverlayVertexFields[1].normalized,
+              "kOverlayVertexFields 的 inColor 不得标 normalized —— "
+              "产物里 overlay2dVS 的 inColor 已是 4B（format 37 RGBA8），"
+              "与 CPU 侧 uint8_t[4] 宽度一致，标 normalized 会被对账判为自相矛盾");
+static_assert(kOverlayVertexFields[1].width == 4u,
+              "inColor 在 CPU 侧必须声明 4B（RGBA8 压缩存储），不是 sizeof(float4)");
+inline constexpr u32 kOverlayVertexFieldCount = MB_VERTEX_FIELD_COUNT(kOverlayVertexFields);
+inline constexpr u32 kOverlayVertexStride = static_cast<u32>(sizeof(OverlayVertex));
 
 struct OverlayGeometry {
   std::vector<OverlayVertex> vertices;

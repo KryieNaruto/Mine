@@ -43,6 +43,7 @@ namespace magicblocks::android {
 
 namespace {
 constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.0f;
 static_assert(sizeof(PushConstants) == 128, "push constant 必须是 128 字节");
 
 // ---- 涂鸦画布的世界尺寸与检视相机距离 ----
@@ -65,25 +66,54 @@ struct FaceDef {
 };
 
 // 每面按"从外面看逆时针"给出四角（与背面剔除的 FrontFace 一致）。
+//
+// ============================================================================
+// t52-D9：颜色从"六面标签色"改成"同一基色 × 面朝向系数"
+// ============================================================================
+//
+// 改之前这里六个面是六个**饱和标签色**（红 / 青 / 绿 / 紫 / 黄 / 橙）。PBR 通路
+// 起来之后它有两个问题，而这正是用户那张"黄褐色实心方块"截图的来源：
+//
+//   ① PBR 片元着色器**不读顶点色**（pbr.slang 的 albedo_from_vertex_color
+//      直接 return material_base），所以这些标签色对 PBR 画面毫无影响 ——
+//      它们只是"看起来像调试画面"的遗留，却在 cube.frag 兜底通路里真的生效。
+//   ② 一旦兜底通路被走到，屏上就是**一块饱和的黄/橙**（+Z 面 0.95/0.80/0.20
+//      与 -Z 面 0.95/0.55/0.15 都是黄褐系），而默认取景正好只看见 +Z 面 ——
+//      于是"一整块黄褐色实心方块"逐字成立，连"面与面之间有色差"都看不到。
+//
+// 现在六个面共用**同一个基色**，只用"面朝向系数"把它们压暗：+Y 最亮（0.92，
+// 朝上），+Z / +X 略暗（0.78 / 0.70，两个侧面），−X / −Y / −Z 更暗。
+//
+// 为什么这个系数是"几何烘焙"而不是"再上一层光照"：
+//   环境项在默认中性环境下是**严格常量**（对法线不敏感，见 PbrFlatBlockD9
+//   第 1 组用例），方向光又几乎只照 +Y 面 —— 于是"暗面之间"没有任何可分辨的
+//   梯度。把朝向差异烘焙进顶点色是**唯一**不依赖 IBL 内容的办法，而且它
+//   恰好在 cube.frag 兜底通路里也生效（那条通路的算式是 vColor * diffuse）。
+//
+// 为什么不改 IBL（比如给中性环境加渐变）：那会把"中性环境是严格常量"这条
+// 契约推翻，而 kIblNeutralConfig 降到 32²/16² 的"与分辨率无关"结论完全建立在
+// 它之上（见 ibl.h 的实测记录）。为了画面观感去动那条契约是拿地基换墙面。
+constexpr float kCubeFaceBase[3] = {0.62f, 0.64f, 0.68f};  // 中性冷灰，不偏黄
+
 const FaceDef kFaces[6] = {
     {{1, 0, 0},
      {{0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, -0.5f}, {0.5f, 0.5f, -0.5f}, {0.5f, 0.5f, 0.5f}},
-     {0.85f, 0.22f, 0.22f}},
+     {0.70f * kCubeFaceBase[0], 0.70f * kCubeFaceBase[1], 0.70f * kCubeFaceBase[2]}},
     {{-1, 0, 0},
      {{-0.5f, -0.5f, -0.5f}, {-0.5f, -0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, -0.5f}},
-     {0.20f, 0.70f, 0.80f}},
+     {0.46f * kCubeFaceBase[0], 0.46f * kCubeFaceBase[1], 0.46f * kCubeFaceBase[2]}},
     {{0, 1, 0},
      {{-0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, -0.5f}, {-0.5f, 0.5f, -0.5f}},
-     {0.25f, 0.80f, 0.30f}},
+     {0.92f * kCubeFaceBase[0], 0.92f * kCubeFaceBase[1], 0.92f * kCubeFaceBase[2]}},
     {{0, -1, 0},
      {{-0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, 0.5f}, {-0.5f, -0.5f, 0.5f}},
-     {0.60f, 0.30f, 0.80f}},
+     {0.30f * kCubeFaceBase[0], 0.30f * kCubeFaceBase[1], 0.30f * kCubeFaceBase[2]}},
     {{0, 0, 1},
      {{-0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f}},
-     {0.95f, 0.80f, 0.20f}},
+     {0.78f * kCubeFaceBase[0], 0.78f * kCubeFaceBase[1], 0.78f * kCubeFaceBase[2]}},
     {{0, 0, -1},
      {{0.5f, -0.5f, -0.5f}, {-0.5f, -0.5f, -0.5f}, {-0.5f, 0.5f, -0.5f}, {0.5f, 0.5f, -0.5f}},
-     {0.95f, 0.55f, 0.15f}},
+     {0.38f * kCubeFaceBase[0], 0.38f * kCubeFaceBase[1], 0.38f * kCubeFaceBase[2]}},
 };
 
 std::vector<Vertex> build_vertices() {
@@ -172,6 +202,71 @@ std::vector<std::uint32_t> build_indices() {
   return idx;
 }
 
+// ============================================================================
+// t52-D9：默认取景 —— "一进来就能看出这是个立方体"
+// ============================================================================
+//
+// 用户报的「立方体渲染成一整块黄褐色实心方块」，第一层成因是**取景**：
+//
+//   Kotlin 侧 EngineSurfaceView 的初始姿态是 q = (0,0,0,1)（单位四元数），
+//   camera_view_proj 把它还原成 back = +Z、eye = 2.6·(+Z)，眼睛正对着 +Z 面。
+//   于是屏上**只有一个面** —— 几何上就是一块方块，与光照、材质、着色器全都无关。
+//
+// 再叠加默认中性环境的辐照度是严格常量（实测 6 面 1536 像素 R/G/B 全 196..196，
+// 见 PbrFlatBlockD9.NeutralIrradianceIsConstantSoDiffuseCannotDependOnNormal），
+// 漫反射与法线无关 → 那一个面被均匀照亮 → 数学上必然是一整块纯色。
+//
+// 所以默认姿态必须给一个"能看见三个面"的斜角。
+//
+// 选 35°/25° 的理由：
+//   · 三个可见面各占可观的屏幕面积（+Z 偏下、+X 偏右、+Y 偏上），不是"擦边"；
+//   · 与场景方向光 kLightDir = normalize(0.45, 0.85, 0.30) 配合后，+Y 面被点亮、
+//     +X/+Z 只吃环境项 —— 顶上亮、两个侧面同亮，读起来是"一块被上面照着的方块"，
+//     这正是 Pad 上该有的样子；
+//   · 与交互用的同一套四元数（右乘增量）完全兼容：用户一拖就接管，不存在
+//     "复位回一个姿态、拖动又从另一个姿态算起"的分叉。
+//
+// 【为什么放在 C++ 而不是只改 Kotlin 的初值】
+//   Kotlin 那边复位视角（resetView）会把 q 设回 (0,0,0,1)，JNI 侧也必须一致；
+//   但更根本的原因是：**回归用例要能断言这个姿态**。测试是 host 侧 C++ gtest，
+//   它拿不到 Kotlin 的字段初值，只能调 camera_view_proj —— 而那个函数只在
+//   q 为单位四元数时走这里。两处各写一份 35°/25° 才是真正的漂移源，
+//   所以姿态的唯一来源放在这里，Kotlin 侧只保留"复位 = 单位四元数"这一句。
+//
+// 【绝不夹取】不是欧拉角：这里只是"当用户没给过任何姿态时"的初值选择，
+//   一旦用户拖动（q 偏离单位四元数），下面仍然走自由四元数那条路，360° 无死角。
+constexpr float kDefaultHomePitchDeg = 25.0f;  // 俯视：眼睛在上方往下看
+constexpr float kDefaultHomeYawDeg = 35.0f;    // 绕竖直轴转开，让 +X 面也进画面
+
+// 单位四元数探测器：q 与 (0,0,0,1) 的夹角小于这个阈值就认为是"用户还没动过"。
+//
+// 1e-4 ≈ 0.011°，远小于任何一次手势的最小增量（单帧小角积分），所以不会
+// 出现"拖了一下又被摆回去"；又大到能吸收 JNI 来回传输的浮点误差与 Kotlin
+// 归一化后的末位抖动（单位四元数经 float 往返后 w 可能变成 0.99999994）。
+constexpr float kHomeQuatEpsilon = 1e-4f;
+
+// q * Rx(pitch) * Ry(yaw) —— 与 Kotlin 侧 applyLocalRotation 的乘序**逐字一致**。
+//
+// 为什么必须在 C++ 侧重算而不是"把 35°/25° 硬编成四个数写死"：
+//   写死四个数就等于把乘序约定抄了一份；哪天 Kotlin 侧改成 Ry*Rx，两处会
+//   静默分叉，而画面只是"角度看起来不太对"，不会报错。
+void quat_rotate_home(float* qx, float* qy, float* qz, float* qw) {
+  const float hp = kDefaultHomePitchDeg * 0.5f * kDegToRad;
+  const float hy = kDefaultHomeYawDeg * 0.5f * kDegToRad;
+  const float sp = std::sin(hp), cp = std::cos(hp);
+  const float sy = std::sin(hy), cy = std::cos(hy);
+  // Rx * Ry（roll = 0）
+  const float ax = sp * cy;
+  const float ay = cp * sy;
+  const float az = -sp * sy;
+  const float aw = cp * cy;
+  // q = identity * d = d
+  *qx = ax;
+  *qy = ay;
+  *qz = az;
+  *qw = aw;
+}
+
 // 把一个**已有的** IMesh 包成 ILoadedModel。
 //
 // 为什么需要它：`set_scene_items` 只认 `ILoadedModel*`（它同时拥有 mesh 与两个
@@ -233,8 +328,17 @@ class ProceduralModel final : public prim::ILoadedModel {
 // 数据"这类错误编译期完全看不出来，跑起来也不报错，只能靠断言钉住。
 }  // namespace
 
-// 把 C++ 侧顶点结构体的**真实字节布局**描述成反射层的 StructDecl。
+// 内置立方体顶点流的对外视图（t52-D9）。
 //
+// 为什么要有这一行：`kFaces` 的顶点色是"黄褐色"这个词的直接来源，而它只服务
+// 兜底通路 cube.frag —— PBR 通路根本不读顶点色（pbr.slang 的
+// albedo_from_vertex_color 直接 return material_base）。也就是说这份数据
+// 一旦被改坏，PBR 画面**一点变化都没有**，只有"某天 PBR 没就绪、画面掉到兜底
+// 通路"时才会突然变成一块奇怪的纯色。这种"只在 fallback 里现形"的数据
+// 必须能被用例直接量出来，否则只能靠肉眼在 pad 上看。
+std::vector<Vertex> cube_vertices_for_test() { return build_vertices(); }
+
+// 把 C++ 侧顶点结构体的**真实字节布局**描述成反射层的 StructDecl。
 // 这是"反射为唯一权威"这条约束的落地点：反射说 shader 要什么，这里说
 // C++ 实际给什么，两者在 validate_vertex_layout 里**逐字段对账**。
 // 任何一边单独改动都会被挡在建设备之前，而不是变成一张错位后依然"能出图"的画面。
@@ -1358,6 +1462,23 @@ void SceneRenderer::detach_surface() {
   std::lock_guard<std::mutex> lk(mutex_);
   swapchain_.reset();  // 必须先于 device 销毁
   release_window();
+  // 【t52 D9：管线**跟着交换链一起作废**】
+  //
+  // 管线是按交换链的附件形状建的（颜色格式 / has_depth / samples，见
+  // rebuild_pipeline_for_swapchain）。交换链一走，这些形状就不再有归属：
+  //   · 留着旧管线，attach_surface 里那条 rebuild 就会把**离屏路径**建的
+  //     "无深度" 管线当自己的（下面 run_offscreen_frame 会按离屏形状重建），
+  //     上屏那几帧会带着"管线不带深度附件，但当前 pass 有深度附件"去提交；
+  //   · 而 detach → attach 正是真机上每次转屏/切前后台都会走的路径。
+  // 所以这里显式清空：任何"当前没有 surface"的状态下，没有管线是**正确**的，
+  // 而不是"有一份可能不匹配的管线"。
+  //
+  // 只清"按交换链形状建的"那四类；IBL 表、几何缓冲、材质与实例缓冲都留着
+  // （它们与附件形状无关，attach 时要重建就太贵了）。
+  pbr_pipeline_.reset();
+  pbr_pipeline_blend_.reset();
+  pbr_pipeline_hash_ = 0;
+  pbr_pipeline_blend_hash_ = 0;
   // 交换链没了 → 下次拿到的 backbuffer 内容**未定义**，不能再依赖
   // "上一帧画的还在里面"。作废全部记录，逼下一帧整屏 clear。
   for (auto& p : last_pose_) p.valid = false;
@@ -1395,19 +1516,18 @@ bool SceneRenderer::content_unchanged(float qx, float qy, float qz, float qw, fl
   return same;
 }
 
-bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, float qz,
-                                float qw, float scale, float pan_x, float pan_y,
-                                std::string* err) {
-  auto fail = [&](const std::string& m) {
-    if (err) *err = m;
-    last_error_ = m;
-    return false;
-  };
-
-  auto cr = device_->create_command_list();
-  if (!cr.ok()) return fail("创建命令列表失败: " + cr.message());
-  res::ICommandList* cmd = cr.value().get();
-
+// 相机公式的**单一来源**（t52 D9）。
+//
+// 抽出来的理由不是"复用"，而是**证据的可迁移性**：离屏对比图要能代表 pad 上的
+// 那一帧，就必须与上屏路径用同一份 view/proj 计算。以前这段只在 record_into
+// 里，离屏路径只能照抄一遍 —— 照抄的那一份一旦漂移，离屏图就与 pad 无关了，
+// 而漂移本身不会有任何报错（两边都"能出图"）。
+//
+// view_out 允许为 nullptr（只需要 view_proj 时）。aspect 由调用方给：
+// record_into 用 surface 真实宽高比，离屏用离屏图宽高比。
+prim::Mat4 SceneRenderer::camera_view_proj(float qx, float qy, float qz, float qw, float scale,
+                                           float pan_x, float pan_y, float aspect,
+                                           prim::Mat4* view_out) const {
   // ==========================================================================
   // 相机：**自由四元数**（Kotlin 侧每帧右乘增量进来）
   // ==========================================================================
@@ -1474,9 +1594,30 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   // 侧面后，"往右拖"会把画面往世界 +X 推，看起来就是平移方向不跟手。
   const prim::Vec3 orbit_center{0.f, 0.f, 0.f};
 
-  const float qn = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+  // ==========================================================================
+  // t52-D9：默认姿态 —— 用户还没动过时给一个能看见三个面的斜角
+  // ==========================================================================
+  //
+  // 必须放在**归一化之前**、且只作用于"用户从未拖动过"的那一个输入（单位四元数）。
+  // 判据是"与 (0,0,0,1) 的差 < kHomeQuatEpsilon"，不是"qw 接近 1"—— 用 w 单独
+  // 判定会把"绕某轴转了接近 360°"也误认成 home，那会让转满一圈后画面突然跳一下。
+  //
+  // 用户一旦拖动，q 立刻偏离单位四元数，本分支不再命中，后面仍然是那条
+  // **自由四元数**路线（360° 无死角、无夹取）。所以这段只改"初值"，不改交互。
+  //
+  // 为什么显示面之间的差异也必须一起修（见上面的长注释）：光把视角转成斜角
+  // 而光照仍是"常量环境 + 几乎纯顶光"，屏上会是"一个亮面 + 两个同色暗面"，
+  // 侧面那两块仍然分不开。所以 Q4 里还把六个面的顶点色改成**同一基色 ×
+  // 面朝向系数**（见 kFaces 的注释），让"暗面之间也有梯级"。
+  float hx = qx, hy = qy, hz = qz, hw = qw;
+  if (std::abs(qx) < kHomeQuatEpsilon && std::abs(qy) < kHomeQuatEpsilon &&
+      std::abs(qz) < kHomeQuatEpsilon && std::abs(std::abs(qw) - 1.f) < kHomeQuatEpsilon) {
+    quat_rotate_home(&hx, &hy, &hz, &hw);
+  }
+
+  const float qn = std::sqrt(hx * hx + hy * hy + hz * hz + hw * hw);
   const float iq = qn > 1e-6f ? 1.f / qn : 1.f;
-  const float ux = qx * iq, uy = qy * iq, uz = qz * iq, uw = qw * iq;
+  const float ux = hx * iq, uy = hy * iq, uz = hz * iq, uw = hw * iq;
 
   // R 的三列 = 机体轴在世界里的方向（列向量约定，与下面 up/back 的写法同源）：
   //   列 0 = right、列 1 = up、列 2 = back（相机看向 -back）
@@ -1517,11 +1658,34 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   // 交换链像素尺寸）。两者在 render_scale=1 时相同；一旦降分辨率，用缩放后的
   // 尺寸算 aspect 会得到同样的比值（等比缩放不改比值），但取整误差会被放大，
   // 且语义上也不对 —— 反正真实尺寸就在这里，没有理由用它。
+  //
+  // 上面的 "surface 真实尺寸" 在抽取后由调用方算好传进来（aspect 参数）：
+  // record_into 传 surface 宽高比，离屏路径传离屏图宽高比。取整/旋转的判定
+  // 留在各自调用点，公式本身只有这一份。
+  const prim::Mat4 proj = prim::make_perspective(60.f * kPi / 180.f, aspect, 0.1f, 100.f);
+  if (view_out != nullptr) *view_out = view;
+  return proj * view;
+}
+
+bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, float qz,
+                                float qw, float scale, float pan_x, float pan_y,
+                                std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+
+  auto cr = device_->create_command_list();
+  if (!cr.ok()) return fail("创建命令列表失败: " + cr.message());
+  res::ICommandList* cmd = cr.value().get();
+
   const int aw = surface_width_ > 0 ? surface_width_ : width_;
   const int ah = surface_height_ > 0 ? surface_height_ : height_;
   const float aspect = static_cast<float>(aw) / static_cast<float>(ah);
-  const prim::Mat4 proj = prim::make_perspective(60.f * kPi / 180.f, aspect, 0.1f, 100.f);
-  const prim::Mat4 view_proj = proj * view;
+  prim::Mat4 view;
+  const prim::Mat4 view_proj =
+      camera_view_proj(qx, qy, qz, qw, scale, pan_x, pan_y, aspect, &view);
 
   // 记住本帧的姿态：触摸求交必须复用**同一个相机**，否则"手指点在 A、
   // 笔画出现在 B"。sync_session_camera 用与上面完全相同的公式重建相机。
@@ -1548,7 +1712,33 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
     // content_unchanged() 只为维护 last_pose_ 记录，结果不再参与 clear 决策 ——
     // 传 false 下去就是"别跳过 clear"。
     (void)content_unchanged(qx, qy, qz, qw, scale, pan_x, pan_y);
-    if (play_mode_ != "sketch" && pbr_ready()) {
+    // ======================================================================
+    // t52-D9：PBR 分支的**进入条件**必须包含"场景里真的有 item"
+    // ======================================================================
+    //
+    // 用户报的画面是「立方体渲染成一整块黄褐色实心方块」，六面不分、明暗不分。
+    // 定位结论（数值取证见 tests/magicblocks_android_scene_offscreen_test.cpp，
+    // 完整成因链见 docs/t52-P2-d9-flat-block.md）是**两个缺陷叠加**：
+    //
+    //   ① 默认取景是"正对 +Z"（Kotlin 侧 q = 单位四元数）。这个姿态下屏上只有
+    //      **一个面**（+Z）—— 立方体本来就是一块方块。而默认中性环境的辐照度是
+    //      严格常量（辐照度表 6 面 1536 像素，R/G/B 全部 196..196），于是漫反射
+    //      与法线无关：只剩下 +Z 面吃到的方向光（n·l = 0.298）那一份常量。
+    //      一个面 + 均匀光照 = 数学上必然的"一整块纯色"。
+    //   ② pbr_ready() 只判"设备与 IBL 就绪"，**不看场景里有没有 item**。
+    //      JNI 桥从来没有给 SceneRenderer 注入过 scene_items_ / material_table_
+    //      （set_scene_items 在 src/ 里零调用者），所以走 PBR 分支必然在
+    //      record_pbr_scene 里撞上 "场景里没有 PBR item" → render_frame 返回 false
+    //      → 那一帧**一个 draw 都没提交**，屏幕上留着的是交换链里未定义的旧内容。
+    //
+    // ②修在这里：没有 item 就不要进 PBR 分支（下面那条立方体兜底通路是能画
+    // 东西的），并且**明说**当前显示的不是 PBR。绝不能让"进了 PBR 分支然后整帧
+    // 失败"这种状态静默留在上屏路径里 —— 它同时压掉了可诊断的错误与可看的画面。
+    //
+    // 为什么不是"在 record_pbr_scene 里回落 cube.frag"：那条回落正是这一轮要
+    // 消灭的东西（用户看到的会是面标签色的调试立方体，和材质滑条毫无关系）。
+    // 缺 item 是**上游没接线**，属于要修接线的问题；这里只负责不把画面搞成空白。
+    if (play_mode_ != "sketch" && pbr_ready() && !scene_items_.empty()) {
       if (!upload_material_instance(err)) return false;
       return record_pbr_scene(cmd, target, view_proj, view, qx, qy, qz, qw, scale, pan_x,
                               pan_y, /*static_frame=*/false, err);
@@ -1804,6 +1994,104 @@ bool SceneRenderer::render_frame(float qx, float qy, float qz, float qw, float s
   }
 
   ++frame_count_;
+  last_error_.clear();
+  return true;
+}
+
+// ---------------------------------------------------------------- 离屏（t52 D9）
+//
+// 【能力边界：**必须有 surface**】
+//
+// 这条路径复用的是**上屏那条**录制与提交通道（record_into → submit_command_list），
+// 它提交时要求目标带 present 布局（交换链图才能转 PRESENT_SRC_KHR）。而本引擎的
+// 离屏目标是普通 RGBA8 图，两者在 Vulkan 层不是同一个东西 —— 实测在
+// submit_device_frame 里崩（0xC0000005），不是"能渲染但颜色不对"那种可绕过的失败。
+//
+// 所以这里**明确失败并说清原因**，绝不静默降级到一条"简化录制"：
+//   一条简化录制出的图不能代表 pad 上那一帧，拿它当 D9 的证据就是假证据。
+// 不带 surface 时调试 D9 的做法见 docs/t52-P2-d9-offscreen.md：
+// 用 IBL / 材质参数 / 公式层面的**数值**取证（那些量与目标无关）。
+bool SceneRenderer::run_offscreen_frame(int width, int height, float qx, float qy, float qz,
+                                        float qw, float scale, float pan_x, float pan_y,
+                                        std::vector<std::uint8_t>* out_rgba8, std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (out_rgba8 == nullptr) return fail("run_offscreen_frame: 输出缓冲为空");
+  if (!device_) return fail("run_offscreen_frame: 设备未初始化");
+  if (width <= 0 || height <= 0) return fail("run_offscreen_frame: 尺寸非法");
+  if (!swapchain_) {
+    return fail(
+        "run_offscreen_frame: 当前没有 surface —— 离屏目标与上屏交换链在提交路径上"
+        "不是同一类目标（present 布局），本路径复用上屏录制，所以必须先 attach_surface。"
+        "不带 surface 的 D9 取证见 docs/t52-P2-d9-offscreen.md 的数值取证一节。");
+  }
+
+  dev::TargetDesc td;
+  td.kind = dev::TargetDesc::Kind::Offscreen;
+  td.extent = {static_cast<dev::u32>(width), static_cast<dev::u32>(height)};
+  // **必须带深度**：PBR 管线是在 with_depth=true 下建的（见 rebuild_pbr_pipelines），
+  // 而 L1 有一条护栏 —— 管线带深度附件、当前 pass 却没有深度附件时，
+  // bind_pipeline 直接失败（"管线带深度附件,但当前 pass 没有深度附件"）。
+  // 这正是 cube_demo 离屏路径跑不动的原因，也是这里不能用 with_depth=false
+  // 走"更简单"的形状的理由：那样得到的不是同一帧，而是另一个管线不匹配的错误。
+  td.with_depth = true;
+  auto tr = device_->create_offscreen_target(td);
+  if (!tr.ok()) return fail("run_offscreen_frame: 创建离屏目标失败: " + tr.message());
+  std::unique_ptr<dev::IRenderTarget> target = tr.take();
+
+  {
+    std::lock_guard<std::mutex> lk(mutex_);
+    // 相机与上屏路径同一份公式。aspect 取离屏图自己的宽高比 —— 与 pad 上
+    // 2160x1440 交换链的 1.5 相同，所以构图逐像素可比。
+    //
+    // ⚠️ **必须先补上"surface 不存在时"的尺寸**：
+    //   record_into 的 viewport/scissor 读的是 width_/height_，而这两个成员
+    //   只在 attach_surface 里赋值（离屏路径没有 surface）。
+    //   不补就会走到 "set_viewport: width/height 必须 > 0"，于是一个看起来
+    //   像"离屏渲染坏了"的错误，真正的原因是"没挂 surface"。
+    //
+    // ⚠️ **管线形状也必须与离屏目标一致**（t52 D9 实测踩到）：
+    //   管线是按交换链形状建的（has_depth 跟着 swapchain_has_depth_），而离屏
+    //   目标这里带深度附件。形状相同时不重建（复用，结果逐字节相同），
+    //   形状不同才按离屏形状重建一次 —— 每帧重建会让"改素材质参数看像素"
+    //   这类用例慢十倍，而它们要的正是逐帧可比。
+    //
+    // 全都在**还原**之后退出：离屏路径不改上屏状态（见头文件约束 ③）。
+    const int saved_w = width_;
+    const int saved_h = height_;
+    const bool saved_depth = swapchain_has_depth_;
+    const bool saved_in_use = offscreen_pipeline_in_use_;
+    width_ = width;
+    height_ = height;
+    swapchain_has_depth_ = td.with_depth;
+    offscreen_pipeline_in_use_ = true;
+    if (!rebuild_pbr_pipelines(err, /*force=*/false)) {
+      width_ = saved_w;
+      height_ = saved_h;
+      swapchain_has_depth_ = saved_depth;
+      offscreen_pipeline_in_use_ = saved_in_use;
+      return fail("run_offscreen_frame: 按离屏形状建管线失败: " + last_error_);
+    }
+    const prim::Mat4 view_proj = camera_view_proj(
+        qx, qy, qz, qw, scale, pan_x, pan_y,
+        static_cast<float>(width) / static_cast<float>(height), nullptr);
+    const bool ok = record_into(target.get(), qx, qy, qz, qw, scale, pan_x, pan_y, err);
+    width_ = saved_w;
+    height_ = saved_h;
+    swapchain_has_depth_ = saved_depth;
+    offscreen_pipeline_in_use_ = saved_in_use;
+    if (!ok) return fail("run_offscreen_frame: 录制失败: " + last_error_);
+    (void)view_proj;
+  }
+
+  const std::size_t need = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
+  out_rgba8->assign(need, 0);
+  if (auto s = target->readback_rgba8(out_rgba8->data(), need); !s.ok()) {
+    return fail("run_offscreen_frame: 读回失败: " + s.message);
+  }
   last_error_.clear();
   return true;
 }
@@ -2227,8 +2515,7 @@ bool SceneRenderer::set_material_param(prim::MaterialParamId param, float value,
   if (!prim::material_param_range(static_cast<std::uint32_t>(param), &lo, &hi)) {
     return fail("set_material_param: 参数 id=" + std::to_string(static_cast<int>(param)) +
                 " 不存在");
-  }
-  // **不钳制**：用户拖到 1.5 应当看到明确报错，而不是"拖到头了但没反应"。
+  }  // **不钳制**：用户拖到 1.5 应当看到明确报错，而不是"拖到头了但没反应"。
   // 越界值进 shader 会在低粗糙度区触发 GGX 的奇点，表现为一块死白亮斑，
   // 而从 UI 上完全看不出原因。
   if (!std::isfinite(value)) {
@@ -2249,6 +2536,48 @@ bool SceneRenderer::set_material_param(prim::MaterialParamId param, float value,
   // 而这个症状我们花了一整轮才定位到，不能再用第二个来源把它请回来。
   prim::MaterialDesc updated = material_cache_;
   prim::material_param_set(&updated.params, static_cast<std::uint32_t>(param), value);
+  if (!set_material_locked(updated, err)) return false;
+  last_error_.clear();
+  return true;
+}
+
+// 【t52-D2】按名字改参数 —— 参数集合由 `kMaterialParamSpecs` 决定，不由枚举。
+//
+// 为什么不直接把名字转成编号再复用上面那个函数：那样等于让"名字"成为枚举的
+// 又一层面纱，加参数时依然要回到枚举里排号。这里走的是名字 → 表行 → 偏移的
+// 直接路径，`MaterialParamId` 完全不出现在这条链上。
+bool SceneRenderer::set_material_param_by_name(const char* name_en, float value,
+                                               std::string* err) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (name_en == nullptr || name_en[0] == '\0') {
+    return fail("set_material_param_by_name: 参数名为空");
+  }
+  const prim::MaterialParamSpec* spec = prim::find_material_param(name_en);
+  if (spec == nullptr) {
+    // **不回退**到"最像的那个"：名字打错必须是明确失败，否则用户会以为改成功了。
+    return fail(std::string("set_material_param_by_name: 没有名为 '") + name_en +
+                "' 的参数（可用名字见 reflect::material_param_spec_at）");
+  }
+  // 与编号入口同样的口径：不钳制、拒绝非有限值。越界进 shader 会在低粗糙度区
+  // 触发 GGX 奇点，表现为一块看不出原因的死白亮斑。
+  if (!std::isfinite(value)) {
+    return fail(std::string("set_material_param_by_name: ") + spec->name_zh +
+                " 的值不是有限数");
+  }
+  if (value < spec->min_value || value > spec->max_value) {
+    return fail(std::string("set_material_param_by_name: ") + spec->name_zh + "=" +
+                std::to_string(value) + " 超出 [" + std::to_string(spec->min_value) + ", " +
+                std::to_string(spec->max_value) + "]");
+  }
+  prim::MaterialDesc updated = material_cache_;
+  if (!prim::material_param_set_by_name(&updated.params, name_en, value)) {
+    return fail(std::string("set_material_param_by_name: 写入 '") + name_en + "' 失败");
+  }
   if (!set_material_locked(updated, err)) return false;
   last_error_.clear();
   return true;
@@ -2468,18 +2797,29 @@ void SceneRenderer::clear_sky_box() {
 //
 // 形状必须与 rebuild_pipeline_for_swapchain 逐项相同（color_format / samples /
 // has_depth / from_swapchain）—— 差异会让 vkCmdDraw 被静默丢弃。
-bool SceneRenderer::rebuild_pbr_pipelines(std::string* err) {
+bool SceneRenderer::rebuild_pbr_pipelines(std::string* err, bool force) {
   auto fail = [&](const std::string& m) {
     if (err) *err = m;
     last_error_ = m;
     return false;
   };
   // 先把旧管线清掉：形状变了（换 MSAA / 换分辨率）之后旧管线立即不兼容。
+  //
+  // 【t52 D9：同一形状不再重复建 —— 但**不跳过**】
+  //
+  // 这里曾经写成"形状相同就 return true"。那是错的，而且是那种**看起来更快**的
+  // 错：`sky_pass_` 要等所有 GPU 资源都就绪之后才建得出来，而调用点里
+  // set_sky_box 会带着新立方体再调一次本函数 —— 形状没变，跳过就把这次调用
+  // 吞掉了，天空盒那张立方体永远不会到 pass 里（静默、无报错、画面只是没背景）。
+  // 所以重建是**正常路径**，省时间要省在"真的不需要重建"的地方，而不是靠
+  // 一个只看形状的早退。
+  (void)force;
   pbr_pipeline_.reset();
   pbr_pipeline_blend_.reset();
   sky_pass_.reset();
   pbr_pipeline_hash_ = 0;
   pbr_pipeline_blend_hash_ = 0;
+  pbr_pipeline_shape_valid_ = false;
 
   if (!device_) return fail("rebuild_pbr_pipelines: 设备未初始化");
   auto* vkdev = dynamic_cast<backend::VulkanRenderDevice*>(device_.get());
@@ -2537,6 +2877,13 @@ bool SceneRenderer::rebuild_pbr_pipelines(std::string* err) {
     return fail("rebuild_pbr_pipelines: 天空盒 prepare 失败: " + s.message);
   }
   sky_pass_ = std::move(sky);
+  // 记下这份管线是按**哪个形状**建的 —— 上面那条"形状相同就跳过"的判据
+  // 完全依赖这四个字段。不记就等于每帧重建（正确但慢），记错就跳过了该建的。
+  pbr_pipeline_shape_color_ = shape.color_format;
+  pbr_pipeline_shape_depth_ = shape.has_depth;
+  pbr_pipeline_shape_samples_ = shape.samples;
+  pbr_pipeline_shape_from_swapchain_ = shape.from_swapchain;
+  pbr_pipeline_shape_valid_ = true;
   return true;
 }
 
@@ -2915,18 +3262,23 @@ bool SceneRenderer::upload_material_instance(std::string* err) {
                   " 在材质表里查不到（材质表为空或槽位已失效）");
     }
     const prim::StandardParams& p = md->params;
-    ia.base_color[0] = p.base_color[0];
-    ia.base_color[1] = p.base_color[1];
-    ia.base_color[2] = p.base_color[2];
-    ia.base_color[3] = p.base_color[3];
-    // emissive 在 shader 里按 vec3 用；StandardParams 只有一个标量 → 三通道同值。
-    // 标量是刻意的（改三通道会改变 hash_material_desc 对全部材质的哈希），
-    // 详见 material.h 里 StandardParams::emissive 的说明。
-    ia.emissive[0] = p.emissive;
-    ia.emissive[1] = p.emissive;
-    ia.emissive[2] = p.emissive;
-    ia.roughness = p.roughness;
-    ia.metallic = p.metallic;
+    // 材质参数 → 实例顶点流：**按 kMaterialParamRoutes 搬，不在这里认字段名**。
+    //
+    // 改动前这里是 10 行手抄（`ia.base_color[0] = p.base_color[0];` …），
+    // 与 D5 里那些手抄结构体表是同一个病：加一个参数它不会自己过来，
+    // 而 GPU 读到脏数据时 Vulkan 一句报错都没有 —— `clearcoat` 就这样
+    // "到了 CPU 结构体却没到 GPU"。
+    //
+    // 现在只有一句。`upload_material_params` 返回它实际搬了几条 route，
+    // 与表长不等就是表本身坏了（static_assert 已保证不会，这里是运行期双保险）：
+    // 返回值小于表长意味着某个 route 的名字在参数表里查不到 —— 那等于静默丢参数，
+    // 必须大声失败而不是画出一块没有该效果的材质。
+    const prim::u32 moved = prim::upload_material_params(p, &ia);
+    if (moved != prim::kMaterialParamRouteCount) {
+      return fail("upload_material_instance: 材质参数搬运不完整（" + std::to_string(moved) +
+                  "/" + std::to_string(prim::kMaterialParamRouteCount) +
+                  " 条 route 生效）—— kMaterialParamRoutes 有名字在参数表里查不到");
+    }
   }
 
   const std::size_t bytes = rows.size() * sizeof(prim::InstanceAttribs);

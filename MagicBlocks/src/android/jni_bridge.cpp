@@ -489,13 +489,18 @@ Java_com_magicblocks_pad_MbRenderer_nativeSetMaterialPreset(JNIEnv* env, jclass,
 
 // 改单个参数。param 见 MaterialParamId（0=R,1=G,2=B,3=A,4=粗糙度,5=金属度,6=自发光）。
 // 越界 → false 且**不钳制**（UI 要能看到"这个值不合法"，而不是拖到头静默截断）。
+//
+// 【t52-D2】下面两条 native 出口保留整型编号，是因为 Kotlin 侧 `MaterialParam`
+// 对象与 JNI 签名已经按编号签好了（UI 全量迁移是 D7/P2 的事）。但**编号到参数的
+// 映射不再由枚举决定**，而是查 `kMaterialParamSpecs` 这张表 —— 也就是说，
+// 加参数时即使不动枚举，`nativeMaterialParams` 返回的数组也会自动变长。
 JNIEXPORT jboolean JNICALL
 Java_com_magicblocks_pad_MbRenderer_nativeSetMaterialParam(JNIEnv* env, jclass, jlong handle,
                                                            jint param, jfloat value) {
   auto* r = unpack(handle);
   if (!r) return JNI_FALSE;
   if (param < 0 ||
-      static_cast<std::uint32_t>(param) >= magicblocks::primitives::kMaterialParamCount) {
+      static_cast<std::uint32_t>(param) >= magicblocks::primitives::kMaterialParamSpecCount) {
     log_native(env, "nativeSetMaterialParam: 参数编号越界");
     return JNI_FALSE;
   }
@@ -508,21 +513,72 @@ Java_com_magicblocks_pad_MbRenderer_nativeSetMaterialParam(JNIEnv* env, jclass, 
   return JNI_TRUE;
 }
 
-// 一次读出当前材质的 7 个参数（顺序与 MaterialParamId 一致）。
+// 【t52-D2 主路径】按**名字**改一个参数，不再经过整型编号。
+//
+// 这条出口是"参数集合由反射 + CPU 绑定决定"在 JNI 层的样子：名字不认识就是明确失败，
+// 没有编号、没有枚举、也没有"第 7 个之后的都不支持"这种隐含上限。
+// Kotlin 侧的新代码应该走这条（`setMaterialParamByName`），旧滑条维持编号口径。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetMaterialParamByName(JNIEnv* env, jclass, jlong handle,
+                                                                 jstring name, jfloat value) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  if (name == nullptr) {
+    log_native(env, "nativeSetMaterialParamByName: 名字为空");
+    return JNI_FALSE;
+  }
+  const char* raw = env->GetStringUTFChars(name, nullptr);
+  if (raw == nullptr) return JNI_FALSE;   // OOM：JVM 已经抛了 OutOfMemoryError
+  std::string err;
+  const bool ok = r->set_material_param_by_name(raw, value, &err);
+  env->ReleaseStringUTFChars(name, raw);
+  if (!ok) {
+    log_native(env, err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+// 一次读出当前材质的全部参数（顺序 == `kMaterialParamSpecs` == UI 面板顺序）。
 // 为什么不逐个 get：滑条每帧都要重绘，7 次 JNI 调用 + 7 个反射字段太贵。
+//
+// 数组长度现在是 `kMaterialParamSpecCount`，**不再是写死的 7**：表里加一行，
+// 这里返回的数组自动跟着变长，Kotlin 侧按 `MaterialParam.COUNT` 读也不会越界
+// （COUNT 是给旧滑条用的下界，多出来的参数由新代码按名字访问）。
 JNIEXPORT jfloatArray JNICALL
 Java_com_magicblocks_pad_MbRenderer_nativeMaterialParams(JNIEnv* env, jclass, jlong handle) {
   auto* r = unpack(handle);
   if (!r) return nullptr;
-  float v[magicblocks::primitives::kMaterialParamCount] = {};
+  constexpr magicblocks::device::u32 n = magicblocks::primitives::kMaterialParamSpecCount;
+  float v[n] = {};
   const auto& params = r->material().params;
-  for (magicblocks::device::u32 i = 0; i < magicblocks::primitives::kMaterialParamCount; ++i) {
+  for (magicblocks::device::u32 i = 0; i < n; ++i) {
     magicblocks::primitives::material_param_get(params, i, &v[i]);
   }
-  jfloatArray arr = env->NewFloatArray(static_cast<jsize>(magicblocks::primitives::kMaterialParamCount));
+  jfloatArray arr = env->NewFloatArray(static_cast<jsize>(n));
   if (arr != nullptr) {
-    env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(magicblocks::primitives::kMaterialParamCount),
-                             v);
+    env->SetFloatArrayRegion(arr, 0, static_cast<jsize>(n), v);
+  }
+  return arr;
+}
+
+// 参数名的有序清单（给 UI 动态生成滑条）。返回 `kMaterialParamSpecCount` 个名字，
+// 顺序与 `nativeMaterialParams` 逐位对应 —— 两者必须一起读，所以这里也由表驱动。
+JNIEXPORT jobjectArray JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeMaterialParamNames(JNIEnv* env, jclass, jlong handle) {
+  (void)handle;   // 名字清单与具体 session 无关，是编译期的表
+  constexpr magicblocks::device::u32 n = magicblocks::primitives::kMaterialParamSpecCount;
+  jclass str_cls = env->FindClass("java/lang/String");
+  if (str_cls == nullptr) return nullptr;
+  jobjectArray arr = env->NewObjectArray(static_cast<jsize>(n), str_cls, nullptr);
+  if (arr == nullptr) return nullptr;
+  for (magicblocks::device::u32 i = 0; i < n; ++i) {
+    const auto* spec = magicblocks::primitives::material_param_spec_at(i);
+    if (spec == nullptr) return nullptr;
+    jstring s = env->NewStringUTF(spec->name_en);
+    if (s == nullptr) return nullptr;
+    env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
+    env->DeleteLocalRef(s);
   }
   return arr;
 }

@@ -373,7 +373,28 @@ Status VulkanPipeline::validate(const PipelineDesc& desc, u32 max_push_constant_
     if (has_cs) {
       return Status::Invalid("PipelineDesc: 图形管线不得混入 Compute stage(请用 compute=true)");
     }
-    // 6) 顶点布局：绑定宽度、唯一性、属性引用存在性、offset 不越 stride、location 不重复
+    // 6) 顶点布局的来源标记（t52-D3）：非空布局必须来自反射 + CPU 对账。
+    //
+    // 为什么要在后端这一层挡：手写布局的危害不是"写错"，而是"写错了没人知道"。
+    // 本项目六处绕开反射的手写布局里，有三处已经和 shader 漂移过（最近一次是
+    // PBR 管线用 48B stride 去读 36B 顶点 —— 几何炸成尖刺、Vulkan 零报错）。
+    // 这三处当时都编译通过、校验层通过，因为它们**形状自洽**，只是和 shader
+    // 要的不一样。唯一能廉价发现的判据就是"这份布局是谁算的"。
+    //
+    // 合法来源只有两个，都在 L1 里置位：
+    //   reflect::make_vertex_layout(...)       —— 纯反射
+    //   reflect::bind_cpu_vertex_streams(...)  —— 反射 + 人为 CPU 声明对账
+    // 空布局（零顶点流 / compute）不参与检查。
+    if (!desc.vertexLayout.empty() && !desc.vertexLayout.reflected) {
+      return Status::Invalid(
+          "PipelineDesc: 顶点布局是手写的（VertexLayout::reflected == false）。"
+          "顶点契约必须由 slang 反射 + CPU 声明对账得出："
+          "用 reflect::make_vertex_layout(入口三元组) 或 "
+          "reflect::bind_cpu_vertex_streams(入口三元组, CPU 字段台账) 取布局，"
+          "不要 push_back 手抄 location/format/offset/stride —— "
+          "手抄的布局与 shader 漂移时 Vulkan 不会报错，只会画错。");
+    }
+    // 7) 顶点布局：绑定宽度、唯一性、属性引用存在性、offset 不越 stride、location 不重复
     //    （**不含**"location 是否连续"——原因见本段末尾）
     if (!desc.vertexLayout.bindings.empty()) {
       std::set<u32> binding_ids;

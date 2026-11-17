@@ -18,6 +18,7 @@
 #include <string>
 
 #include "core/image_io.h"
+#include "magicblocks/resources/cpu_vertex_structs.h"
 #include "magicblocks/resources/shader_reflection.h"
 #include "magicblocks_shaders.h"
 
@@ -26,6 +27,7 @@ namespace magicblocks::primitives {
 namespace {
 
 namespace shaders = magicblocks::shaders;
+namespace reflect = resources::reflect;
 
 // push constant 只有一个 mat4(逆投影 × 视图旋转的逆),且只属于 fragment 阶段:
 // 规则 I 之后 skyVS 用顶点属性拿序号,产物里没有 push 块(见 record() 的说明)。
@@ -90,23 +92,40 @@ bool shape_equal(const SkyTargetShape& a, const SkyTargetShape& b) {
 // shader 会把每个顶点都读成 0 号,B 和 C 顶点塌到 A 上。
 constexpr u32 kIndexVertexStride = 4;
 
+// 注入索引属性的字段台账（t52-D6：CPU 那一半，见 resources/cpu_vertex_structs.h）。
+//
+// 这条流和别的流不一样：**CPU 侧没有结构体**，字节由调用方自己拼一个
+// `const uint32_t indices[3] = {0,1,2}`。所以这里声明的是"调用方手工组装出来的
+// 那条 uint32 数组"的形状 —— 一个 4 字节 uint @0。它不是"占位"：反射说
+// location 0 是 R32_UINT 4B，这里就说 CPU 送 4B uint，两边必须逐字节对上。
+inline constexpr reflect::CpuVertexField kInjectedVertexIndexFields[] = {
+    {"gl_VertexIndex", 0u, 4u, false},
+};
+inline constexpr u32 kInjectedVertexIndexFieldCount =
+    MB_VERTEX_FIELD_COUNT(kInjectedVertexIndexFields);
+inline constexpr u32 kInjectedVertexIndexStride = 4u;
+
+// 顶点布局:全屏三角形没有几何数据,但**必须**喂一个 uint 索引流。
+// 布局本身来自 reflection（skyVS 的顶点流：binding 0 / location 0 / R32_UINT）
+// + 上面那份人为声明，逐字段对账得出 —— 不再是手写 stride/format/offset。
+//
+// 对不上就返回空布局：调用方（record()）会据此硬失败，而不是拿一份手抄的
+// 布局建管线。空布局的后果是"没有顶点输入"，比"格式写错、GPU 静默读垃圾"更容易发现。
 resources::VertexLayout fullscreen_triangle_layout() {
-  resources::VertexLayout layout;
-  resources::VertexInputBinding b;
-  b.binding = 0;
-  b.stride = kIndexVertexStride;
-  b.instanced = false;
-  layout.bindings.push_back(b);
-  // 只有 skyVS 用 gl_VertexIndex,没有 gl_InstanceIndex(它没有实例化概念),
-  // 所以这里是单属性。格式必须原样 R32_UINT:换成归一化或 float 会让 shader
-  // 读到错误的索引值,而验证层只会报 Input 类型不匹配,不会告诉你是哪一步错的。
-  resources::VertexAttribute a;
-  a.location = 0;
-  a.binding = 0;
-  a.format = resources::VertexFormat::UInt;
-  a.offset = 0;
-  layout.attributes.push_back(a);
-  return layout;
+  reflect::CpuVertexBinding binding;
+  binding.cpu_struct = "injected::VertexIndex";
+  binding.fields = kInjectedVertexIndexFields;
+  binding.field_count = kInjectedVertexIndexFieldCount;
+  binding.stride = kInjectedVertexIndexStride;
+
+  auto layout = reflect::bind_cpu_vertex_streams(
+      reflect::EntryKey{"sky", "skyVS", "vertex"}, &binding, 1);
+  if (!layout.ok()) {
+    std::fprintf(stderr, "[MagicBlocks] fullscreen_triangle_layout: %s\n",
+                 layout.status().message.c_str());
+    return resources::VertexLayout{};
+  }
+  return layout.value();
 }
 
 }  // namespace

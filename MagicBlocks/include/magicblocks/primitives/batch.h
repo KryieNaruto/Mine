@@ -26,8 +26,11 @@
 #include "magicblocks/primitives/alloc.h"
 #include "magicblocks/primitives/material.h"
 #include "magicblocks/primitives/types.h"
+#include "magicblocks/resources/cpu_vertex_structs.h"
 
 namespace magicblocks::primitives {
+
+namespace reflect = resources::reflect;
 
 using device::u32;
 using device::u64;
@@ -105,13 +108,64 @@ struct InstanceAttribs {
   float emissive[3];
   float roughness = 0.0f;
   float metallic = 0.0f;
-  float _pad[3] = {0.0f, 0.0f, 0.0f};
+  // 尾部 16B 原本是 `_pad[3]`（12B）。t52-D2 把 clearcoat 放进来，位置是
+  // **这块区域的最后一个 float**（offset 108），对应 shader 侧 `inMaterial2.w`。
+  //
+  // 为什么必须放在最后（而不是 _pad 前面）：
+  //   inMaterial2 这条 location 的 .x = metallic、.y = 浮雕强度
+  //   （l3SceneTexturedVS 的 `i.inMaterial2.y`）。CPU 侧 `_pad` 从来没人写，
+  //   所以那两个通道现在恒为 0；把 clearcoat 挤到它们的位置会让浮雕
+  //   **突然开始生效** —— 那是偷偷改了一条既有渲染路径，不是"加参数"。
+  //   .w 是四条里唯一既没人读、也没被任何注释预定用途的死角。
+  //
+  // 因此写成 `_pad[2]` + clearcoat：sizeof 仍是 112，
+  // 实例缓冲 stride、7 条 location 偏移、全部既有 golden 都不受影响。
+  float _pad[2] = {0.0f, 0.0f};
+  float clearcoat = 0.0f;
 };
 // 步长是渲染管线的硬契约：实例缓冲按 sizeof(InstanceAttribs) 跨实例跳步，
 // 而 shader 侧 location 4..10 的偏移是按这个布局写死的。改这里必须同步改
 // resources::reflect 里的 pbr/l3 实例流声明，否则两端错位且 GPU 侧不报错。
 static_assert(sizeof(InstanceAttribs) == 112,
               "InstanceAttribs 必须是 112 字节,实例化 stride 与 shader 声明依赖它");
+
+// InstanceAttribs 的字段台账（t52-D3/D6 的 CPU 那一半）。
+//
+// 与 reflection 里 l3SceneVS / pbrSceneVS / l3SceneTexturedVS 的**实例流**
+// （binding 1，7 × float4，location 8..14）逐字段对账：
+//
+//   inModel0..3   @0/16/32/48  各 16B R32G32B32A32_SFLOAT  ← model[16]
+//   inBaseColor   @64          16B                         ← base_color[4]
+//   inMaterial    @80          16B  ← emissive[3] + roughness（两个成员拼一条 location）
+//   inMaterial2   @96          16B  ← metallic(.x) + _pad[2] + clearcoat(.w)
+//
+// ★ shader 侧 7 条 location 与 CPU 侧 8 个成员**不是一对一**：inMaterial /
+//   inMaterial2 各覆盖两个 C++ 成员。这正是"顶点组装由 CPU 侧人为决定"的
+//   具体形态 —— 对账的单位是 location 的字节区间，不是 C++ 成员。
+//   offsetof 只能取区间起点那个成员（emissive / metallic），区间宽度 16 是
+//   人写的（两个 float4 的语义拼装），所以这里 widths 显式写 16 而不是取
+//   sizeof(emissive)=12。
+// inModel0..3 这四条**必须显式写 16**，不能用 `MB_VERTEX_FIELD`：
+// 那个宏把宽度取成 `sizeof(member)`，对 `float model[16]` 会得到 **64**，
+// 而 shader 里 inModel0 只是 location 8 的一个 float4（16B）。
+// 后果不是编译错，而是运行期对账失败：
+//   "location 8 'inModel0': shader 这一位占 16B，CPU 侧声明 64B"
+// 这条错误曾经真的发生过（t52-D2 把实例流接进 bind_cpu_vertex_stream 后立刻显形）。
+inline constexpr reflect::CpuVertexField kInstanceAttribsFields[] = {
+    {"inModel0", static_cast<u32>(offsetof(InstanceAttribs, model) + 0u), 16u, false},
+    {"inModel1", static_cast<u32>(offsetof(InstanceAttribs, model) + 16u), 16u, false},
+    {"inModel2", static_cast<u32>(offsetof(InstanceAttribs, model) + 32u), 16u, false},
+    {"inModel3", static_cast<u32>(offsetof(InstanceAttribs, model) + 48u), 16u, false},
+    {"inBaseColor", static_cast<u32>(offsetof(InstanceAttribs, base_color)), 16u, false},
+    // 同上：`emissive` 是 float[3]（sizeof 12）、`metallic` 是 float（sizeof 4），
+    // 但 inMaterial / inMaterial2 这两条 location 各占 16B —— 它们是"两个 C++ 成员
+    // 拼一条 float4"的人为组装，宽度只能人写。
+    {"inMaterial", static_cast<u32>(offsetof(InstanceAttribs, emissive)), 16u, false},
+    {"inMaterial2", static_cast<u32>(offsetof(InstanceAttribs, metallic)), 16u, false},
+};
+inline constexpr u32 kInstanceAttribsFieldCount =
+    MB_VERTEX_FIELD_COUNT(kInstanceAttribsFields);
+inline constexpr u32 kInstanceAttribsStride = static_cast<u32>(sizeof(InstanceAttribs));
 
 class IBatchBuilder {
  public:

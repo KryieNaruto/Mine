@@ -132,6 +132,31 @@
 #include <tuple>  // t26:模块级阶段位合并用 (模块,set,binding) 三元组当 map 键
 #include <vector>
 
+// ============================ t52-D5:CPU 结构体不再手抄 ============================
+//
+// 用户裁定（2026-11-17）：顶点来自 slang 反射，**顶点组装来自 CPU 侧人为 lambda**，
+// 没有固定 48B。裁定之后，"CPU 结构体长什么样"这件事**只能有一个出处** ——
+// 真实的 C++ 结构体定义本身。
+//
+// 改动前：本工具在 kCpuVertexStructs / kEntryCpuStruct 里手抄了 10 + 3 张表，
+// 每张表都是一份"结构体的副本"：字段名、格式、宽度、填充、偏移全是手算的
+// 字面量。结构体一改（加个字段、调个顺序、编译器插个洞），表不会跟着变，
+// 而产物会变成错 stride / 错 offset —— Vulkan 零报错，几何从第二个顶点起错位。
+// 本项目已经在 8..14 与 strokeRibbonVS 上各踩过一次同类事故。
+//
+// 改动后：**直接 include 真实的头文件**，用 `sizeof` / `offsetof` 取真值。
+// 这些头在 G3 约束下"零 Vk*、零 <vulkan/...>"，host 侧不需要 Vulkan SDK 就能
+// 编译（CMakeLists 给 mb_shader_tool 加了 include 目录）。
+//
+// 于是"新增一个自定义顶点格式不改结构体表"在编译期自动成立：
+// 加一个 struct + 在下面 kCpuVertexStructs 里加**一行指针**即可，
+// 不再需要手算任何字节数。
+// ================================================================================
+#include "magicblocks/primitives/batch.h"
+#include "magicblocks/primitives/mesh.h"
+#include "magicblocks/primitives/overlay2d.h"
+#include "magicblocks/primitives/painter.h"
+
 namespace {
 
 // ---------------------------------------------------------------- 小工具
@@ -560,7 +585,10 @@ constexpr CpuVertexField Field(const char* name, unsigned format, unsigned width
                                unsigned padding, unsigned offset = kAutoOffset) {
   return CpuVertexField{name, offset, format, width, padding, false};
 }
-// 归一化压缩字段（shader 声明 float4，CPU 存 R8G8B8A8_UNORM）。
+// 归一化压缩字段的构造（shader 声明 float4、CPU 存 R8G8B8A8_UNORM）。
+// t52-D5 之后只剩 StrokeVertex::inColor 一处真正使用它 —— 那是全仓唯一
+// 一个 shader 声明 16B、CPU 只存 4B 的字段。保留这个构造是为了让"压缩"
+// 这个事实始终显式写在调用点上，而不是从宽度差推出来。
 constexpr CpuVertexField NormField(const char* name, unsigned width, unsigned padding,
                                    unsigned offset = kAutoOffset) {
   return CpuVertexField{name, offset, 37u /*R8G8B8A8_UNORM*/, width, padding, true};
@@ -568,131 +596,154 @@ constexpr CpuVertexField NormField(const char* name, unsigned width, unsigned pa
 
 struct CpuVertexStruct {
   const char* name;                    // C++ 类型名（报告与生成头里都用它）
-  const CpuVertexField* fields;
-  unsigned field_count;
+  std::vector<CpuVertexField> fields;  // t52-D5：不再是指向静态数组的指针 + 计数
+  // 字段数**恒等于 fields.size()**。保留这个成员是因为既有代码用它取上界十余处；
+  // 它由构造函数从 vector 算出来，不可能与 vector 脱节。
+  unsigned field_count = 0;
+
+  CpuVertexStruct(const char* n, std::vector<CpuVertexField> f)
+      : name(n), fields(std::move(f)), field_count(static_cast<unsigned>(fields.size())) {}
 };
 
-inline constexpr CpuVertexField kMeshVertexFields[] = {
-    // include/magicblocks/primitives/mesh.h 的 struct Vertex（sizeof == 48，有
-    // static_assert 钉住）：
-    //   [0,16)  float position[3] + _pad0      → 12 字节 + 4 填充
-    //   [16,32) float normal[3]   + _pad1      → 12 字节 + 4 填充
-    //   [32,36) uint8_t color[4]               → 4 字节
-    //   [36,44) float uv[2]                    → 8 字节 + 4 尾部 _pad2
-    // 三个填充洞是刻意的（各属性落在 16B 边界，驱动一次 128-bit load 取完），
-    // 所以 stride 是 48 而不是各属性宽度之和的 36。
-    Field("inPosition", 106u /*R32G32B32_SFLOAT*/, 12u, 4u),
-    Field("inNormal", 106u, 12u, 4u),
-    NormField("inColor", 4u, 0u),
-    Field("inUv", 103u /*R32G32_SFLOAT*/, 8u, 4u),
-};
-
-inline constexpr CpuVertexField kInstanceAttribsFields[] = {
-    // include/magicblocks/primitives/batch.h 的 struct InstanceAttribs
-    // （7 × vec4，sizeof == 112，无填充）
-    Field("inModel0", 109u /*R32G32B32A32_SFLOAT*/, 16u, 0u),
-    Field("inModel1", 109u, 16u, 0u),
-    Field("inModel2", 109u, 16u, 0u),
-    Field("inModel3", 109u, 16u, 0u),
-    Field("inBaseColor", 109u, 16u, 0u),
-    Field("inMaterial", 109u, 16u, 0u),
-    // emissive[3] + roughness 落在 80..96；metallic + _pad[3] 落在 96..112。
-    // shader 侧两条 location 各覆盖 16 字节，CPU 侧也是 16 字节，无额外填充。
-    Field("inMaterial2", 109u, 16u, 0u),
-};
-
-inline constexpr CpuVertexField kOverlayVertexFields[] = {
-    // include/magicblocks/primitives/overlay.h 的 struct Vertex
-    // （float2 clip + float4 color，8 + 16 = 24，无填充）
-    Field("inPosition", 103u /*R32G32_SFLOAT*/, 8u, 0u),
-    Field("inColor", 109u, 16u, 0u),
-};
-
-inline constexpr CpuVertexField kUiOverlayVertexFields[] = {
-    // include/magicblocks/primitives/overlay.h 的 struct UiVertex（只有 float2 position）
-    Field("inPosition", 103u, 8u, 0u),
-};
-
-// strokeRibbonVS：include/magicblocks/primitives/painter.h 的 struct StrokeVertex。
+// ---------------------------------------------------------------- CPU 结构体台账（t52-D5）
 //
-//   struct StrokeVertex {
-//     float position[2];     [0,8)
-//     float _pad[2];         [8,16)
-//     std::uint8_t color[4]; [16,20)   ← 归一化 RGBA8，不是 float4
-//     float _pad2[3];        [20,32)
-//   };                       sizeof == 32
+// ★ 下面**没有一张手抄的字段表**。每个 CPU 结构体都由一个函数生成：
+//   字段名 = shader 侧的 input 名（这是反射与 CPU 之间的**唯一**绑定点，
+//   必须人写 —— 名字没法从 C++ 结构体推出来）；
+//   偏移 / 宽度 / 填充 = `offsetof` / `sizeof` 从**真实头文件**算出来。
 //
-// shader 侧声明的是 `float2 inPosition + float4 inColor`（overlay.slang 的
-// strokeRibbonVSMBVertexInput），所以 inColor 的声明宽度是 16、存储宽度只有 4，
-// 中间 8..16 的 8 字节由 _pad 占着 —— 用 storage_padding 表达。
+//   所以"结构体里有洞""尾部有多少填充""某个成员实际几个字节"这三件事
+//   既不需要人记账，也不可能记错。
+
+namespace mbv = magicblocks::primitives;
+
+// 下面每个函数返回**基于真实头文件**的台账。偏移全部来自 offsetof。
 //
-// ★ 这里**曾经**是一条 `primitives::RibbonVertex`（inPosition/inAlong/inWidth
-//   三 × vec2），描述 GLSL 时代的 stroke_ribbon.vert。Slang 迁移后那个结构体
-//   在 C++ 侧已经不存在了，留下它就是一个会误导后来人的幽灵：它不参与竞争，
-//   但会让"我照着补一条结构体就行"的人补出错误形状。已删除。
-//   这个入口现在用 StrokeVertex —— 别再按旧的 GLSL 结构体补回来。
-inline constexpr CpuVertexField kStrokeVertexFields[] = {
-    // struct StrokeVertex { float position[2]; float _pad[2];
-    //                       uint8_t color[4];  float _pad2[3]; };
-    //   [0,8)   position  → R32G32_SFLOAT
-    //   [8,16)  _pad[2]   → 8 字节对齐洞（声明里就有，不是编译器插的）
-    //   [16,20) color     → R8G8B8A8_UNORM（shader 里声明 float4，归一化压缩）
-    //   [20,32) _pad2[3]  → 12 字节尾部填充 → sizeof == 32
-    // 显式写 0 / 16：color 前面那 8 字节空洞让"宽度累加"算出 8（错），
-    // offsetof(StrokeVertex, color) == 16（对，见 painter.h）。
-    Field("inPosition", 103u /*R32G32_SFLOAT*/, 8u, 8u, 0u),
-    NormField("inColor", 4u, 12u /* _pad2[3] 的 12 字节 */, 16u),
-};
+// 注意这些不再是 `constexpr` 数组：std::vector 是运行期构造的（工具在构建期
+// 跑一次，这点开销无所谓），换来的是"永远跟结构体同步"。
+
+std::vector<CpuVertexField> MeshVertexFields() {
+  using V = mbv::Vertex;
+  std::vector<CpuVertexField> f;
+  const auto push = [&](const char* name, unsigned fmt, unsigned width, unsigned off) {
+    f.push_back(Field(name, fmt, width, 0u));
+    f.back().storage_offset = off;
+  };
+  push("inPosition", 106u /*R32G32B32_SFLOAT*/, 12u, static_cast<unsigned>(offsetof(V, position)));
+  push("inNormal", 106u, 12u, static_cast<unsigned>(offsetof(V, normal)));
+  // ★ inColor 在这条流的**反射**里是 float4(16B)，而 CPU 侧 Vertex::color 是
+  //   RGBA8(4B) —— 所以它是归一化压缩，必须用 NormField 显式声明。
+  //   （这里曾经被我误写成普通 Field：普通字段要求"声明格式 == 存储格式"，
+  //    于是 fmt=37/w=4 与反射的 fmt=109/w=16 对不上，整条流认领失败。
+  //    压缩这件事是**必须写下来**的事实，正是 t9-F2 那条教训。）
+  f.push_back(NormField("inColor", static_cast<unsigned>(sizeof(V::color)), 0u,
+                        static_cast<unsigned>(offsetof(V, color))));
+  push("inUv", 103u /*R32G32_SFLOAT*/, 8u, static_cast<unsigned>(offsetof(V, uv)));
+  // 尾部填充 = sizeof(V) - (uv 结束)。用真实 sizeof 算，不写字面量。
+  const unsigned uv_off = static_cast<unsigned>(offsetof(V, uv));
+  f.back().storage_padding = static_cast<unsigned>(sizeof(V)) - uv_off -
+                             static_cast<unsigned>(sizeof(V::uv));
+  // 中间洞：每个字段后到下一个字段前的填充。
+  for (std::size_t i = 0; i + 1 < f.size(); ++i) {
+    const unsigned end = f[i].storage_offset + f[i].storage_width;
+    f[i].storage_padding = f[i + 1].storage_offset - end;
+  }
+  return f;
+}
+
+std::vector<CpuVertexField> InstanceAttribsFields() {
+  using A = mbv::InstanceAttribs;
+  std::vector<CpuVertexField> f;
+  const auto push = [&](const char* name, unsigned off) {
+    f.push_back(Field(name, 109u /*R32G32B32A32_SFLOAT*/, 16u, 0u));
+    f.back().storage_offset = off;
+  };
+  // model 是 float[16]，shader 侧拆成 4 条 vec4 location。
+  const unsigned m = static_cast<unsigned>(offsetof(A, model));
+  push("inModel0", m + 0u);
+  push("inModel1", m + 16u);
+  push("inModel2", m + 32u);
+  push("inModel3", m + 48u);
+  // base_color[4] → inBaseColor（16B，一个 vec4，正好整块）。
+  push("inBaseColor", static_cast<unsigned>(offsetof(A, base_color)));
+  // inMaterial 覆盖 emissive[3] + roughness（16B span），
+  // inMaterial2 覆盖 metallic + _pad[3]（16B span）。两条各从 emissive/metallic 起算。
+  push("inMaterial", static_cast<unsigned>(offsetof(A, emissive)));
+  push("inMaterial2", static_cast<unsigned>(offsetof(A, metallic)));
+  return f;
+}
+
+std::vector<CpuVertexField> OverlayVertexFields() {
+  using O = mbv::OverlayVertex;
+  std::vector<CpuVertexField> f;
+  f.push_back(Field("inPosition", 103u /*R32G32_SFLOAT*/, 8u, 0u));
+  f.back().storage_offset = static_cast<unsigned>(offsetof(O, position));
+  // ★ 第二个真正的压缩点：overlay2dVS 的 inColor 反射为 16B（float4），
+  //   而 CPU 侧 OverlayVertex::color 是 uint8_t[4] = 4B。宽度由 sizeof 得出。
+  f.push_back(NormField("inColor", static_cast<unsigned>(sizeof(O::color)), 0u,
+                        static_cast<unsigned>(offsetof(O, color))));
+  // 中间洞（color 结束 → 结构体结束由 _pad[3] 填满，共 24B）。
+  const unsigned end = f.back().storage_offset + f.back().storage_width;
+  f.back().storage_padding = static_cast<unsigned>(sizeof(O)) - end;
+  return f;
+}
+
+// UiVertex：全仓**没有**头文件定义它（只有 kEntryCpuStruct 里那条书面绑定）。
+// 所以它的形状只能留在这张工具表里 —— 这是 D5 之后唯一一处"没有头文件可查"
+// 的 CPU 结构体，注释保留原样，避免后来人以为漏改了。
+std::vector<CpuVertexField> UiOverlayVertexFields() {
+  return {Field("inPosition", 103u, 8u, 0u)};
+}
+
+std::vector<CpuVertexField> StrokeVertexFields() {
+  using S = mbv::StrokeVertex;
+  std::vector<CpuVertexField> f;
+  f.push_back(Field("inPosition", 103u, 8u, 0u));
+  f.back().storage_offset = static_cast<unsigned>(offsetof(S, position));
+  // ★ 第三个压缩点：shader 声明 float4 inColor(16B)，CPU 存 RGBA8(4B)，
+  //   color 从 offsetof == 16 起。宽度 4 来自 sizeof(S::color)，不是字面量。
+  f.push_back(NormField("inColor", static_cast<unsigned>(sizeof(S::color)), 0u,
+                        static_cast<unsigned>(offsetof(S, color))));
+  // 中间洞：position 结束 → color 开始（_pad[2] 的 8 字节）。
+  const unsigned pos_end = f[0].storage_offset + f[0].storage_width;
+  f[0].storage_padding = f[1].storage_offset - pos_end;
+  // 尾部填充：color 结束 → sizeof（_pad2[3] 的 12 字节）。
+  f[1].storage_padding =
+      static_cast<unsigned>(sizeof(S)) - f[1].storage_offset - f[1].storage_width;
+  return f;
+}
 
 // 规则 I 注入的索引属性：几何由 SV_VertexID 程序化生成，CPU 侧没有任何顶点缓冲，
 // 这两个输入由装配器直接给出。所以它们是**唯一**一种"宽度存在但不在任何结构体
 // 里"的属性 —— 4 字节 uint，偏移按 location 顺序累加（0 和 4）。
-inline constexpr CpuVertexField kInjectedIndexFields[] = {
-    Field("gl_VertexIndex", 98u /*R32_UINT*/, 4u, 0u),
-};
+std::vector<CpuVertexField> InjectedIndexFields() {
+  return {Field("gl_VertexIndex", 98u /*R32_UINT*/, 4u, 0u)};
+}
 
-inline constexpr CpuVertexField kInjectedIndexInstanceFields[] = {
-    Field("gl_VertexIndex", 98u, 4u, 0u),
-    Field("gl_InstanceIndex", 98u, 4u, 0u),
-};
+std::vector<CpuVertexField> InjectedIndexInstanceFields() {
+  return {Field("gl_VertexIndex", 98u, 4u, 0u), Field("gl_InstanceIndex", 98u, 4u, 0u)};
+}
 
-// 屏幕空间顶点输入：pixelRegressionVS 的单个 vec2 inNdc。
-//
-// ★ 这里必须是 **8 字节 R32G32**，不能写成宽度 0 的"占位"。
-//
-//   宽度 0 的历史来源：早期这张表只有格式/宽度两列，而 pixelRegressionVS 的
-//   CPU 侧没有真实结构体（调用方临时拼 3 个 vec2 画全屏三角），于是被登记成
-//   "没有字节"的占位 —— 产物里 stride 就成了 0。可用 0 宽度的属性去描述一条
-//   shader 明明声明了 float2 的流，等于自证"这条流一个字节也不占"，产物
-//   随之输出 stride=0 / format=0，而 make_vertex_layout 会把它判成非法
-//   （VertexAttributeName.L1KeepsReflectedNameForDiagnosticsOnly 就是这么红的）。
-//   pixel_regression.vert 真的读 inNdc：GPU 必须按 8 字节步长取。
-//
-//   HEAD 时代这条由 `{"*", "v", "inNdc@8", 0, 8, ...}` 的 overrides 表兜住，
-//   t28 把 overrides 表整张删掉、改成按 CPU 结构体对账时，这个 8 字节的事实
-//   没被搬过来。这里补回：形状与 shader 的 `in vec2 inNdc` 逐字节一致。
-//
-// 【名字也从 screen::NdcPlaceholder 改成 screen::NdcVertex】旧名里的
-//   "Placeholder" 是"没有字节的占位"这个错误观念的残留，而它现在是一条真实
-//   的 8 字节顶点流。名字会原样写进产物（VertexStream::cpu_struct）并被测试
-//   当契约比对，留着旧名等于把错观念钉进真值表。
-inline constexpr CpuVertexField kScreenSpacePlaceholderFields[] = {
-    Field("inNdc", 103u /*R32G32_SFLOAT*/, 8u, 0u),
-};
+// 屏幕空间顶点输入：pixelRegressionVS 的单个 vec2 inNdc（8B R32G32）。
+std::vector<CpuVertexField> ScreenSpaceNdcFields() {
+  return {Field("inNdc", 103u /*R32G32_SFLOAT*/, 8u, 0u)};
+}
 
 // solid.vert：位置 vec3 + 颜色 vec4（颜色在 CPU 侧也是 float4，不压缩）。
-// ★ 属性名与 primitives::OverlayVertex 完全相同（inPosition/inColor），
-//   靠**声明格式**区分：这里是 R32G32B32(12B) + R32G32B32A32(16B)，
-//   OverlayVertex 是 R32G32(8B) + R32G32B32A32(16B)。MatchCpuVertexStruct
-//   要求格式逐个精确相等，两个候选因此不会同时命中。
-inline constexpr CpuVertexField kSolidVertexFields[] = {
-    Field("inPosition", 106u /*R32G32B32_SFLOAT*/, 12u, 0u),
-    Field("inColor", 109u /*R32G32B32A32_SFLOAT*/, 16u, 0u),
-};
+// ★ 属性名与 OverlayVertex 完全相同（inPosition/inColor），靠**声明格式**区分：
+//   这里 R32G32B32(12B) + R32G32B32A32(16B)，OverlayVertex 是 R32G32(8B) + 16B。
+std::vector<CpuVertexField> SolidVertexFields() {
+  std::vector<CpuVertexField> f;
+  f.push_back(Field("inPosition", 106u /*R32G32B32_SFLOAT*/, 12u, 0u));
+  f.back().storage_offset = 0u;
+  f.push_back(Field("inColor", 109u, 16u, 0u));
+  f.back().storage_offset = 12u;
+  return f;
+}
 
-inline constexpr CpuVertexField kL2SceneVertexFields[] = {
-    Field("inPosition", 103u /*R32G32_SFLOAT*/, 8u, 0u),
-};
+std::vector<CpuVertexField> L2SceneVertexFields() {
+  return {Field("inPosition", 103u /*R32G32_SFLOAT*/, 8u, 0u)};
+}
 
 // cubeVS 的顶点流（debug.slang）：4 属性 / 48B —— 与 primitives::Vertex 完全同形。
 //
@@ -707,28 +758,21 @@ inline constexpr CpuVertexField kL2SceneVertexFields[] = {
 //   所以 cubeVS 不再有独立条目 —— 它直接由 "primitives::Vertex" 认领。
 //   若将来有人把 cube.vert 改回 3 属性，MatchCpuVertexStruct 会因属性个数
 //   4≠3 立刻硬失败（而不是静默错位），这是期望行为。
-inline constexpr CpuVertexStruct kCpuVertexStructs[] = {
-    {"primitives::Vertex", kMeshVertexFields,
-     sizeof(kMeshVertexFields) / sizeof(kMeshVertexFields[0])},
-    {"primitives::InstanceAttribs", kInstanceAttribsFields,
-     sizeof(kInstanceAttribsFields) / sizeof(kInstanceAttribsFields[0])},
-    {"primitives::OverlayVertex", kOverlayVertexFields,
-     sizeof(kOverlayVertexFields) / sizeof(kOverlayVertexFields[0])},
-    {"primitives::UiVertex", kUiOverlayVertexFields,
-     sizeof(kUiOverlayVertexFields) / sizeof(kUiOverlayVertexFields[0])},
-    {"primitives::StrokeVertex", kStrokeVertexFields,
-     sizeof(kStrokeVertexFields) / sizeof(kStrokeVertexFields[0])},
-    {"screen::NdcVertex", kScreenSpacePlaceholderFields,
-     sizeof(kScreenSpacePlaceholderFields) / sizeof(kScreenSpacePlaceholderFields[0])},
-    {"screen::L2SceneVertex", kL2SceneVertexFields,
-     sizeof(kL2SceneVertexFields) / sizeof(kL2SceneVertexFields[0])},
-    {"screen::SolidVertex", kSolidVertexFields,
-     sizeof(kSolidVertexFields) / sizeof(kSolidVertexFields[0])},
+inline std::vector<CpuVertexStruct> kCpuVertexStructs = {
+    // ★ t52-D5：下面每一条的字段台账都**由真实头文件算出**（见上方各 Field 函数），
+    //   这里只剩下"名字 → 生成函数"的一行指针。加一个自定义顶点格式 =
+    //   写一个 struct + 这里加一行 + 那个 struct 自己的 Field 函数。
+    {"primitives::Vertex", MeshVertexFields()},
+    {"primitives::InstanceAttribs", InstanceAttribsFields()},
+    {"primitives::OverlayVertex", OverlayVertexFields()},
+    {"primitives::UiVertex", UiOverlayVertexFields()},
+    {"primitives::StrokeVertex", StrokeVertexFields()},
+    {"screen::NdcVertex", ScreenSpaceNdcFields()},
+    {"screen::L2SceneVertex", L2SceneVertexFields()},
+    {"screen::SolidVertex", SolidVertexFields()},
     // 规则 I：几何由 SV_VertexID 生成，CPU 侧没有结构体（装配器直接给索引）。
-    {"injected::VertexIndex", kInjectedIndexFields,
-     sizeof(kInjectedIndexFields) / sizeof(kInjectedIndexFields[0])},
-    {"injected::VertexIndexAndInstanceIndex", kInjectedIndexInstanceFields,
-     sizeof(kInjectedIndexInstanceFields) / sizeof(kInjectedIndexInstanceFields[0])},
+    {"injected::VertexIndex", InjectedIndexFields()},
+    {"injected::VertexIndexAndInstanceIndex", InjectedIndexInstanceFields()},
 };
 
 // ---------------------------------------------------------------- 入口 → CPU 结构体

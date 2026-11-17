@@ -173,72 +173,145 @@ bool parse_hex_color(const std::string& text, std::uint8_t rgb[3]) {
 // 在 [0,1] 且有限。
 bool unit_range(float v) { return std::isfinite(v) && v >= 0.0f && v <= 1.0f; }
 
+// 按**字节偏移**读写 `StandardParams` 里的一个 float(t52-D2 的表驱动基础)。
+//
+// 为什么走偏移而不是成员指针:参数表是 `constexpr` 常量表,成员指针不是
+// 常量表达式能稳定携带的东西;而 offset 由 `offsetof` 在编译期算出,
+// 表里存的就是它。偏移的正确性由 material_presets.h 的 static_assert 兜底。
+//
+// 用 `unsigned char*` + memcpy 而不是 `float*` 强转:`StandardParams` 里有
+// `std::uint32_t color_slot`,把任意偏移的字节当 float 取址在严格别名规则下
+// 是未定义行为。memcpy 在 Release 下会被编译器优化成单条 mov。
+float read_float_at(const StandardParams& params, u32 offset) {
+  float v = 0.0f;
+  std::memcpy(&v, reinterpret_cast<const unsigned char*>(&params) + offset, sizeof(float));
+  return v;
+}
+
+void write_float_at(StandardParams& params, u32 offset, float value) {
+  std::memcpy(reinterpret_cast<unsigned char*>(&params) + offset, &value, sizeof(float));
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- 参数 id
+//
+// 【t52-D2】下面的实现全部**表驱动**:没有一处 `switch (param)`,也没有一处
+// 手写参数个数。参数集合的真值来源是 `kMaterialParamSpecs`(material_presets.h),
+// 加一个参数只往表里加一行 —— 这五个函数自动跟上,不会再出现
+// "枚举加了、range 表忘了" 这类四层漂移。
 
 bool material_param_range(u32 param, float* min_out, float* max_out) {
-  if (param >= kMaterialParamCount) return false;
-  // 全部参数都是 [0,1]:颜色通道、粗糙度、金属度、自发光强度都是归一化量。
-  // emissive 也用 [0,1] —— 更强的自发光应当通过"多发一次 bloom"实现,
-  // 而不是让一个 0..100 的滑条在 shader 里炸出 HDR 溢出。
-  if (min_out) *min_out = 0.0f;
-  if (max_out) *max_out = 1.0f;
+  const MaterialParamSpec* spec = material_param_spec_at(param);
+  if (spec == nullptr) return false;
+  // 曾经这里写死 [0,1](注释理由是"全部参数都是归一化量")。现在范围是**每行自带**的
+  // 数据,emissive 之类将来要放宽时改表即可,不必再改函数体。
+  if (min_out) *min_out = spec->min_value;
+  if (max_out) *max_out = spec->max_value;
   return true;
 }
 
 const char* material_param_name_zh(u32 param) {
-  switch (param) {
-    case kMaterialParamBaseColorR: return "基色 R";
-    case kMaterialParamBaseColorG: return "基色 G";
-    case kMaterialParamBaseColorB: return "基色 B";
-    case kMaterialParamBaseColorA: return "不透明度";
-    case kMaterialParamRoughness:  return "粗糙度";
-    case kMaterialParamMetallic:   return "金属度";
-    case kMaterialParamEmissive:   return "自发光";
-    default:                       return "";
-  }
+  const MaterialParamSpec* spec = material_param_spec_at(param);
+  return spec != nullptr ? spec->name_zh : "";
 }
 
 const char* material_param_name_en(u32 param) {
-  switch (param) {
-    case kMaterialParamBaseColorR: return "base_color_r";
-    case kMaterialParamBaseColorG: return "base_color_g";
-    case kMaterialParamBaseColorB: return "base_color_b";
-    case kMaterialParamBaseColorA: return "base_color_a";
-    case kMaterialParamRoughness:  return "roughness";
-    case kMaterialParamMetallic:   return "metallic";
-    case kMaterialParamEmissive:   return "emissive";
-    default:                       return "";
-  }
+  const MaterialParamSpec* spec = material_param_spec_at(param);
+  return spec != nullptr ? spec->name_en : "";
 }
 
 bool material_param_get(const StandardParams& params, u32 param, float* out) {
-  if (out == nullptr || param >= kMaterialParamCount) return false;
-  switch (param) {
-    case kMaterialParamBaseColorR: *out = params.base_color[0]; return true;
-    case kMaterialParamBaseColorG: *out = params.base_color[1]; return true;
-    case kMaterialParamBaseColorB: *out = params.base_color[2]; return true;
-    case kMaterialParamBaseColorA: *out = params.base_color[3]; return true;
-    case kMaterialParamRoughness:  *out = params.roughness; return true;
-    case kMaterialParamMetallic:   *out = params.metallic; return true;
-    case kMaterialParamEmissive:   *out = params.emissive; return true;
-    default: return false;
-  }
+  if (out == nullptr) return false;
+  const MaterialParamSpec* spec = material_param_spec_at(param);
+  if (spec == nullptr) return false;
+  *out = read_float_at(params, spec->offset);
+  return true;
 }
 
 void material_param_set(StandardParams* params, u32 param, float value) {
-  if (params == nullptr || param >= kMaterialParamCount) return;
-  switch (param) {
-    case kMaterialParamBaseColorR: params->base_color[0] = value; return;
-    case kMaterialParamBaseColorG: params->base_color[1] = value; return;
-    case kMaterialParamBaseColorB: params->base_color[2] = value; return;
-    case kMaterialParamBaseColorA: params->base_color[3] = value; return;
-    case kMaterialParamRoughness:  params->roughness = value; return;
-    case kMaterialParamMetallic:   params->metallic = value; return;
-    case kMaterialParamEmissive:   params->emissive = value; return;
-    default: return;
+  if (params == nullptr) return;
+  const MaterialParamSpec* spec = material_param_spec_at(param);
+  if (spec == nullptr) return;
+  write_float_at(*params, spec->offset, value);
+}
+
+// ---------------------------------------------------------------- 按名字寻址(D2 主路径)
+
+const MaterialParamSpec* material_param_spec_at(u32 index) {
+  if (index >= kMaterialParamSpecCount) return nullptr;
+  return &kMaterialParamSpecs[index];
+}
+
+const MaterialParamSpec* find_material_param(const char* name_en) {
+  if (name_en == nullptr || name_en[0] == '\0') return nullptr;
+  for (u32 i = 0; i < kMaterialParamSpecCount; ++i) {
+    // 逐字节比:strcmp 在这里是安全的(两边都是 NUL 结尾的 C 串),
+    // 但用显式循环能让"空名字不匹配任何行"这条契约一眼可见。
+    const char* a = kMaterialParamSpecs[i].name_en;
+    const char* b = name_en;
+    while (*a != '\0' && *a == *b) { ++a; ++b; }
+    if (*a == '\0' && *b == '\0') return &kMaterialParamSpecs[i];
   }
+  return nullptr;
+}
+
+const MaterialParamSpec* find_material_param(const std::string& name_en) {
+  return find_material_param(name_en.c_str());
+}
+
+bool material_param_get_by_name(const StandardParams& params, const char* name_en, float* out) {
+  if (out == nullptr) return false;
+  const MaterialParamSpec* spec = find_material_param(name_en);
+  if (spec == nullptr) return false;
+  *out = read_float_at(params, spec->offset);
+  return true;
+}
+
+bool material_param_set_by_name(StandardParams* params, const char* name_en, float value) {
+  if (params == nullptr) return false;
+  const MaterialParamSpec* spec = find_material_param(name_en);
+  if (spec == nullptr) return false;
+  write_float_at(*params, spec->offset, value);
+  return true;
+}
+
+u32 material_params_snapshot(const StandardParams& params, float* out_values, u32 capacity) {
+  if (out_values == nullptr || capacity < kMaterialParamSpecCount) return 0;
+  for (u32 i = 0; i < kMaterialParamSpecCount; ++i) {
+    out_values[i] = read_float_at(params, kMaterialParamSpecs[i].offset);
+  }
+  return kMaterialParamSpecCount;
+}
+
+// ---------------------------------------------------------------- 参数 → 实例顶点流
+//
+// 裁定二的落地：材质值怎么到 GPU，由 `kMaterialParamRoutes` 决定，
+// **不再由这段代码里出现的字段名决定**。
+//
+// 这段函数不认识任何具体参数 —— 它只做三件事：
+//   ① 按名字在 kMaterialParamSpecs 里查到该参数在 StandardParams 的偏移；
+//   ② 读出来；
+//   ③ 按 route 的 dest_offset / dest_width 写进 InstanceAttribs（宽度 >1 时广播）。
+//
+// 于是"加一个参数"在搬运这一侧的全部代价 = 表里加一行。这正是不再手抄的意义：
+// 手抄版本里漏掉一个字段，编译器不会报错、Vulkan 不会报错，只会画错。
+u32 upload_material_params(const StandardParams& params, InstanceAttribs* out) {
+  if (out == nullptr) return 0;
+  u32 written = 0;
+  for (u32 r = 0; r < kMaterialParamRouteCount; ++r) {
+    const MaterialParamRoute& route = kMaterialParamRoutes[r];
+    const MaterialParamSpec* spec = find_material_param(route.param_name);
+    // static_assert 已经保证每条 route 都指向真实参数，这里只是防御性返回。
+    if (spec == nullptr) continue;
+    const float v = read_float_at(params, spec->offset);
+    unsigned char* dest = reinterpret_cast<unsigned char*>(out) + route.dest_offset;
+    for (u32 c = 0; c < route.dest_width; ++c) {
+      std::memcpy(dest + c * sizeof(float), &v, sizeof(float));
+    }
+    ++written;
+  }
+  return written;
 }
 
 // ---------------------------------------------------------------- 查询

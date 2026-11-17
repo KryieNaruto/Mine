@@ -149,6 +149,25 @@ struct VertexLayout {
   std::vector<VertexInputBinding> bindings;
   std::vector<VertexAttribute> attributes;
 
+  // 这份布局是**怎么来的**（t52-D3 / D6）。
+  //
+  // 为什么这个标记必须在布局**里面**而不是 PipelineDesc 的旁边：
+  //   布局会被拷贝、被赋值、被当返回值传出去（mesh_vertex_layout()、
+  //   reflected_vertex_layout()、各 CLI 的 d.vertexLayout = ...）。放在 desc
+  //   旁边的话，一次赋值就把来源丢了，而丢失方向恰好是"手写布局看起来像
+  //   反射出来的" —— 那是 D6 六处绕开反射存在的根因。
+  //
+  // 两种合法来源，**没有第三种**：
+  //   * reflect::make_vertex_layout(...)     —— 纯反射，CPU 结构体没参与；
+  //   * reflect::bind_cpu_vertex_streams(...) —— 反射 + 人为 CPU 声明对账。
+  //   两者都置 true。手写 push_back 出来的布局保持 false。
+  //
+  // 后端在 translate_vertex_input() 里要求 true（见 vulkan_pipeline.cpp）：
+  // 手写布局不再"静默合法"，而要显式说明来源。这条不是形式主义 ——
+  // 六处手写布局里有三处已经和反射漂移过（包括 PBR 用 48B stride 读 36B 顶点
+  // 那次），而它们当时都"编译通过、运行无报错"。
+  bool reflected = false;
+
   bool empty() const { return bindings.empty() || attributes.empty(); }
 };
 

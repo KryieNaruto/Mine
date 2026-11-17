@@ -1,48 +1,51 @@
 // MagicBlocks L3 —— 网格实现
 #include "magicblocks/primitives/mesh.h"
 
+#include <cstdio>
 #include <cstring>
 
 #include "magicblocks/resources/pipeline.h"
 
 namespace magicblocks::primitives {
 
+// 把一个入口 + 一份 CPU 结构体声明对账成 VertexLayout。
+//
+// 这是 t52-D6 的**唯一**出布局的方式：反射说几个 location 就是几个、每个什么
+// 格式、每条流是不是逐实例；offset/宽度/归一化取 kVertexFields 的声明。
+// 失败时返回空布局 —— 调用方据此大声失败（打日志 + 返回空），绝不用一份
+// "差不多能用" 的手抄布局顶上去。
 VertexLayout mesh_vertex_layout() {
+  reflect::CpuVertexBinding binding;
+  binding.cpu_struct = "primitives::Vertex";
+  // 显式写 binding 0：l3SceneVS 有两条流（0 = 逐顶点、1 = 逐实例），
+  // 而 mesh 只负责**逐顶点**那条 —— 实例流由渲染器自己绑 InstanceAttribs。
+  //
+  // 这里用**单流**版本的 bind_cpu_vertex_stream 而不是 streams 版本：后者要求
+  // "一个入口的全部流各绑一份"，而 mesh 这个 API 的契约就是只描述顶点流
+  // （binding 1 的 stride 来自 InstanceAttribs，见 batch.h，由渲染器绑定）。
+  // 用 streams 版本会得到"绑定 1 没有 CPU 形状"——那是**渲染器**该回答的问题，
+  // 不该逼 mesh 去替它声明。
+  binding.binding = 0;
+  binding.fields = kVertexFields;
+  binding.field_count = kVertexFieldCount;
+  binding.stride = kVertexStride;
+
+  auto bound = reflect::bind_cpu_vertex_stream(
+      reflect::EntryKey{"scene", "l3SceneVS", "vertex"}, binding);
+  if (!bound.ok()) {
+    std::fprintf(stderr, "[MagicBlocks] mesh_vertex_layout: %s\n",
+                 bound.status().message.c_str());
+    return VertexLayout{};
+  }
+
   VertexLayout layout;
-
-  // binding 0：每顶点，stride = sizeof(Vertex) = 48
-  resources::VertexInputBinding vert_binding;
-  vert_binding.binding = 0;
-  vert_binding.stride = static_cast<u32>(sizeof(Vertex));
-  vert_binding.instanced = false;
-  layout.bindings.push_back(vert_binding);
-
-  // 0..3 是**反射产物的事实**（l3SceneVS 的顶点流就是 location 0,1,2,3），不是
-  // L1 的规则 —— L1 现在唯一的硬约束是"location 不重复"，跨流允许跳号
-  // （实例流落在 8..14）。这里照抄反射结果即可。
-  resources::VertexAttribute a{};
-  a.binding = 0;
-
-  a.location = 0;                       // position
-  a.format = resources::VertexFormat::Float3;
-  a.offset = static_cast<u32>(offsetof(Vertex, position));
-  layout.attributes.push_back(a);
-
-  a.location = 1;                       // normal
-  a.format = resources::VertexFormat::Float3;
-  a.offset = static_cast<u32>(offsetof(Vertex, normal));
-  layout.attributes.push_back(a);
-
-  a.location = 2;                       // color (RGBA8 归一化)
-  a.format = resources::VertexFormat::UByte4Norm;
-  a.offset = static_cast<u32>(offsetof(Vertex, color));
-  layout.attributes.push_back(a);
-
-  a.location = 3;                       // uv
-  a.format = resources::VertexFormat::Float2;
-  a.offset = static_cast<u32>(offsetof(Vertex, uv));
-  layout.attributes.push_back(a);
-
+  resources::VertexInputBinding vb;
+  vb.binding = bound.value().binding;
+  vb.stride = bound.value().stride;
+  vb.instanced = bound.value().instanced;
+  layout.bindings.push_back(vb);
+  layout.attributes = bound.value().attributes;
+  layout.reflected = true;
   return layout;
 }
 

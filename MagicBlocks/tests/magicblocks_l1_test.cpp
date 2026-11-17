@@ -1311,9 +1311,17 @@ TEST(DrawIndexed, FirstInstanceDoesNotLeakIntoVertexOffset) {
     s.entry_point = mb::resources::reflect::entry_point_name_for_symbol("kPixelRegressionFS");
     pd.stages.push_back(s);
   }
-  pd.vertexLayout.bindings.push_back({0, 8, false});
-  // t28：VertexAttribute 新增 name（诊断用）—— 这里是手搓布局，名字留空。
-  pd.vertexLayout.attributes.push_back({nullptr, 0, 0, res::VertexFormat::Float2, 0});
+  // 顶点布局来自反射（t52-D6）：pixelRegressionVS 的顶点流是 1 个 location 0
+  // 的 R32G32_SFLOAT（8B uint/float 对），手写 {0,8,false} + Float2@0 只是在
+  // 复述这份反射。改成反射之后，shader 那边加了属性这里会自动跟上，
+  // 而不是"布局没变、shader 多读一个属性 → 驱动报缺 location"。
+  {
+    auto lay = res::reflect::make_vertex_layout(
+        res::reflect::EntryKey{"debug", "pixelRegressionVS", "vertex"});
+    ASSERT_TRUE(lay.ok()) << "反射给不出 pixelRegressionVS 的顶点布局: "
+                          << lay.status().message;
+    pd.vertexLayout = lay.value();
+  }
   // 深度开关必须与目标同口径：目标没有深度附件，管线也不能要。
   pd.depth.depthTest = false;
   pd.depth.depthWrite = false;

@@ -12,13 +12,17 @@
 //      这是命令回放确定性的前提：同样的输入序列必然产出同样的几何。
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 #include "magicblocks/primitives/types.h"
+#include "magicblocks/resources/cpu_vertex_structs.h"
 
 namespace magicblocks::primitives {
+
+namespace reflect = resources::reflect;
 
 using device::u32;
 using device::u64;
@@ -69,6 +73,28 @@ struct StrokeVertex {
   float _pad2[3] = {0.0f, 0.0f, 0.0f};  // 补到 32B             [20,32)
 };
 static_assert(sizeof(StrokeVertex) == 32, "StrokeVertex 必须是 32 字节");
+
+// StrokeVertex 的字段台账（t52-D3/D6 的 CPU 那一半）。
+//
+// 与 reflection 里 strokeRibbonVS 的顶点流（location 0 = float2 inPosition、
+// location 1 = float4 inColor）逐字段对账：
+//   inPosition @0  8B R32G32_SFLOAT
+//   inColor    @16 4B R8G8B8A8_UNORM（[8,16) 是 _pad[2] 对齐洞）
+//
+// ★ 注意 inColor 用普通 MB_VERTEX_FIELD：生成头里这个入口的 inColor 已经是
+//   `{"inColor", 1, 37, 16, 4, 12}` —— format=37(RGBA8)、size=4，压缩已在
+//   构建期落进反射事实，运行期不需要再声明一次。
+//
+// ★ 与 OverlayVertex 的区别**只在这份声明里**（inColor 偏移 8 vs 16、
+//   stride 24 vs 32）。overlay.slang 的两个入口在反射层面完全同形，所以
+//   "strokeRibbonVS 绑 StrokeVertex" 这条事实必须由人写下来 ——
+//   这就是 t9-F2 事故（按 24B 步长读 32B 数据、逐顶点错位、零报错）的由来。
+inline constexpr reflect::CpuVertexField kStrokeVertexFields[] = {
+    MB_VERTEX_FIELD("inPosition", StrokeVertex, position),
+    MB_VERTEX_FIELD("inColor", StrokeVertex, color),
+};
+inline constexpr u32 kStrokeVertexFieldCount = MB_VERTEX_FIELD_COUNT(kStrokeVertexFields);
+inline constexpr u32 kStrokeVertexStride = static_cast<u32>(sizeof(StrokeVertex));
 
 // 一笔的输出几何。
 struct StrokeGeometry {

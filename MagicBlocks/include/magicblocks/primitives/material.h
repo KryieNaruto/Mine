@@ -59,6 +59,19 @@ struct StandardParams {
   //      (material_presets.h 里没有一个需要彩色)。为零需求付全量迁移代价
   //      不划算 —— 等真出现彩色自发光需求再连同哈希迁移一起做。
   float emissive = 0.0f;
+
+  // 清漆层强度(t52-D2)。
+  //
+  // **这个字段的存在理由与「有没有用」无关,而与「证明什么」有关**:
+  // D2 的裁定是"参数集合不能由固定枚举写死"。要证明这条路线真的成立了,
+  // 就必须有一个**不在 `MaterialParamId` 枚举里**的参数,并且它能一路走通
+  // 按名字读取、range 查询、UI 标签 —— 否则"支持自定义参数"只是句口号
+  // (test `MaterialParamsD2.AddingACustomParamNeedsNoEnumChange` 钉住它)。
+  //
+  // 加它要做的事只有两件:① 这里加字段;② `material_presets.h` 的
+  // `kMaterialParamSpecs` 加一行。**不需要**碰枚举、不需要碰任何 switch。
+  float clearcoat = 0.0f;
+
   std::uint32_t color_slot = 0;   // 256 色表槽位(0 = 直接用 base_color)
 
   bool operator==(const StandardParams& o) const {
@@ -66,7 +79,7 @@ struct StandardParams {
       if (base_color[i] != o.base_color[i]) return false;
     }
     return roughness == o.roughness && metallic == o.metallic && emissive == o.emissive &&
-           color_slot == o.color_slot;
+           clearcoat == o.clearcoat && color_slot == o.color_slot;
   }
   bool operator!=(const StandardParams& o) const { return !(*this == o); }
 };

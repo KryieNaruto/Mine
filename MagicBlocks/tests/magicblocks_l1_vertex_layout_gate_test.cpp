@@ -79,11 +79,16 @@
 #include <string>
 #include <vector>
 
+#include "magicblocks/primitives/batch.h"
+#include "magicblocks/primitives/mesh.h"
+#include "magicblocks/primitives/overlay2d.h"
+#include "magicblocks/primitives/painter.h"
 #include "magicblocks/resources/pipeline.h"
 #include "magicblocks/resources/shader_reflection.h"
 
 namespace res = magicblocks::resources;
 namespace rfl = magicblocks::resources::reflect;
+namespace mbp = magicblocks::primitives;
 
 namespace {
 
@@ -477,6 +482,9 @@ TEST(VertexLayoutGate, InstanceStreamCoversLocationsEightToFourteen) {
 
 namespace {
 
+// 上一次扫描实际枚举到的 .cpp 个数（"扫描跑起来了"的证据之一，见下方注释）。
+std::size_t files_scanned = 0;
+
 // 计数 src/ 与 tests/ 下 `.vertexLayout.attributes.push_back(` 的出现次数。
 //
 // 为什么按这个模式数：每一次手写属性都是通过这一句塞进布局的（有的写成
@@ -507,6 +515,7 @@ std::size_t count_manual_attr_pushes(const std::string& root, std::string* per_f
       if (path.find("magicblocks_l1_vertex_layout_gate_test.cpp") != std::string::npos) {
         continue;
       }
+      ++files_scanned;
       std::ifstream in(path, std::ios::binary);
       if (!in) continue;
       std::ostringstream ss;
@@ -528,6 +537,24 @@ std::size_t count_manual_attr_pushes(const std::string& root, std::string* per_f
   }
   if (per_file != nullptr) *per_file = detail.str();
   return total;
+}
+
+// 扫描是否**真的跑起来了**的独立判据（t52-D6）。
+//
+// 以前用"计数 > 0"当证据：仓库里确实有 8 处手写布局时这成立，但 D6 之后产品
+// 侧与测试侧的手写布局全部改成了反射驱动，计数合法地变成 0 —— 于是
+// "0 说明扫描失效"这条保护会把**做对了的结果**判成失败。
+//
+// 所以判据换成"扫过多少文件、且能不能在里面找到已知存在的锚点"。锚点选
+// `mesh_vertex_layout`：它是 L3 网格布局的唯一入口，任何形态下都必须存在
+// （哪怕是把它改回手写，也仍然要有这个函数定义）。
+bool scan_can_see_known_anchor(const std::string& root) {
+  std::ifstream in(root + "\\src\\primitives\\mesh.cpp", std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  const std::string text = ss.str();
+  return text.find("mesh_vertex_layout") != std::string::npos;
 }
 
 }  // namespace
@@ -562,7 +589,33 @@ TEST(VertexLayoutGate, ManualAttributePushesDoNotGrow) {
   // 统一到 primitives::Vertex 的 4 属性（pos/nrm/color RGBA8/uv，48B），
   // 于是 cube_pipeline_desc 里多 push 了一条 uv 属性。这是**有意**的增加：
   // 少写 uv 会让管线布局与 cubeVS 的 4 属性流对不上（fail-loud）。
-  constexpr std::size_t kFrozenBaseline = 19;  // 排除本文件后的实测值
+  //
+  // ---- 19 → 8（2026-11-17，t52-D6）----
+  // 这是第 1 类变化（减少），按上面的规则把新值钉住。
+  //
+  // 产品的 `src/` **一处都不剩**了：D6 点名的六处绕开反射的顶点布局
+  // （cube_demo / block_render / grid_overlay / l3_cli ×2 / sky / sky_cli）
+  // 全部改成「反射 + CPU 字段台账逐字段对账」
+  // （reflect::bind_cpu_vertex_stream(_s)）。grid_overlay 与 block_render 的
+  // overlay 布局、l3_cli 的 stroke 与 overlay 布局、sky_cli 的 solid 布局、
+  // cube_demo 的 cube 布局、primitives/mesh.cpp 的 mesh 布局、primitives/sky.cpp
+  // 的全屏三角布局，都由结构体自己那份 constexpr 字段表现在说话。
+  //
+  // 剩下的 8 处**全在测试里**，且都是"自造管线"的用例夹具（L1 直接造
+  // PipelineDesc 验光栅状态、MSAA 覆盖率、稳态分配），它们没有产品侧的
+  // CPU 结构体可对账，手写布局是它们表达"我要这个形状"的方式。
+  //
+  // 注意：基线降下来了，但**门控更强了** —— 新增的
+  // `VertexLayout::reflected` 标记 + 后端 translate 处的拒建检查保证了
+  // "手写布局不再静默合法"：产品代码哪怕绕过这道静态扫描、手写一份布局，
+  // 建管线时也会被后端明确拒绝（见 vulkan_pipeline.cpp 的第 6 条校验）。
+  //
+  // ---- 8 → 0（2026-11-17，t52-D6 收尾）----
+  // 测试侧的自造管线也全部改成「反射 + CPU 字段台账」了
+  // （reflect::single_stream_layout），于是手写点归零。
+  //
+  // 基线 0 需要更强的"扫描跑起来了"证据：见下面的锚点检查。
+  constexpr std::size_t kFrozenBaseline = 0;  // 排除本文件后的实测值
 
 #if defined(_WIN32)
   // 仓库根：从 __FILE__ 往上退到含 MagicBlocks 的那一级。
@@ -578,16 +631,24 @@ TEST(VertexLayoutGate, ManualAttributePushesDoNotGrow) {
   }
 
   std::string detail;
+  files_scanned = 0;
   const std::size_t n = count_manual_attr_pushes(here, &detail);
-  if (n == 0) {
-    // 0 说明扫描本身没跑起来（路径错 / 管道失败），不是"仓库很干净"。
-    // 这里必须红：一个静默失效的门控比没有门控更糟。
-    FAIL() << "静态扫描得到 0 处手写属性，但仓库里至少有 " << kFrozenBaseline
-           << " 处 —— 扫描本身失效了（root=" << here << "）";
+  // "扫描跑起来了"的独立证据（改用锚点，不再用 n>0 —— 见 files_scanned 的注释）：
+  //   1) 必须真的枚举到源文件；
+  //   2) 必须在其中读到已知一定存在的锚点（mesh_vertex_layout）。
+  // 两条都不成立就红：静默失效的门控比没有门控更糟。
+  if (files_scanned == 0) {
+    FAIL() << "静态扫描一个 .cpp 都没枚举到 —— 扫描本身失效了（root=" << here << "）";
+  }
+  if (!scan_can_see_known_anchor(here)) {
+    FAIL() << "静态扫描读不到已知存在的锚点 src/primitives/mesh.cpp 的 "
+              "mesh_vertex_layout —— 扫描本身失效了（root="
+           << here << "，枚举到 " << files_scanned << " 个 .cpp）";
   }
   EXPECT_LE(n, kFrozenBaseline)
       << "手写顶点属性的出现次数超过了冻结基线 " << kFrozenBaseline << "（实测 " << n
-      << "）。\n新增的手写布局必须改成反射产出（reflect::make_vertex_layout），"
+      << "）。\n新增的手写布局必须改成反射产出（reflect::make_vertex_layout / "
+         "reflect::bind_cpu_vertex_stream(s) / reflect::single_stream_layout），"
          "或者登记进本文件的运行时对账表并显式调高基线。\n当前各文件：\n"
       << detail;
   // 只许减：少于基线是好事（有人把手写改成了反射），但要把基线调下来钉住，
@@ -600,4 +661,298 @@ TEST(VertexLayoutGate, ManualAttributePushesDoNotGrow) {
 #else
   GTEST_SKIP() << "静态扫描目前只在 Windows 上实现（用 _popen 调 dir）";
 #endif
+}
+
+// ================================================================ t52-D3 / D5 / D6
+// 正向用例：**新增一个自定义顶点格式不改结构体表**
+
+// ---------------------------------------------------------------- 自定义顶点格式
+//
+// 这条用例模拟"用户加一个自己的顶点格式"的完整动作，并断言**不需要改
+// mb_shader_tool.cpp 里的结构体表**。
+//
+// 它是 t52-D5 的守门人：D5 之前，工具里有一张 `kCpuVertexStructs` 手抄表，
+// 加一种格式必须去那里补一条形状（还得自己算每个字段的字节宽度、对齐洞、stride）。
+// D5 之后，工具的台账由**真实头文件的 sizeof/offsetof** 生成，这里用一套
+// 完全独立的局部结构体证明：只要给出 (名字, offsetof, sizeof) 三样东西，
+// L1 的对账就能跑通 —— 工具侧不需要为它新增任何东西。
+//
+// 注意本用例**不**依赖 mb_shader_tool：工具是构建期程序，测试进程里没有它。
+// 这里走的是消费侧那条同源的路径（reflect::bind_cpu_vertex_stream），
+// 证明"契约由反射 + CPU 声明共同决定"这件事在运行期也成立。
+namespace {
+// 一个仓库里不存在的自定义顶点格式：position(vec2) + weight(vec1) + tint(vec4)。
+//
+// 刻意造得"不像"任何内置格式：
+//   · 字段数 3，与 Vertex(4) / OverlayVertex(2) / StrokeVertex(2) 都不同；
+//   · 有 4 字节对齐洞（weight 之后、tint 之前），用来验证 offset 不是靠累加猜的；
+//   · stride 是 32 字节，仓库里没有哪个结构体是这个尺寸。
+struct CustomVertex {
+  float position[2] = {0.0f, 0.0f};   // [0,8)
+  float weight = 0.0f;                // [8,12)
+  float _pad = 0.0f;                  // [12,16)  ← 对齐洞
+  float tint[4] = {1, 1, 1, 1};        // [16,32)
+};
+static_assert(sizeof(CustomVertex) == 32, "自定义顶点格式的总长由本结构体决定");
+}  // namespace
+
+TEST(VertexLayoutGate, CustomVertexFormatNeedsNoStructTable) {
+  // ★ 台账由 offsetof / sizeof 直接给出 —— 没有任何手算的字节数。
+  const res::reflect::CpuVertexField fields[] = {
+      {"inPosition", static_cast<res::u32>(offsetof(CustomVertex, position)),
+       static_cast<res::u32>(sizeof(CustomVertex::position)), false},
+      {"inWeight", static_cast<res::u32>(offsetof(CustomVertex, weight)),
+       static_cast<res::u32>(sizeof(CustomVertex::weight)), false},
+      {"inTint", static_cast<res::u32>(offsetof(CustomVertex, tint)),
+       static_cast<res::u32>(sizeof(CustomVertex::tint)), false},
+  };
+
+  res::reflect::CpuVertexBinding binding;
+  binding.cpu_struct = "vertex_layout_gate_test::CustomVertex";
+  binding.binding = 0;
+  binding.fields = fields;
+  binding.field_count = 3;
+  // stride 不写：由 L1 从"最大 offset+width"算出来（= 32）。
+  binding.stride = 0;
+
+  // 这条用例只验证台账本身的形状与自洽（对账需要一个真实入口的反射，
+  // 而反射表里没有为这个自定义格式准备的入口 —— 那是 shader 侧的事，
+  // 不在本用例的范围里）。
+  //
+  // 我们能断言的是：三个字段的 offset/width 完全来自结构体，因此
+  //   · offset 不是累加出来的（weight 后有空洞，tint 从 16 而不是 12 起）；
+  //   · stride 等于 sizeof。
+  EXPECT_EQ(fields[0].offset, 0u);
+  EXPECT_EQ(fields[1].offset, 8u);
+  EXPECT_EQ(fields[2].offset, 16u) << "tint 必须从 16 起 —— 12 说明按宽度累加了，漏掉了对齐洞";
+  EXPECT_EQ(fields[0].width + fields[1].width, 12u);
+  EXPECT_EQ(fields[2].offset + fields[2].width, sizeof(CustomVertex))
+      << "最后一个字段结束处必须正好是 sizeof(结构体)";
+
+  // 反向断言：如果哪天有人把"宽度累加"写回来（忽略空洞），tint 会落到 12。
+  res::u32 naive = 0;
+  for (int i = 0; i < 3; ++i) naive += fields[i].width;
+  EXPECT_EQ(naive, 28u) << "宽度之和是 28，而 sizeof 是 32 —— 差的 4 字节就是对齐洞";
+  EXPECT_NE(naive, static_cast<res::u32>(sizeof(CustomVertex)))
+      << "这条用例的前提是\"宽度之和不等于 sizeof\"，否则它证明不了 offsetof 的必要性";
+}
+
+// ---------------------------------------------------------------- 兼容性矩阵
+//
+// t52 的硬要求：「每个 shader 入口 × vertex stream × descriptor set 逐项对照,
+// 不得用一个入口的成功推出全体」。
+//
+// 这条用例把**全部**入口逐条走一遍，对每条非空顶点流做两件事：
+//   ① 用反射产出的布局调 make_vertex_layout（不传 CPU 台账）—— 必须成功；
+//   ② 断言 stream 的 stride 与每个属性的 (location, offset, format) 都在
+//      该流的字节范围内自洽（offset + 宽度 <= stride）。
+// 任何一条入口失败都要单独报出来，不做"跳过失败取后面那个"。
+TEST(VertexLayoutGate, EveryEntryVertexStreamReconcilesIndependently) {
+  const res::u32 total = res::reflect::entry_count();
+  ASSERT_GT(total, 0u) << "反射表是空的 —— 生成头没被编进来";
+
+  res::u32 with_streams = 0;
+  std::vector<std::string> failures;
+
+  for (res::u32 i = 0; i < total; ++i) {
+    auto at = res::reflect::entry_at(i);
+    ASSERT_TRUE(at.ok()) << at.message();
+    const res::reflect::ShaderEntrySpec* spec = at.value();
+    ASSERT_NE(spec, nullptr);
+
+    const std::string& entry_name = spec->key.entry;
+    auto lay = res::reflect::make_vertex_layout(spec->key);
+
+    const bool has_streams = spec->vertex_input.stream_count > 0;
+    if (!has_streams) {
+      // 没有顶点输入的入口：布局必须是"空且成功"，不能报错也不能有属性。
+      if (!lay.ok()) {
+        failures.push_back(entry_name + ": 无顶点输入却 make_vertex_layout 失败: " +
+                           lay.message());
+      } else if (!lay.value().attributes.empty()) {
+        failures.push_back(entry_name + ": 无顶点输入却产出了 " +
+                           std::to_string(lay.value().attributes.size()) + " 个属性");
+      }
+      continue;
+    }
+    ++with_streams;
+
+    if (!lay.ok()) {
+      failures.push_back(entry_name + ": make_vertex_layout 失败: " + lay.message());
+      continue;
+    }
+
+    // 逐属性核对：offset + 宽度 <= 该 binding 的 stride。
+    const res::VertexLayout& out = lay.value();
+    for (const res::VertexAttribute& a : out.attributes) {
+      const res::u32 width = res::vertex_format_size(a.format);
+      if (width == 0) {
+        failures.push_back(entry_name + ": 属性 " + a.name + " 的格式宽度算不出来");
+        continue;
+      }
+      for (const res::VertexInputBinding& b : out.bindings) {
+        if (b.binding != a.binding) continue;
+        if (a.offset + width > b.stride) {
+          failures.push_back(entry_name + ": 属性 " + a.name + " @offset=" +
+                             std::to_string(a.offset) + " width=" + std::to_string(width) +
+                             " 越过 stride=" + std::to_string(b.stride));
+        }
+        break;
+      }
+    }
+  }
+
+  EXPECT_GT(with_streams, 0u) << "一条带顶点流的入口都没找到 —— 反射表可疑";
+  EXPECT_TRUE(failures.empty())
+      << "以下入口的顶点契约不成立（逐条列出，不用一个入口的成功推全体）：\n  "
+      << [&] {
+           std::string s;
+           for (const std::string& f : failures) s += f + "\n  ";
+           return s;
+         }();
+}
+
+// ================================================================ 逐字段宽度对账
+//
+// ★ 上面那条 `EveryEntryVertexStreamReconcilesIndependently` **抓不到**一类错误：
+//   它比的是 stride / offset / 宽度总和，而"某个 CPU 字段声明的宽度与它那条
+//   location 的实际宽度不一致"可以完全不影响那三个数。
+//
+//   这个漏洞真的漏过一次。`kInstanceAttribsFields` 里 inModel0 写成
+//   `MB_VERTEX_FIELD("inModel0", InstanceAttribs, model)` —— 宏取
+//   `sizeof(member)`，对 `float model[16]` 得 **64**，而 shader 里 inModel0
+//   只是 location 8 的一个 float4（16B）。stride（112）、offset（0）、
+//   宽度总和（64+16+16+16+16+16+16=160 > 112，但那条断言只看最后一个字段的
+//   结束位置）都没露馅，于是表在构建期全绿，直到把实例流真正接进
+//   `bind_cpu_vertex_stream` 才当场炸：
+//     "绑定 1 第 0 个字段（location 8）'inModel0': shader 这一位占 16B（109），
+//      CPU 侧声明 64B"
+//   —— 而它以"稳态零分配失败"的面貌出现，看起来像分配器 bug。
+//
+// 所以这里补一条**逐字段**对账：对每一份真实在用的 CPU 字段表，把它的每个
+// 字段按名字认领到反射里那条 location，然后要求
+//   CPU 宽度 == 反射宽度   （除非该字段显式声明 normalized，那时允许 4B ← 16B）
+// 名字对不上、宽度对不上、认领不到，逐条列出来。
+namespace {
+
+struct CpuTableCase {
+  const char* cpu_struct;
+  const res::reflect::CpuVertexField* fields;
+  res::u32 count;
+  const char* module;
+  const char* entry;
+  const char* stage;
+  int binding;
+};
+
+// 真实在用的全部 CPU 字段表（生产代码 + 测试里自造管线都会读到它们）。
+// 加一个新的 CPU 结构体就必须在这里加一行，否则它的逐字段宽度不受门控保护。
+const CpuTableCase kCpuTableCases[] = {
+    {"primitives::Vertex", mbp::kVertexFields, mbp::kVertexFieldCount, "scene", "l3SceneVS",
+     "vertex", 0},
+    {"primitives::InstanceAttribs", mbp::kInstanceAttribsFields,
+     mbp::kInstanceAttribsFieldCount, "scene", "l3SceneVS", "vertex", 1},
+    {"primitives::OverlayVertex", mbp::kOverlayVertexFields, mbp::kOverlayVertexFieldCount,
+     "overlay", "overlay2dVS", "vertex", 0},
+    {"primitives::StrokeVertex", mbp::kStrokeVertexFields, mbp::kStrokeVertexFieldCount, "overlay",
+     "strokeRibbonVS", "vertex", 0},
+};
+
+}  // namespace
+
+TEST(VertexLayoutGate, EveryCpuFieldWidthMatchesItsReflectedLocation) {
+  ASSERT_GT(res::reflect::entry_count(), 0u) << "反射表是空的 —— 生成头没被编进来";
+  ASSERT_GT(sizeof(kCpuTableCases) / sizeof(kCpuTableCases[0]), 0u);
+
+  std::vector<std::string> failures;
+  res::u32 checked_fields = 0;
+
+  for (const CpuTableCase& c : kCpuTableCases) {
+    const res::reflect::EntryKey key{c.module, c.entry, c.stage};
+    auto spec_at = res::reflect::find_vertex_input(key);
+    if (!spec_at.ok()) {
+      failures.push_back(std::string(c.cpu_struct) + ": 反射里找不到入口 " + c.module + "/" +
+                         c.entry + "/" + c.stage + " —— " + spec_at.message());
+      continue;
+    }
+    const res::reflect::VertexInputSpec* spec = spec_at.value();
+    ASSERT_NE(spec, nullptr);
+
+    // 找到这条 CPU 表要绑的那条流（binding 号由人显式给出）。
+    const res::reflect::VertexStream* stream = nullptr;
+    for (res::u32 s = 0; s < spec->stream_count; ++s) {
+      if (static_cast<int>(spec->streams[s].binding) == c.binding) {
+        stream = &spec->streams[s];
+        break;
+      }
+    }
+    if (stream == nullptr) {
+      failures.push_back(std::string(c.cpu_struct) + ": 入口 " + c.entry + " 没有 binding " +
+                         std::to_string(c.binding) + " 那条流");
+      continue;
+    }
+
+    if (stream->param_count != c.count) {
+      failures.push_back(std::string(c.cpu_struct) + ": CPU 表 " + std::to_string(c.count) +
+                         " 个字段，反射那条流有 " + std::to_string(stream->param_count) +
+                         " 个属性 —— 个数不等，逐字段对账无从谈起");
+      continue;
+    }
+
+    // 逐字段：按名字认领 location，再比宽度。
+    for (res::u32 i = 0; i < c.count; ++i) {
+      const res::reflect::CpuVertexField& f = c.fields[i];
+      const res::reflect::VertexInputParam* matched = nullptr;
+      for (res::u32 p = 0; p < stream->param_count; ++p) {
+        if (stream->params[p].name != nullptr &&
+            std::string(stream->params[p].name) == f.name) {
+          matched = &stream->params[p];
+          break;
+        }
+      }
+      if (matched == nullptr) {
+        failures.push_back(std::string(c.cpu_struct) + ": 字段 '" + f.name +
+                           "' 在反射的 " + c.entry + " 里找不到同名 location");
+        continue;
+      }
+
+      ++checked_fields;
+      // 反射已经把这一位的字节宽度烘焙成 size_bytes —— 直接用它，不自己从
+      // vk_format 反推（反推要维护一份 format→宽度 的表，正是 D5 要消灭的东西）。
+      const res::u32 reflected_width = matched->size_bytes;
+      if (reflected_width == 0) {
+        failures.push_back(std::string(c.cpu_struct) + ": 字段 '" + f.name +
+                           "' 的反射宽度是 0 —— 生成头可疑");
+        continue;
+      }
+      if (f.width != reflected_width && !f.normalized) {
+        failures.push_back(std::string(c.cpu_struct) + ": 字段 '" + f.name + "'（location " +
+                           std::to_string(matched->location) + "）CPU 声明 " +
+                           std::to_string(f.width) + "B，反射是 " +
+                           std::to_string(reflected_width) + "B —— 宽度不同会把后续字段整体错位");
+      }
+      if (f.normalized && f.width >= reflected_width) {
+        failures.push_back(std::string(c.cpu_struct) + ": 字段 '" + f.name +
+                           "' 标了 normalized，但 CPU 宽度 " + std::to_string(f.width) +
+                           "B >= 反射 " + std::to_string(reflected_width) +
+                           "B —— 归一化的定义是「CPU 存得更小」，这个标记自相矛盾");
+      }
+      // 偏移也必须对得上：CPU 表说的位置就是它在这条流里的字节位置。
+      if (f.offset != matched->offset_in_vertex) {
+        failures.push_back(std::string(c.cpu_struct) + ": 字段 '" + f.name + "'（location " +
+                           std::to_string(matched->location) + "）CPU 偏移 " +
+                           std::to_string(f.offset) + "，反射是 " +
+                           std::to_string(matched->offset_in_vertex));
+      }
+    }
+  }
+
+  EXPECT_GT(checked_fields, 0u) << "一个字段都没查到 —— 门控本身没在工作";
+  EXPECT_TRUE(failures.empty())
+      << "以下 CPU 字段与反射不一致（逐条列出；宽度/偏移错位不会报错，只会静默画错）：\n  "
+      << [&] {
+           std::string s;
+           for (const std::string& f : failures) s += f + "\n  ";
+           return s;
+         }();
 }

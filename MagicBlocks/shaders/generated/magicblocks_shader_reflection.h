@@ -403,7 +403,7 @@ inline constexpr Entry kUiOverlayFS{
 // 顶点流 0：stride = 24 字节，CPU 侧 primitives::OverlayVertex
 inline constexpr VertexAttribute kOverlay2dVSStream0Attributes[] = {
     {"inPosition", 0, 103, 0, 8, 0},
-    {"inColor", 1, 109, 8, 16, 0},
+    {"inColor", 1, 37, 8, 4, 12},
 };
 inline constexpr VertexStream kOverlay2dVSStreams[] = {
     {0, 24, false, kOverlay2dVSStream0Attributes, 2, "primitives::OverlayVertex"},

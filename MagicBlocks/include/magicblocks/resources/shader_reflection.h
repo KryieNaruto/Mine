@@ -462,6 +462,149 @@ device::Result<VertexLayout> make_vertex_layout(const VertexInputSpec& spec);
 // 便捷版：按三元组取契约并构造布局；入口不存在 → Invalid。
 device::Result<VertexLayout> make_vertex_layout(const EntryKey& key);
 
+// ================================================================ CPU 侧人为绑定（t52-D3）
+//
+// 用户裁定（2026-11-19，不可再议）：
+//
+//   「顶点也是通过 slang 反射的，顶点组装是 CPU 侧人为用 lambda 组装的。
+//     **哪来的固定 48B**」
+//   「Shader 由 Slang 自动反射，布局是 CPU 侧人为手动绑定的，Material 自然可以
+//     拿这套人为绑定的参数作为可变量修改。」
+//
+// 于是"顶点"这份契约被切成两半，**两半都是人写的，但都经反射校验**：
+//
+//   ① shader 侧（自动）：这个入口要哪几条流、每条流有哪几个 location、
+//      每个 location 的 format/字节宽度、流是不是逐实例。→ VertexStream（反射）
+//   ② CPU 侧（人为）：这个入口的某条流，由哪一份 C++ 结构体/字节块供数据 ——
+//      字段名、偏移、宽度、是否归一化压缩。→ CpuVertexBinding（人写）
+//
+// 对账就是"把 ② 摊平到 ① 的形状上并逐字段比"。**没有第二种顶点格式，
+// 也没有固定的 stride**：stride 是 ② 自己算出来的（Σ 宽度 + 填充）。
+//
+// 这三条硬规则的来由（每一条都对应过一次真实事故）：
+//
+//   * 一条流的 CPU 形状必须**恰好**覆盖反射出的那条流：属性数相等、字段名序列
+//     与 location 升序一致、宽度/标量种类一致（唯一例外是结构体自己显式声明的
+//     归一化压缩，见 CpuVertexField::normalized）。多一个字段 = shader 不知道的
+//     洞；少一个 = 读到了邻居顶点的字节。两种都零报错。
+//   * **歧义必须由人裁决，不许"取第一个候选"**：overlay2dVS 与 strokeRibbonVS
+//     的反射长得一模一样，而 CPU 侧绑的是两个不同结构体（24B vs 32B）。
+//     曾经按"第一个能匹配上的结构体"认领，结果 strokeRibbonVS 按 24B 步长读
+//     32B 数据，逐顶点错位且 Vulkan 一句话都不报（t9-F2）。所以这里只回答
+//     "匹配上了几个"，**≥2 个就一律 Invalid 并把候选全列出来**，由调用方按
+//     入口名把绑定写死。
+//   * 绑定表是**数据，不是开关**：它同时被 L1（管线校验）、L3（Mesh 组装）、
+//     CLI/demo（自造管线）读取。谁都不许另抄一份 stride/offset。
+struct CpuVertexField {
+  const char* name = "";    // 该 location 在 shader 里的输入名（诊断与排序用）
+  u32 offset = 0;           // 在 CPU 结构体/字节块里的字节偏移（offsetof 写）
+  u32 width = 0;            // 该 location 自身占多少字节（存 RGBA8 就是 4，不是 16）
+  // 该字段在 CPU 侧是归一化压缩存储（shader 声明 float4，CPU 存 R8G8B8A8_UNORM）。
+  // **必须逐字段显式声明**：float4(16B) 与 RGBA8(4B) 语义上不是同一个东西，
+  // "名字对得上就放行"的通用捷径曾经把 strokeRibbonVS 认成了 OverlayVertex。
+  bool normalized = false;
+};
+
+// 一条流的 CPU 侧人为绑定。
+struct CpuVertexBinding {
+  // 语义键（C++ 类型名，如 "primitives::Vertex"）。它进生成头的 cpu_struct 列，
+  // 也是"同一个结构体在不同入口里必须同形"的比对键。空 → Invalid（空键无法认领）。
+  const char* cpu_struct = "";
+  // binding 号：-1 = 由反射决定（多数形态：一条流就是 binding 0）。
+  // 必须显式给出的情形是"同一入口有多条逐顶点流"——那时反射只回答"第几条"，
+  // 而"第几条绑哪块缓冲"是 CPU 侧的调度决定。
+  int binding = -1;
+  const CpuVertexField* fields = nullptr;
+  u32 field_count = 0;
+  // 该流**实际送出**的每顶点/每实例字节数（= sizeof(结构体) 或组装 lambda
+  // 产出的字节块大小）。0 = 由绑定自己算（每个字段 offset+width 的最大值）。
+  //
+  // 为什么必须让调用方给：反射只知道"shader 声明了几个属性、每个多宽"，它
+  // 不知道 CPU 侧多送了几字节（对齐填充、尾部预留）。而"送 24B 读 32B"正是
+  // 8..14 事故的形态 —— 所以这个数必须由人写下来，并与字段表核对：
+  //   stride < Σ(offset+width) → Invalid（漏字段）；
+  //   stride > 最后一个字段结束位置 → 允许，但记入 padding_bytes()（尾部洞，
+  //   Vulkan 不管，但它是"结构体比声明大"这件事的唯一可见记录）。
+  u32 stride = 0;
+};
+
+// CPU 绑定摊平到反射后的结果：**供 L1 装配与校验用的一份布局 + 一份逐字段台账**。
+struct BoundVertexStream {
+  u32 binding = 0;
+  u32 stride = 0;
+  bool instanced = false;
+  const char* cpu_struct = "";
+  const CpuVertexField* fields = nullptr;
+  u32 field_count = 0;
+  u32 padding_bytes = 0;   // stride - (最后一个字段结束位置)
+  std::vector<VertexAttribute> attributes;   // location / format / offset 全部来自反射
+};
+
+// 一条流：反射流 + CPU 绑定 → BoundVertexStream。
+//
+// 失败（全部 Invalid，且报出**字段名与 location**，不做任何兜底）：
+//   * 流不存在 / 绑定字段数与反射属性数不等 / 字段名序列不一致；
+//   * 某字段的 format 宽度与 CPU 宽度不符，且不是该字段显式声明的归一化压缩；
+//   * 字段偏移越界 / 两个字段指向同一段字节 / 首字段偏移不为 0；
+//   * stride != 0 但小于字段覆盖范围；
+//   * instanced 标志由反射给出，调用方无权改（本结构里没有那个字段）。
+device::Result<BoundVertexStream> bind_cpu_vertex_stream(const VertexInputSpec& spec,
+                                                          const CpuVertexBinding& cpu);
+
+// 便捷版：按三元组取反射后绑定。
+device::Result<BoundVertexStream> bind_cpu_vertex_stream(const EntryKey& key,
+                                                         const CpuVertexBinding& cpu);
+
+// 一个入口的**全部**流各绑一份 CPU 结构体，合成一份 VertexLayout。
+//
+// 顺序无关：每条绑定按 (binding 显式值 | 反射流的 binding) 认领，认领不到 /
+// 认领两次 / 漏绑任一非空流 → Invalid。**漏绑不许静默跳过**：布局里少一条流
+// 等于"shader 在用、layout 里没有"，那是 VUID-...-Input-07904，而校验层只会
+// 报"缺 location"，不会告诉你是哪条流没绑。
+//
+// `out_fields`（可空）：把每条流的字段指针按 binding 顺序留出来，供调用方
+// 对"structure 里到底存了什么"做进一步检查（例如 Mesh 上传时的字节数对账）。
+device::Result<VertexLayout> bind_cpu_vertex_streams(
+    const VertexInputSpec& spec, const CpuVertexBinding* bindings, u32 binding_count,
+    std::vector<BoundVertexStream>* out_streams = nullptr);
+
+// 便捷版：按三元组取反射后绑定。
+device::Result<VertexLayout> bind_cpu_vertex_streams(const EntryKey& key,
+                                                     const CpuVertexBinding* bindings,
+                                                     u32 binding_count,
+                                                     std::vector<BoundVertexStream>* out_streams =
+                                                         nullptr);
+
+// 谁在哪个入口被当作"顶点组装契约"登记过 —— 一张**按入口名**的绑定表。
+//
+// 为什么要有这张表而不是让每个调用点自带一份：同一个 C++ 结构体（例如
+// primitives::Vertex）在 l3SceneVS / pbrSceneVS / cubeVS 三个入口里的形状
+// **必须一致**，而这三个入口分别在不同的 TU 里建管线（渲染器 / CLI / demo）。
+// 表在 L1，谁都能读；新增一个入口只加一行 (module, entry) → 绑定，不改任何
+// 固定枚举、不改任何结构体。
+struct EntryVertexBinding {
+  EntryKey key{};
+  const CpuVertexBinding* bindings = nullptr;
+  u32 binding_count = 0;
+};
+
+// 绑定表登记时的**自检**：逐条入口回反射、逐流对账。
+//
+// 返回 Ok 才允许被 registry 接收。失败 → Invalid 并说明是哪个入口哪条流的哪一
+// 项对不上。这张表为空也是合法的（说明还没有任何入口登记过组装契约）。
+Status register_entry_vertex_bindings(const EntryVertexBinding* entries, u32 entry_count);
+
+// 按入口名（OpEntryPoint 名，如 "l3SceneVS"）查登记过的 CPU 绑定。
+// 找不到 → Invalid（绝不返回"最像的那个"）。
+device::Result<const EntryVertexBinding*> find_entry_vertex_binding(const char* entry_name);
+
+// 全部登记条目（自检与兼容矩阵用）。按登记顺序，不保证稳定。
+device::Result<const EntryVertexBinding*> entry_vertex_binding_at(u32 index);
+u32 entry_vertex_binding_count();
+
+// 清空登记表（只在测试里用：每个用例自己决定要不要一份表）。
+void clear_entry_vertex_binding_registry();
+
 // 从烘焙的描述符契约构造 L1 的命名槽位表（DescriptorSlot）。
 //
 // 只接受 **set = 0 + COMBINED_IMAGE_SAMPLER**：L1 的裁定是"每管线恰好 1 个

@@ -503,29 +503,31 @@ res::Status bind_frame_ubo(res::ICommandList* cmd, res::u32 binding, const void*
 
 res::PipelineDesc stroke_pipeline_desc(int msaa = 1) {
   res::PipelineDesc d;
-  // binding 0：每顶点，stride = sizeof(StrokeVertex) = 32
-  res::VertexInputBinding vb;
-  vb.binding = 0;
-  vb.stride = sizeof(mbp::StrokeVertex);
-  vb.instanced = false;
-  d.vertexLayout.bindings.push_back(vb);
-
-  // location 0 = position(float2)  location 1 = color(ubyte4norm)
+  // 顶点布局来自 reflection（strokeRibbonVS 的顶点流）+ StrokeVertex 的字段台账
+  // 逐字段对账（t52-D6）。
+  //
+  // ★ 这正是 t9-F2 那个"歧义必须由人裁决"的现场：strokeRibbonVS 与 overlay2dVS
+  //   在反射层面**完全同形**（float2 inPosition + float4 inColor），区别只在
+  //   CPU 侧 —— StrokeVertex 是 32B（color@16 RGBA8）、OverlayVertex 是 24B
+  //   （color@8）。以前这里手抄 stride/offset，抄对了也只是"两份手抄恰好一致"；
+  //   现在由 kStrokeVertexFields（结构体自己那份声明）说话，stride 恒 = sizeof。
   {
-    res::VertexAttribute a;
-    a.location = 0;
-    a.binding = 0;
-    a.format = res::VertexFormat::Float2;
-    a.offset = 0;
-    d.vertexLayout.attributes.push_back(a);
-  }
-  {
-    res::VertexAttribute a;
-    a.location = 1;
-    a.binding = 0;
-    a.format = res::VertexFormat::UByte4Norm;
-    a.offset = 16;  // StrokeVertex::color 的偏移
-    d.vertexLayout.attributes.push_back(a);
+    const auto binding = res::reflect::cpu_vertex_binding<mbp::StrokeVertex>(
+        "primitives::StrokeVertex", mbp::kStrokeVertexFields, 0);
+    auto bound = res::reflect::bind_cpu_vertex_stream(
+        res::reflect::EntryKey{"overlay", "strokeRibbonVS", "vertex"}, binding);
+    if (!bound.ok()) {
+      std::fprintf(stderr, "[l3_cli] 笔画顶点布局对账失败: %s\n",
+                   bound.status().message.c_str());
+    } else {
+      res::VertexInputBinding vb;
+      vb.binding = bound.value().binding;
+      vb.stride = bound.value().stride;
+      vb.instanced = bound.value().instanced;
+      d.vertexLayout.bindings.push_back(vb);
+      d.vertexLayout.attributes = bound.value().attributes;
+      d.vertexLayout.reflected = true;
+    }
   }
 
   {
@@ -1599,29 +1601,27 @@ int cmd_blocks(const Args& args) {
 res::PipelineDesc overlay_pipeline_desc(int msaa = 1) {
   res::PipelineDesc d;
 
-  // binding 0：每顶点，stride = sizeof(OverlayVertex) = 24
-  res::VertexInputBinding vb;
-  vb.binding = 0;
-  vb.stride = sizeof(mbp::OverlayVertex);
-  vb.instanced = false;
-  d.vertexLayout.bindings.push_back(vb);
-
-  // location 0 = position(float2, 像素坐标)  location 1 = color(ubyte4norm)
+  // 顶点布局来自 reflection（overlay2dVS 的顶点流）+ OverlayVertex 的字段台账
+  // 逐字段对账（t52-D6）。与上面 stroke_pipeline_desc 是同一个"反射同形、
+  // CPU 不同形"的对：这里 OverlayVertex 是 24B（color@8 RGBA8 归一化压缩），
+  // 那里 StrokeVertex 是 32B（color@16）。两份声明各自说话，不共享任何手抄数字。
   {
-    res::VertexAttribute a;
-    a.location = 0;
-    a.binding = 0;
-    a.format = res::VertexFormat::Float2;
-    a.offset = 0;
-    d.vertexLayout.attributes.push_back(a);
-  }
-  {
-    res::VertexAttribute a;
-    a.location = 1;
-    a.binding = 0;
-    a.format = res::VertexFormat::UByte4Norm;
-    a.offset = 8;
-    d.vertexLayout.attributes.push_back(a);
+    const auto binding = res::reflect::cpu_vertex_binding<mbp::OverlayVertex>(
+        "primitives::OverlayVertex", mbp::kOverlayVertexFields, 0);
+    auto bound = res::reflect::bind_cpu_vertex_stream(
+        res::reflect::EntryKey{"overlay", "overlay2dVS", "vertex"}, binding);
+    if (!bound.ok()) {
+      std::fprintf(stderr, "[l3_cli] 覆盖层顶点布局对账失败: %s\n",
+                   bound.status().message.c_str());
+    } else {
+      res::VertexInputBinding vb;
+      vb.binding = bound.value().binding;
+      vb.stride = bound.value().stride;
+      vb.instanced = bound.value().instanced;
+      d.vertexLayout.bindings.push_back(vb);
+      d.vertexLayout.attributes = bound.value().attributes;
+      d.vertexLayout.reflected = true;
+    }
   }
 
   {

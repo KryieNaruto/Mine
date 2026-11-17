@@ -23,6 +23,7 @@ namespace {
 
 namespace mbp = primitives;
 namespace res = resources;
+namespace reflect = res::reflect;
 
 // t34 B：overlay2dVS 的 viewport 常量迁到 UBO 后落在 set=0 / binding=0
 // （overlay2dVS 在此之前没有任何描述符槽位，0 号不会被占用）。
@@ -34,34 +35,35 @@ std::uint8_t to_u8(float v) {
   return static_cast<std::uint8_t>(v * 255.0f + 0.5f);
 }
 
-// 覆盖层顶点布局：position(float2)@0 + color(ubyte4norm)@8，stride 24。
-// 与 overlay2d.vert 的 `layout(location=0) in vec2; layout(location=1) in vec4`
-// 逐字对应。24 与 OverlayVertex 的 static_assert 一致（primitives/overlay2d.h）。
+// 覆盖层顶点布局：由 reflection（overlay2dVS 的顶点流）+ OverlayVertex 的字段
+// 台账对账得出（t52-D6）。
+//
+// 历史：这里曾经手抄 location 0/1、format、offset 0/8、stride
+// sizeof(OverlayVertex) —— 与 primitives/mesh.cpp、l3_cli、cube_demo 各抄一份，
+// 四份互相独立。改 shader 的顶点输入时，四份里能对上的那几份静默继续工作，
+// 对不上的那几份静默画错（Vulkan 只按 offset 取字节，不校验语义）。
+//
+// 现在：读反射、与 kOverlayVertexFields 逐字段对账。失败返回空布局 ——
+// 调用方据此大声失败，而不是用一份手抄的布局建管线。
 res::VertexLayout overlay_vertex_layout() {
+  const auto binding =
+      reflect::cpu_vertex_binding<mbp::OverlayVertex>("primitives::OverlayVertex",
+                                                      mbp::kOverlayVertexFields, 0);
+  auto bound = reflect::bind_cpu_vertex_stream(
+      reflect::EntryKey{"overlay", "overlay2dVS", "vertex"}, binding);
+  if (!bound.ok()) {
+    std::fprintf(stderr, "[MagicBlocks] grid_overlay overlay_vertex_layout: %s\n",
+                 bound.status().message.c_str());
+    return res::VertexLayout{};
+  }
   res::VertexLayout lay;
-  {
-    res::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::OverlayVertex);
-    vb.instanced = false;
-    lay.bindings.push_back(vb);
-  }
-  {
-    res::VertexAttribute a;
-    a.location = 0;
-    a.binding = 0;
-    a.format = res::VertexFormat::Float2;
-    a.offset = 0;
-    lay.attributes.push_back(a);
-  }
-  {
-    res::VertexAttribute a;
-    a.location = 1;
-    a.binding = 0;
-    a.format = res::VertexFormat::UByte4Norm;
-    a.offset = 8;
-    lay.attributes.push_back(a);
-  }
+  res::VertexInputBinding vb;
+  vb.binding = bound.value().binding;
+  vb.stride = bound.value().stride;
+  vb.instanced = bound.value().instanced;
+  lay.bindings.push_back(vb);
+  lay.attributes = bound.value().attributes;
+  lay.reflected = true;
   return lay;
 }
 

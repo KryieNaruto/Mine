@@ -76,6 +76,12 @@ struct NdcVertex {
   float y = 0.0f;
 };
 
+// NdcVertex 的字段台账（t52-D3/D6 的 CPU 那一半）。
+// 与 reflection 里 pixelRegressionVS 的顶点流（location 0 = float2 inNdc）对账。
+inline constexpr mbres::reflect::CpuVertexField kTestNdcVertexFields[] = {
+    {"inNdc", 0u, 8u, false},
+};
+
 // 一条斜边横穿整个视口的三角形。
 //
 // 为什么不用轴对齐矩形：轴对齐边在 1 采样下也会落在整像素边界上，
@@ -263,28 +269,24 @@ inline mbres::PipelineDesc stroke_ribbon_pipeline_desc(u32 samples, const unsign
                                                            std::size_t fs_size) {
   namespace res = ::magicblocks::resources;
   mbres::PipelineDesc d;
+  // 顶点布局来自 reflection + StrokeVertex 的字段台账（t52-D6），不再手抄。
   {
+    const auto binding = mbres::reflect::cpu_vertex_binding<mbp::StrokeVertex>(
+        "primitives::StrokeVertex", mbp::kStrokeVertexFields, 0);
+    auto bound = mbres::reflect::bind_cpu_vertex_stream(
+        mbres::reflect::EntryKey{"overlay", "strokeRibbonVS", "vertex"}, binding);
+    if (!bound.ok()) {
+      std::fprintf(stderr, "[msaa] stroke_ribbon 顶点布局对账失败: %s\n",
+                   bound.status().message.c_str());
+      std::abort();
+    }
     mbres::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::StrokeVertex);
-    vb.instanced = false;
+    vb.binding = bound.value().binding;
+    vb.stride = bound.value().stride;
+    vb.instanced = bound.value().instanced;
     d.vertexLayout.bindings.push_back(vb);
-  }
-  {
-    mbres::VertexAttribute a;
-    a.location = 0;
-    a.binding = 0;
-    a.format = mbres::VertexFormat::Float2;
-    a.offset = 0;
-    d.vertexLayout.attributes.push_back(a);
-  }
-  {
-    mbres::VertexAttribute a;
-    a.location = 1;
-    a.binding = 0;
-    a.format = mbres::VertexFormat::UByte4Norm;
-    a.offset = 16;  // StrokeVertex::color 的偏移
-    d.vertexLayout.attributes.push_back(a);
+    d.vertexLayout.attributes = bound.value().attributes;
+    d.vertexLayout.reflected = true;
   }
   mbres::ShaderModule v;
   v.stage = mbres::ShaderStage::Vertex;
@@ -340,20 +342,25 @@ inline mbres::PipelineDesc solid_ndc_pipeline_desc(u32 samples, const unsigned c
                                                            mbres::Format::RGBA8_UNORM) {
   namespace res = ::magicblocks::resources;
   mbres::PipelineDesc d;
+  // 顶点布局来自 reflection（pixelRegressionVS 的顶点流）+ NdcVertex 的字段台账
+  // （t52-D6），不再手抄 stride/format/offset。
   {
+    const auto binding = mbres::reflect::cpu_vertex_binding<NdcVertex>(
+        "msaa_test::NdcVertex", kTestNdcVertexFields, 0);
+    auto bound = mbres::reflect::bind_cpu_vertex_stream(
+        mbres::reflect::EntryKey{"debug", "pixelRegressionVS", "vertex"}, binding);
+    if (!bound.ok()) {
+      std::fprintf(stderr, "[msaa] solid_ndc 顶点布局对账失败: %s\n",
+                   bound.status().message.c_str());
+      std::abort();
+    }
     mbres::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(NdcVertex);
-    vb.instanced = false;
+    vb.binding = bound.value().binding;
+    vb.stride = bound.value().stride;
+    vb.instanced = bound.value().instanced;
     d.vertexLayout.bindings.push_back(vb);
-  }
-  {
-    mbres::VertexAttribute a;
-    a.location = 0;
-    a.binding = 0;
-    a.format = mbres::VertexFormat::Float2;
-    a.offset = 0;
-    d.vertexLayout.attributes.push_back(a);
+    d.vertexLayout.attributes = bound.value().attributes;
+    d.vertexLayout.reflected = true;
   }
   mbres::ShaderModule v;
   v.stage = mbres::ShaderStage::Vertex;

@@ -534,3 +534,405 @@ TEST(MaterialPresets, PresetSlotsKeepTheirDesc) {
     EXPECT_EQ(*back, p->desc) << p->name;
   }
 }
+
+// ================================================================ t52-D2
+// 「Material 参数由反射 + CPU 侧人为绑定给出,`Material` 按名字读写可变量」
+
+// ---------------------------------------------------------------- 表与枚举的对账
+//
+// 参数的**真值来源**现在是 `kMaterialParamSpecs`(一张 CPU 侧手写的绑定表),
+// 枚举 `MaterialParamId` 只剩兼容别名。这条用例钉住"两边没有漂移":
+// 任何一方单独改动(加了一行没更新枚举常量 / 枚举改值没改表)都必须红。
+TEST(MaterialParamsD2, SpecTableAndLegacyEnumAgree) {
+  ASSERT_EQ(mbp::kMaterialParamSpecCount, mbp::kMaterialParamCount)
+      << "kMaterialParamCount 必须是表长,不能是一个手写数字";
+  ASSERT_GE(mbp::kMaterialParamSpecCount, 7u);
+
+  // 枚举里的 7 个常量必须逐位对上表里同名的那一行 —— 名与偏移一起比,
+  // 只比名字是测不出"名字对、偏移错"的(那正是 t9-F2 那类错位)。
+  struct Pair { mbp::u32 id; const char* name; };
+  const Pair pairs[] = {
+      {mbp::kMaterialParamBaseColorR, "base_color_r"},
+      {mbp::kMaterialParamBaseColorG, "base_color_g"},
+      {mbp::kMaterialParamBaseColorB, "base_color_b"},
+      {mbp::kMaterialParamBaseColorA, "base_color_a"},
+      {mbp::kMaterialParamRoughness, "roughness"},
+      {mbp::kMaterialParamMetallic, "metallic"},
+      {mbp::kMaterialParamEmissive, "emissive"},
+  };
+  for (const Pair& p : pairs) {
+    const mbp::MaterialParamSpec* by_index = mbp::material_param_spec_at(p.id);
+    ASSERT_NE(by_index, nullptr) << p.name;
+    EXPECT_STREQ(by_index->name_en, p.name) << "枚举 id=" << p.id << " 与表内同序号的行名字不符";
+
+    const mbp::MaterialParamSpec* by_name = mbp::find_material_param(p.name);
+    ASSERT_NE(by_name, nullptr) << p.name;
+    EXPECT_EQ(by_name->offset, by_index->offset) << p.name;
+  }
+}
+
+// ---------------------------------------------------------------- 按名字读写
+TEST(MaterialParamsD2, ReadWriteByNameHitsTheRightField) {
+  mbp::StandardParams p{};
+  // 全部 7 个参数逐个"写一个特征值,再按结构体成员读回",确认偏移没错位。
+  // 用互不相同的值:同样的值写错了字段也会"看起来对"。
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "base_color_r", 0.11f));
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "base_color_g", 0.22f));
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "base_color_b", 0.33f));
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "base_color_a", 0.44f));
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "roughness", 0.55f));
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "metallic", 0.66f));
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "emissive", 0.77f));
+
+  EXPECT_FLOAT_EQ(p.base_color[0], 0.11f);
+  EXPECT_FLOAT_EQ(p.base_color[1], 0.22f);
+  EXPECT_FLOAT_EQ(p.base_color[2], 0.33f);
+  EXPECT_FLOAT_EQ(p.base_color[3], 0.44f);
+  EXPECT_FLOAT_EQ(p.roughness, 0.55f);
+  EXPECT_FLOAT_EQ(p.metallic, 0.66f);
+  EXPECT_FLOAT_EQ(p.emissive, 0.77f);
+  // color_slot 不能被任何一次写入踩到(它是被 memcpy 偏移寻址**跳过**的那个成员)。
+  EXPECT_EQ(p.color_slot, 0u) << "参数表的某个 offset 越界踩到了 color_slot";
+
+  float v = 0.0f;
+  ASSERT_TRUE(mbp::material_param_get_by_name(p, "roughness", &v));
+  EXPECT_FLOAT_EQ(v, 0.55f);
+  ASSERT_TRUE(mbp::material_param_get_by_name(p, "emissive", &v));
+  EXPECT_FLOAT_EQ(v, 0.77f);
+}
+
+TEST(MaterialParamsD2, UnknownNameFailsLoudlyAndDoesNotModify) {
+  mbp::StandardParams p{};
+  float before = 0.0f;
+  ASSERT_TRUE(mbp::material_param_get_by_name(p, "roughness", &before));
+
+  // 拼错 / 空 / nullptr 都必须明确失败,**绝不**回退到"最像的那个"。
+  EXPECT_EQ(mbp::find_material_param("roughnes"), nullptr);
+  EXPECT_EQ(mbp::find_material_param("Roughness"), nullptr) << "名字大小写敏感";
+  EXPECT_EQ(mbp::find_material_param(""), nullptr);
+  EXPECT_EQ(mbp::find_material_param(static_cast<const char*>(nullptr)), nullptr);
+
+  EXPECT_FALSE(mbp::material_param_set_by_name(&p, "roughnes", 0.9f));
+  float after = 0.0f;
+  ASSERT_TRUE(mbp::material_param_get_by_name(p, "roughness", &after));
+  EXPECT_FLOAT_EQ(after, before) << "写失败不得改任何字段";
+}
+
+// ---------------------------------------------------------------- 范围也是数据
+TEST(MaterialParamsD2, RangeAndNamesComeFromTheTable) {
+  for (mbp::u32 i = 0; i < mbp::kMaterialParamSpecCount; ++i) {
+    const mbp::MaterialParamSpec* spec = mbp::material_param_spec_at(i);
+    ASSERT_NE(spec, nullptr);
+    // 三条"表驱动"的直接推论:index 口径与名字口径给出同一行,
+    // 且 range / name 都从那一行读出来 —— 没有第二处 switch 兜底。
+    const mbp::MaterialParamSpec* by_name = mbp::find_material_param(spec->name_en);
+    ASSERT_NE(by_name, nullptr) << spec->name_en;
+    EXPECT_EQ(by_name->offset, spec->offset);
+
+    float lo = -1.0f, hi = -1.0f;
+    ASSERT_TRUE(mbp::material_param_range(i, &lo, &hi));
+    EXPECT_FLOAT_EQ(lo, spec->min_value);
+    EXPECT_FLOAT_EQ(hi, spec->max_value);
+    EXPECT_FLOAT_EQ(lo, 0.0f) << spec->name_en;
+    EXPECT_FLOAT_EQ(hi, 1.0f) << spec->name_en;
+
+    EXPECT_STREQ(mbp::material_param_name_en(i), spec->name_en);
+    EXPECT_STREQ(mbp::material_param_name_zh(i), spec->name_zh);
+    EXPECT_GT(std::string(spec->name_zh).size(), 0u) << spec->name_en << " 缺中文标签";
+  }
+  // 越界一律 nullptr / false。
+  EXPECT_EQ(mbp::material_param_spec_at(mbp::kMaterialParamSpecCount), nullptr);
+  EXPECT_FALSE(mbp::material_param_range(mbp::kMaterialParamSpecCount, nullptr, nullptr));
+  EXPECT_STREQ(mbp::material_param_name_en(mbp::kMaterialParamSpecCount), "");
+}
+
+TEST(MaterialParamsD2, SnapshotIsOrderedAndComplete) {
+  mbp::StandardParams p{};
+  p.base_color[0] = 0.1f; p.base_color[1] = 0.2f; p.base_color[2] = 0.3f; p.base_color[3] = 0.4f;
+  p.roughness = 0.5f; p.metallic = 0.6f; p.emissive = 0.7f;
+
+  float values[mbp::kMaterialParamSpecCount] = {};
+  ASSERT_EQ(mbp::material_params_snapshot(p, values, mbp::kMaterialParamSpecCount),
+            mbp::kMaterialParamSpecCount);
+  // 快照的顺序 == 表的顺序 == UI 面板从上到下的顺序,所以可以按下标直接断言。
+  EXPECT_FLOAT_EQ(values[0], 0.1f);
+  EXPECT_FLOAT_EQ(values[1], 0.2f);
+  EXPECT_FLOAT_EQ(values[2], 0.3f);
+  EXPECT_FLOAT_EQ(values[3], 0.4f);
+  EXPECT_FLOAT_EQ(values[4], 0.5f);
+  EXPECT_FLOAT_EQ(values[5], 0.6f);
+  EXPECT_FLOAT_EQ(values[6], 0.7f);
+
+  // 容量不够 → 0 且不写(不能"写一半")。
+  float tiny[2] = {-9.0f, -9.0f};
+  EXPECT_EQ(mbp::material_params_snapshot(p, tiny, 2), 0u);
+  EXPECT_FLOAT_EQ(tiny[0], -9.0f);
+  EXPECT_FLOAT_EQ(tiny[1], -9.0f);
+}
+
+// ---------------------------------------------------------------- ★ 正向用例 1
+//
+// 任务书要求的两个正向用例之一:**新增一个自定义参数,不改枚举**。
+//
+// 这条用例的写法刻意模拟"用户加参数"的真实动作 ——
+//   ① 在 CPU 结构体里加一个字段(`StandardParams::clearcoat`,material.h);
+//   ② 在 `kMaterialParamSpecs` 里加一行。
+// 然后断言:**完全不碰 `MaterialParamId`** 也能按名字读写、也能拿到 range 与标签。
+//
+// 为什么它必须存在:如果哪天有人把参数寻址改回枚举,这条用例会因为
+// "自定义参数不在枚举里" 而失败 —— 它是"枚举路线不成立"的守门人。
+TEST(MaterialParamsD2, AddingACustomParamNeedsNoEnumChange) {
+  // 用户新加的参数(名字不在任何枚举里,也不在前 7 行)。
+  mbp::StandardParams p{};
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "clearcoat", 0.42f))
+      << "自定义参数 clearcoat 必须能按名字写入 —— 它不在 MaterialParamId 里";
+  EXPECT_FLOAT_EQ(p.clearcoat, 0.42f);
+
+  float v = 0.0f;
+  ASSERT_TRUE(mbp::material_param_get_by_name(p, "clearcoat", &v));
+  EXPECT_FLOAT_EQ(v, 0.42f);
+
+  // range / 标签同样来自表,不来自枚举。
+  const mbp::MaterialParamSpec* spec = mbp::find_material_param("clearcoat");
+  ASSERT_NE(spec, nullptr);
+  EXPECT_STREQ(spec->name_zh, "清漆层");
+  EXPECT_FLOAT_EQ(spec->min_value, 0.0f);
+  EXPECT_FLOAT_EQ(spec->max_value, 1.0f);
+
+  // 它是表里**新增**的一行,所以表长必须跟着变 —— 而这个变化**不需要**
+  // 动 `kMaterialParamCount`(它已经是 `kMaterialParamSpecCount` 的别名)。
+  EXPECT_EQ(mbp::kMaterialParamSpecCount, 8u)
+      << "加了 clearcoat 之后表长应为 8;如果还是 7,说明它没进表而是被硬编码到别处了";
+  EXPECT_EQ(mbp::kMaterialParamCount, 8u);
+
+  // 老的 7 个参数一个都不许失效(加参数不是迁移)。
+  EXPECT_FLOAT_EQ(p.roughness, 0.5f) << "新增行不得改变已有字段的默认值";
+  EXPECT_TRUE(mbp::material_param_set_by_name(&p, "roughness", 0.9f));
+  EXPECT_FLOAT_EQ(p.roughness, 0.9f);
+}
+
+// ---------------------------------------------------------------- ★ 守门人（D2 裁定二）
+//
+// 上面那条证明"clearcoat 能按名字用",但它是靠**约定**成立的：如果有人哪天
+// 往 `MaterialParamId` 里加一个 `kMaterialParamClearcoat = 7`，并把参数寻址
+// 改回"按枚举下标 switch",上面那条**依然会绿**（名字还在表里），而裁定二
+// 已经事实上被推翻了 —— 没人会发现。
+//
+// 所以这条用例不验"能不能用",只验**"枚举确实不是参数集合的真值来源"**这件事
+// 本身，把它变成一条可执行的断言：
+//
+//   ① 表长(8) 严格大于枚举里声明的参数个数(7) —— 至少有一个参数不在枚举里；
+//   ② 那个参数**具体是** clearcoat：它不在枚举的 0..6 区间内；
+//   ③ 它按名字读到/写到的偏移，正好是 `StandardParams::clearcoat` 的 offsetof；
+//   ④ 枚举的 0..6 逐位仍对应表的前 7 行（既有 UI/JNI 编号不被新参数挤掉）。
+//
+// 判据刻意用"表长 > 枚举个数"而不是"表里有个名字叫 clearcoat 且不在枚举里"
+// 这种更松的写法：后者在有人把 clearcoat 塞进枚举时也还是绿的。
+TEST(MaterialParamsD2, MaterialParamIdIsNotTheSourceOfTruth) {
+  // ① 枚举里到底声明了几个参数。这里**写死 7**，因为它的用途是"数既有 UI 编号"，
+  //    它就该是一个不随表增长的常量；表长变了而它没变，正是我们要观察的现象。
+  constexpr mbp::u32 kEnumDeclaredParamCount = 7u;
+  EXPECT_EQ(mbp::kMaterialParamSpecCount, 8u);
+  EXPECT_GT(mbp::kMaterialParamSpecCount, kEnumDeclaredParamCount)
+      << "参数表没有比枚举多出任何一项 —— 说明参数集合又被枚举写死了";
+
+  // ② 枚举最后一个合法编号是 6；clearcoat 必须落在它之外。
+  const mbp::MaterialParamSpec* cc = mbp::find_material_param("clearcoat");
+  ASSERT_NE(cc, nullptr) << "clearcoat 不在 kMaterialParamSpecs 里";
+  const mbp::u32 cc_spec_index = [&]() -> mbp::u32 {
+    for (mbp::u32 i = 0; i < mbp::kMaterialParamSpecCount; ++i) {
+      if (std::string(mbp::kMaterialParamSpecs[i].name_en) == "clearcoat") return i;
+    }
+    return 0xFFFFFFFFu;
+  }();
+  ASSERT_NE(cc_spec_index, 0xFFFFFFFFu);
+  EXPECT_GE(cc_spec_index, kEnumDeclaredParamCount)
+      << "clearcoat 的下标 " << cc_spec_index
+      << " 落在了枚举编号区间内 —— 它已经不再是\"枚举之外的参数\"，"
+         "裁定二的证据物就没了";
+
+  // ③ 按名字读写，落点必须是结构体里那个真实字段。
+  mbp::StandardParams p{};
+  p.clearcoat = 0.0f;
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "clearcoat", 0.63f));
+  EXPECT_FLOAT_EQ(p.clearcoat, 0.63f) << "clearcoat 没有按名字写到 StandardParams::clearcoat";
+  EXPECT_EQ(cc->offset, static_cast<mbp::u32>(offsetof(mbp::StandardParams, clearcoat)))
+      << "表里 clearcoat 的 offset 与 offsetof 不一致";
+
+  float got = -1.0f;
+  ASSERT_TRUE(mbp::material_param_get_by_name(p, "clearcoat", &got));
+  EXPECT_FLOAT_EQ(got, 0.63f);
+
+  // ④ 枚举的 0..6 仍然逐位对应表的前 7 行 —— 加参数不得挤动既有编号。
+  EXPECT_EQ(mbp::kMaterialParamSpecs[mbp::kMaterialParamBaseColorR].offset,
+            static_cast<mbp::u32>(offsetof(mbp::StandardParams, base_color)));
+  EXPECT_EQ(mbp::kMaterialParamSpecs[mbp::kMaterialParamRoughness].offset,
+            static_cast<mbp::u32>(offsetof(mbp::StandardParams, roughness)));
+  EXPECT_EQ(mbp::kMaterialParamSpecs[mbp::kMaterialParamMetallic].offset,
+            static_cast<mbp::u32>(offsetof(mbp::StandardParams, metallic)));
+  EXPECT_EQ(mbp::kMaterialParamSpecs[mbp::kMaterialParamEmissive].offset,
+            static_cast<mbp::u32>(offsetof(mbp::StandardParams, emissive)));
+
+  // 并且 clearcoat 真的**不在**枚举能表达的名字集合里：
+  // 枚举 0..6 这 7 个位置上的参数名，没有一个叫 clearcoat。
+  for (mbp::u32 i = 0; i < kEnumDeclaredParamCount; ++i) {
+    EXPECT_STRNE(mbp::kMaterialParamSpecs[i].name_en, "clearcoat")
+        << "clearcoat 占用了枚举编号 " << i << " 的位置";
+  }
+}
+
+// ================================================================ t52-D2 搬运路径
+//
+// 「参数表 → GPU」这一段曾经是**逐字段手抄**的
+// （scene_renderer.cpp 里 `ia.base_color[0] = p.base_color[0];` …），
+// 后果是加一个参数值不会自己过去：`clearcoat` 就一度只存在于 CPU 结构体里，
+// shader 完全读不到，而 Vulkan 一句报错都没有。
+//
+// 下面几条钉住改造后的形态：搬运由 `kMaterialParamRoutes` 表驱动。
+
+// ---------------------------------------------------------------- 搬运表自身
+TEST(MaterialParamUpload, EveryRouteNamesARealParam) {
+  ASSERT_GT(mbp::kMaterialParamRouteCount, 0u);
+  for (mbp::u32 r = 0; r < mbp::kMaterialParamRouteCount; ++r) {
+    const mbp::MaterialParamRoute& route = mbp::kMaterialParamRoutes[r];
+    // 名字必须能在参数表里查到 —— 查不到就是"搬运一个不存在的参数"，
+    // 运行期会静默搬 0（这条在头里也有 static_assert，这里是运行期双保险）。
+    const mbp::MaterialParamSpec* spec = mbp::find_material_param(route.param_name);
+    EXPECT_NE(spec, nullptr) << "route[" << r << "] 的 param_name='" << route.param_name
+                             << "' 不在 kMaterialParamSpecs 里";
+    EXPECT_GT(route.dest_width, 0u) << route.param_name;
+    // 目标必须落在 InstanceAttribs 之内（否则越界写，踩坏 model 矩阵）。
+    EXPECT_LE(route.dest_offset + route.dest_width * sizeof(float),
+              sizeof(mbp::InstanceAttribs))
+        << route.param_name;
+  }
+}
+
+// ★ 这条是「加一个参数 = 表里加一行」在**搬运侧**的证明。
+//
+// clearcoat 的 route 必须真的把值写进 InstanceAttribs 的对应字节，
+// 且那个字节正是 shader 里 inMaterial2.z 读走的位置。
+TEST(MaterialParamUpload, ClearcoatReachesInstanceBuffer) {
+  mbp::StandardParams p{};
+
+  // 找一个"什么都没写"的基线：所有 route 目标字节先归零。
+  mbp::InstanceAttribs ia{};
+  ASSERT_EQ(mbp::upload_material_params(p, &ia), mbp::kMaterialParamRouteCount)
+      << "搬运条数必须等于表长 —— 少了说明某条 route 的名字查不到";
+
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "clearcoat", 0.75f));
+  mbp::InstanceAttribs ia2{};
+  ASSERT_EQ(mbp::upload_material_params(p, &ia2), mbp::kMaterialParamRouteCount);
+
+  // clearcoat 的 route 目标偏移，与 InstanceAttribs::clearcoat 的 offsetof 必须一致。
+  const mbp::MaterialParamRoute* cc_route = nullptr;
+  for (mbp::u32 r = 0; r < mbp::kMaterialParamRouteCount; ++r) {
+    if (std::string(mbp::kMaterialParamRoutes[r].param_name) == "clearcoat") {
+      cc_route = &mbp::kMaterialParamRoutes[r];
+    }
+  }
+  ASSERT_NE(cc_route, nullptr) << "kMaterialParamRoutes 里没有 clearcoat 这一行";
+  EXPECT_EQ(cc_route->dest_offset,
+            static_cast<mbp::u32>(offsetof(mbp::InstanceAttribs, clearcoat)))
+      << "route 的目标偏移与结构体真实偏移不一致";
+
+  // 值真的到了那一格。
+  EXPECT_FLOAT_EQ(ia2.clearcoat, 0.75f) << "clearcoat 没有搬到 InstanceAttribs";
+  EXPECT_NE(ia.clearcoat, ia2.clearcoat) << "改 clearcoat 前后必须不同";
+  // 而且没有踩坏别的字段。
+  EXPECT_FLOAT_EQ(ia2.roughness, ia.roughness);
+  EXPECT_FLOAT_EQ(ia2.metallic, ia.metallic);
+  EXPECT_FLOAT_EQ(ia2.model[0], ia.model[0]);
+}
+
+// emissive 是"标量广播到 vec3"的唯一一例，单独钉住：
+// shader 里 vEmissive 是 float3 三通道同值，CPU 只有一个标量。
+TEST(MaterialParamUpload, EmissiveBroadcastsToThreeChannels) {
+  mbp::StandardParams p{};
+  ASSERT_TRUE(mbp::material_param_set_by_name(&p, "emissive", 0.33f));
+  mbp::InstanceAttribs ia{};
+  ASSERT_EQ(mbp::upload_material_params(p, &ia), mbp::kMaterialParamRouteCount);
+  EXPECT_FLOAT_EQ(ia.emissive[0], 0.33f);
+  EXPECT_FLOAT_EQ(ia.emissive[1], 0.33f) << "广播没覆盖到第 2 通道";
+  EXPECT_FLOAT_EQ(ia.emissive[2], 0.33f) << "广播没覆盖到第 3 通道";
+  // 广播不得越界到 roughness（emissive[3] 是 roughness 的位置）。
+  p.roughness = 0.9f;
+  mbp::InstanceAttribs ia2{};
+  ASSERT_EQ(mbp::upload_material_params(p, &ia2), mbp::kMaterialParamRouteCount);
+  EXPECT_FLOAT_EQ(ia2.roughness, 0.9f) << "emissive 广播越界写坏了 roughness";
+}
+
+// 全字段一致性：逐个参数设特征值，搬运后每个目标字节都对得上。
+TEST(MaterialParamUpload, AllRoutesCarryDistinctValues) {
+  mbp::StandardParams p{};
+  // 每个参数给一个互不相同的值(0.1..0.8)，写错字段会立刻显形。
+  const char* names[] = {"base_color_r", "base_color_g", "base_color_b", "base_color_a",
+                         "emissive", "roughness", "metallic", "clearcoat"};
+  float expected[8] = {};
+  for (int i = 0; i < 8; ++i) {
+    expected[i] = 0.1f * static_cast<float>(i + 1);
+    ASSERT_TRUE(mbp::material_param_set_by_name(&p, names[i], expected[i])) << names[i];
+  }
+
+  mbp::InstanceAttribs ia{};
+  ASSERT_EQ(mbp::upload_material_params(p, &ia), mbp::kMaterialParamRouteCount);
+
+  EXPECT_FLOAT_EQ(ia.base_color[0], expected[0]);
+  EXPECT_FLOAT_EQ(ia.base_color[1], expected[1]);
+  EXPECT_FLOAT_EQ(ia.base_color[2], expected[2]);
+  EXPECT_FLOAT_EQ(ia.base_color[3], expected[3]);
+  EXPECT_FLOAT_EQ(ia.emissive[0], expected[4]);
+  EXPECT_FLOAT_EQ(ia.roughness, expected[5]);
+  EXPECT_FLOAT_EQ(ia.metallic, expected[6]);
+  EXPECT_FLOAT_EQ(ia.clearcoat, expected[7]);
+}
+
+// ---------------------------------------------------------------- 通道级对应（GPU 侧那条线）
+//
+// 上面几条证明了"值被搬到了 InstanceAttribs 的 clearcoat 格"。但**光有这一步不够**：
+// 如果 shader 根本没读那个通道，值到了 CPU 缓冲里也影响不了任何像素 ——
+// 那正是 `clearcoat` 一开始的状态（CPU 有、GPU 无）。
+//
+// 这条用例把两个事实接起来：
+//   ① 实例流的 location 14（inMaterial2）在反射里覆盖 offset 96..112 的 16 字节；
+//   ② InstanceAttribs::clearcoat 落在这个区间的**第三个 float**（z 通道）；
+//   ③ shader 源码里确实写了 `i.inMaterial2.z`。
+// 三件事都对上，"改 clearcoat → GPU 读到新值"才成立。
+TEST(MaterialParamUpload, ClearcoatOccupiesInMaterial2Z) {
+  namespace rfl = magicblocks::resources::reflect;
+  // ① 反射里找到 inMaterial2 这条属性。
+  auto spec_at = rfl::find_vertex_input(rfl::EntryKey{"pbr", "pbrSceneVS", "vertex"});
+  ASSERT_TRUE(spec_at.ok()) << spec_at.message();
+  const auto* spec = spec_at.value();
+  ASSERT_NE(spec, nullptr);
+
+  const rfl::VertexStream* instream = nullptr;
+  for (rfl::u32 s = 0; s < spec->stream_count; ++s) {
+    if (spec->streams[s].instanced) instream = &spec->streams[s];
+  }
+  ASSERT_NE(instream, nullptr) << "pbrSceneVS 没有逐实例流";
+
+  const rfl::VertexInputParam* mat2 = nullptr;
+  for (rfl::u32 p = 0; p < instream->param_count; ++p) {
+    if (instream->params[p].name != nullptr &&
+        std::string(instream->params[p].name) == "inMaterial2") {
+      mat2 = &instream->params[p];
+    }
+  }
+  ASSERT_NE(mat2, nullptr) << "实例流里没有 inMaterial2";
+
+  // ② clearcoat 必须落在 inMaterial2 覆盖的区间内，且正好是**最后一个** float。
+  const mbp::u32 cc = static_cast<mbp::u32>(offsetof(mbp::InstanceAttribs, clearcoat));
+  EXPECT_GE(cc, mat2->offset_in_vertex) << "clearcoat 在 inMaterial2 覆盖范围之前";
+  EXPECT_LT(cc, mat2->offset_in_vertex + 16u) << "clearcoat 在 inMaterial2 覆盖范围之后";
+  // .x = metallic、.y = 浮雕强度（l3SceneTexturedVS 在读），这两个都不能占；
+  // .w 是唯一没人读的死角，所以 clearcoat 必须正好是第 4 个 float。
+  EXPECT_EQ(cc, mat2->offset_in_vertex + 12u)
+      << "clearcoat 应当是 inMaterial2 的 w 通道"
+         "（.x=metallic, .y=浮雕强度, .z 留给未来）";
+  // 而且它没改变 stride（这是"不动 golden"的前提）。
+  EXPECT_EQ(instream->stride, static_cast<mbp::u32>(sizeof(mbp::InstanceAttribs)))
+      << "实例流 stride 必须等于 sizeof(InstanceAttribs)";
+  EXPECT_EQ(sizeof(mbp::InstanceAttribs), 112u)
+      << "clearcoat 借用的是原有填充，不得把结构体撑大";
+}

@@ -212,23 +212,27 @@ res::PipelineDesc scene_pipeline_desc(std::uint32_t samples) {
 // 被积木挡住的棱如果消失，用户会以为"选中框没画全"。
 res::PipelineDesc overlay_pipeline_desc(std::uint32_t samples) {
   res::PipelineDesc d;
+  // 顶点布局来自 reflection + OverlayVertex 的字段台账（t52-D6），不再手抄
+  // location/format/offset/stride。对账失败 → 空布局 + 一行日志，后端据此拒建管线，
+  // 而不是用一份已经和 shader 漂移的手写布局静默画错。
   {
-    res::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::OverlayVertex);
-    vb.instanced = false;
-    d.vertexLayout.bindings.push_back(vb);
+    const auto binding = res::reflect::cpu_vertex_binding<mbp::OverlayVertex>(
+        "primitives::OverlayVertex", mbp::kOverlayVertexFields, 0);
+    auto bound = res::reflect::bind_cpu_vertex_stream(
+        res::reflect::EntryKey{"overlay", "overlay2dVS", "vertex"}, binding);
+    if (!bound.ok()) {
+      std::fprintf(stderr, "[MB] overlay 顶点布局对账失败: %s\n",
+                   bound.status().message.c_str());
+    } else {
+      res::VertexInputBinding vb;
+      vb.binding = bound.value().binding;
+      vb.stride = bound.value().stride;
+      vb.instanced = bound.value().instanced;
+      d.vertexLayout.bindings.push_back(vb);
+      d.vertexLayout.attributes = bound.value().attributes;
+      d.vertexLayout.reflected = true;
+    }
   }
-  auto attr = [&d](std::uint32_t loc, res::VertexFormat f, std::uint32_t off) {
-    res::VertexAttribute a;
-    a.location = loc;
-    a.binding = 0;
-    a.format = f;
-    a.offset = off;
-    d.vertexLayout.attributes.push_back(a);
-  };
-  attr(0, res::VertexFormat::Float2, 0);        // 像素坐标
-  attr(1, res::VertexFormat::UByte4Norm, 8);    // RGBA8
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;

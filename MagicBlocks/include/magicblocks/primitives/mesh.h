@@ -19,7 +19,9 @@
 
 #include "magicblocks/primitives/types.h"
 #include "magicblocks/resources/buffer.h"
+#include "magicblocks/resources/cpu_vertex_structs.h"
 #include "magicblocks/resources/pipeline.h"
+#include "magicblocks/resources/shader_reflection.h"
 
 namespace magicblocks::primitives {
 
@@ -27,25 +29,32 @@ using device::u32;
 using device::u64;
 using resources::IBuffer;
 using resources::VertexLayout;
+namespace reflect = resources::reflect;
 
 // 网格句柄 —— MeshId / kInvalidMeshId 定义在 types.h（合批排序键也要用，
 // 放在 types.h 才能让 batch.h 不必依赖 mesh.h，保持二者解耦）。
 
 // ---------------------------------------------------------------- 顶点格式
 //
-// 刻意**只有一种** L3 顶点格式，而不是让每个图元自定义：
-//   合批要求"同一次 draw 的所有实例共享同一条顶点流布局"，
-//   布局一多，排序键就得加一维，管线缓存也会炸。
-//   目前一种布局 + 实例属性，足够全部程序化图元。
+// 顶点布局的**两半**（t52-D3，用户裁定：顶点来自 slang 反射，顶点组装是 CPU 侧
+// 人为用 lambda 组装的，**没有固定 48B**）：
 //
-// 48 字节/顶点，三段 16B 对齐块：
-//   [0,16)  position float3(12) + _pad0(4)  → 可整块当 vec4 取
-//   [16,32) normal   float3(12) + _pad1(4)  → 同上
-//   [32,48) color ubyte4norm(4) + uv float2(8) + _pad2(4)
+//   ① shader 要什么 —— 反射作品，见 shaders/generated/magicblocks_shader_reflection.h
+//      里 l3SceneVS 的顶点流：location 0..3，格式 Float3/Float3/UByte4Norm/Float2，
+//      反射算出的存储偏移 0/16/32/36。
+//   ② CPU 怎么送 —— 人写，见下面的 kVertexFields：每个字段叫什么、offsetof 多少、
+//      自己占几字节、是不是归一化压缩。
 //
-// 为什么位置放寄存器低位：GPU 端最常见的读取是 position 与 normal，
-// 让它们各自落在 16B 边界上，驱动能让一次 128-bit load 取完一个属性。
-// 把 color 和 uv 挤在同一块是刻意的 —— 它们一般只在片段着色器用，对对齐不敏感。
+// 两半在 reflect::bind_cpu_vertex_stream() 里逐字段对账。**stride 不是常量**：
+// 它是 ② 自己算出来的（或显式写在 kVertexBinding 里），所以结构体长大一点
+// 小一点都合法，只要和 shader 那半对得上。
+//
+// 为什么结构体保留 _pad0/_pad1/_pad2：
+//   让 position/normal 各落在 16B 边界上（驱动一次 128-bit load 取完一个属性）。
+//   这是**性能取舍，不是契约** —— 去掉 padding 后 stride 变成 36，只要 shader
+//   那半（反射）跟着变，整套仍然成立。曾经这里有一条
+//   `static_assert(sizeof(Vertex) == 48)` 把取舍钉成了全局契约，t52-D3 已删：
+//   48 只是这一版的产物，它不是"顶点就该 48 字节"的理由。
 struct Vertex {
   float position[3] = {0.0f, 0.0f, 0.0f};
   float _pad0 = 0.0f;
@@ -55,14 +64,48 @@ struct Vertex {
   float uv[2] = {0.0f, 0.0f};
   float _pad2 = 0.0f;
 };
-static_assert(sizeof(Vertex) == 48, "Vertex 必须是 48 字节,合批与实例化 stride 依赖它");
 static_assert(alignof(Vertex) == 4, "Vertex 保持 4 字节对齐,避免 std::vector 过度对齐");
 
-// L3 标准顶点布局 —— 必须与 shader_library 里 kStandardPbr 的管线一致。
+// primitives::Vertex 的字段台账（②）。
 //
-// location 分配（0..3 是 l3SceneVS 顶点流的反射产物，不是 L1 规则；
-// L1 只要求 location 不重复，跨流允许跳号 —— 实例流就在 8..14）：
-//   0 = position(float3)  1 = normal(float3)  2 = color(ubyte4norm)  3 = uv(float2)
+// 名字列**只用于对账与报错**：它必须与反射里该 location 的输入名一致，这样
+// "字段序 ↔ location 序"多了一道独立校验。运行期顶点喂数据**不看名字**
+// （见 pipeline.h VertexAttribute::name 的禁令），所以 -obfuscate 编译形态下
+// 名字没了也不影响渲染 —— 只影响构建期对账能不能做，而构建期不 obfuscate。
+//
+// ★ 关于 color 为什么用普通 MB_VERTEX_FIELD 而不是 NORMALIZED 版本：
+//
+//   归一化压缩（shader 语义上 float4、CPU 存 RGBA8）这件事**已经在构建期
+//   落进反射产物了**：mb_shader_tool 拿 CPU 结构体的真实字段宽度对账之后，
+//   生成头里 inColor 那一行是 `{"inColor", 2, 37, 32, 4, 0}` —— format=37
+//   (R8G8B8A8_UNORM)、size=4。也就是说"这条属性实际是 4 字节"已经是一条
+//   反射事实，不再是需要运行期再声明一次的猜测。
+//
+//   所以这里声明 4B 就与反射**逐字节相等**，normalized 标记反而会多余
+//   （bind_cpu_vertex_stream 会明确拒绝"标了 normalized 但两边宽度一致"的自相
+//   矛盾声明）。normalized 仍然有用 —— 但只留给"反射说 16B、CPU 存 4B"那种
+//   生成期没能压缩的形态；本项目当前的反射产物里一条都没有。
+inline constexpr reflect::CpuVertexField kVertexFields[] = {
+    MB_VERTEX_FIELD("inPosition", Vertex, position),
+    MB_VERTEX_FIELD("inNormal", Vertex, normal),
+    MB_VERTEX_FIELD("inColor", Vertex, color),
+    MB_VERTEX_FIELD("inUv", Vertex, uv),
+};
+inline constexpr u32 kVertexFieldCount = MB_VERTEX_FIELD_COUNT(kVertexFields);
+
+// 每顶点字节数 —— 由字段台账自己算，不再是一个手抄的常量。
+//
+// 用 sizeof 而不是 Σ(字段)：padding 也是顶点的一部分（漏掉它 stride 会偏小，
+// GPU 从第二个顶点起每个字段都读在错位的字节上，而 Vulkan 一声不响）。
+inline constexpr u32 kVertexStride = static_cast<u32>(sizeof(Vertex));
+
+// L3 标准顶点布局 —— 由 reflection + kVertexFields 对账得出，**不是手抄**。
+//
+// 历史：这个函数曾经把 location/format/offset/stride 全部手写一遍，于是它和
+// 反射、和结构体声明是三份互相独立的真相（t52-D6）。现在它只是
+// `reflect::bind_cpu_vertex_streams({"scene","l3SceneVS","vertex"}, …)` 的
+// 便捷封装 —— 反射说几个 location 就是几个，字段偏移取 offsetof，对不上就
+// 返回空布局（调用方据此大声失败，而不是静默用一份错的布局建管线）。
 //
 // binding 1 留给 **实例属性**（step rate = instance），
 // 它的 stride 就是 InstanceAttribs（见 batch.h），由渲染器绑定，不在 mesh 里。

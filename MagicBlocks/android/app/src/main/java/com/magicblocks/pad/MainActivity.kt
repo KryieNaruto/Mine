@@ -492,9 +492,26 @@ class MainActivity : ComponentActivity() {
     /**
      * 改材质参数。
      *
-     * commit=false（拖动中）**只**更新本地状态：滑条跟手，不产生 JNI 调用。
-     * commit=true（松手）才交给引擎，并把引擎回读值写回来 —— 引擎可能拒绝
-     * 越界值，那时 UI 必须显示引擎里的真值而不是用户拖到的位置。
+     * 【t52-D7：拖动过程中就必须实时生效】
+     *
+     * 改之前这里是 `if (!commit) return` —— 拖动中只更新本地状态，一次 JNI 都不调，
+     * 只有松手那一帧画面才变。用户的原话是"拖动的时候没有实时变化"：
+     * 滑条在动、三维画面纹丝不动，松手才"啪"地跳到位。这不是省性能，是坏手感。
+     *
+     * 现在的分工：
+     *   · 拖动中（commit=false）：**照样调进引擎**，让画面随手跟；
+     *   · 松手（commit=true）：再调一次同一个值，并把引擎回读值写回来。
+     *
+     * 为什么松手还要再调一次（值明明一样）：`set_material_param` 是**校验闸门**，
+     * 越界会被拒绝。拖动中我们不希望越界中断手势，所以拖动中传的是
+     * `coerceIn` 之后的值；松手那次要把"引擎真正接受的值"读回来。
+     * 这一步同时兜住"拖动过程中某次被拒"的情况 —— 松手后 UI 一定显示真值。
+     *
+     * 为什么不是"拖动中节流到 N 毫秒一次"：
+     *   引擎侧这条路径是 `set_material_param` → 置脏 → 下一帧整块重传实例缓冲，
+     *   本身就是"下一帧生效"，天然不会比帧率更密。Compose 的 onValueChange
+     *   也是按帧派发的。再加一层节流只会让画面比手指晚一帧以上，而那正是
+     *   "拖了没反应"的主观来源。真出现性能问题再按实测加，不凭想象加。
      */
     private fun onMaterialParamChange(
         surfaceView: EngineSurfaceView,
@@ -505,27 +522,44 @@ class MainActivity : ComponentActivity() {
         val next = materialParams.copyOf()
         if (param in next.indices) next[param] = value
         materialParams = next
-        if (!commit) return
 
-        if (!surfaceView.applyMaterialParam(param, value)) {
+        // ★ 拖动中也进引擎（D7 的修复点）。
+        val applied = surfaceView.applyMaterialParam(param, value)
+        if (!applied) {
             materialError = "参数 $param = $value 被拒绝（超出 [0,1]）"
             // 回读真值：滑条要弹回引擎里的实际值，而不是停在非法位置。
             materialParams = surfaceView.materialParams()
-        } else {
+        } else if (commit) {
+            // 只在本手势结束时清错误，免得拖动中一次越界把提示闪一下又消失。
             materialError = null
+            // 松手时以引擎回读为准（引擎可能钳过值）。
+            materialParams = surfaceView.materialParams()
         }
+        // 拖动中也要刷新 UI：数值标签与滑条位置必须跟着手指动，
+        // 否则滑条自己都不动，"拖了没反应"会从画面转移到控件上。
         viewRevision++
     }
 
+    /**
+     * 环境光强度 / 曝光：与材质参数同一条 D7 修复。
+     *
+     * 改之前是 `if (commit) apply...` —— 拖动中不调引擎，松手才生效，
+     * 于是"拖环境光看不到亮度变化"。这两个参数本来就是"看着调"的，
+     * 拖动中不跟手等于没有。
+     *
+     * 保留 commit 参数的唯一用途是：松手时顺手做一次回读对齐（引擎可能钳过值）。
+     */
     private fun onEnvIntensityChange(surfaceView: EngineSurfaceView, v: Float, commit: Boolean) {
         envIntensity = v.coerceIn(0f, 4f)
-        if (commit) surfaceView.applyEnvIntensity(envIntensity)
+        surfaceView.applyEnvIntensity(envIntensity)
+        if (commit) envIntensity = surfaceView.currentEnvIntensity()
         viewRevision++
     }
 
     private fun onExposureChange(surfaceView: EngineSurfaceView, v: Float, commit: Boolean) {
         exposure = v.coerceIn(0.1f, 8f)
-        if (commit) surfaceView.applyExposure(exposure)
+        surfaceView.applyExposure(exposure)
+        if (commit) exposure = surfaceView.currentExposure()
         viewRevision++
     }
 
@@ -1600,8 +1634,12 @@ private fun ParamSlider(
     )
     Slider(
         value = value.coerceIn(range.start, range.endInclusive),
-        // 拖动中传 false（只更新本地状态），松手传 true（真正交给引擎）。
+        // 【t52-D7】拖动中也必须真的交给引擎 —— 改之前这里传 false，调用方直接
+        // return，于是"拖滑条时三维画面一动不动，松手才跳一下"。
+        // 现在拖动中就已经在改引擎里的值，松手只是再确认一次 + 回读对齐。
         onValueChange = { onValueChange(it, false) },
+        // 松手时用**当前值**而不是 lambda 捕获的旧 `value`：Compose 的 capture
+        // 可能是上一帧的快照，用它会在松手瞬间把滑条"退回"一点点。
         onValueChangeFinished = { onValueChange(value, true) },
         valueRange = range,
         enabled = enabled,

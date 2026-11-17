@@ -43,6 +43,10 @@ struct pbrSceneVSMBVertexOutput {
     [[vk::location(7)]] float3 vTangent;
     [[vk::location(8)]] float3 vBitangent;
     [[vk::location(9)]] nointerpolation float4 vBaseColor;
+    // t52-D2：清漆层强度。**新增一条 varying 而不是复用现有 location**：
+    // location 4/5 已经是 roughness/metallic 的 nointerpolation 标量，
+    // 语义完全不同，塞进去会让"谁是谁"重新变成猜的。
+    [[vk::location(10)]] nointerpolation float vClearcoat;
 };
 
 struct pbrSceneVSPushConstants {
@@ -94,6 +98,21 @@ pbrSceneVSMBVertexOutput pbrSceneVS(pbrSceneVSMBVertexStream v, pbrSceneVSMBInst
     output.vRoughness = i.inMaterial.w;
     output.vMetallic = i.inMaterial2.x;
     output.vEmissive = i.inMaterial.xyz;
+    // t52-D2：inMaterial2.w 是材质参数表里的 clearcoat（"清漆层"）。
+    //
+    // 为什么是 .w 而不是随手挑一个：
+    //   · .x 是 metallic（scene.slang 与 pbr.slang 都在读）；
+    //   · .y 是 l3SceneTexturedVS 的浮雕强度（`i.inMaterial2.y`）。
+    //     CPU 侧现在没有任何地方填它（_pad 无人写），所以它恒为 0；
+    //     一旦把 clearcoat 放进去，浮雕会**突然开始生效**，那条管线的像素
+    //     就会变 —— 那是把一个"新增参数"偷偷变成"改了一条既有渲染路径"。
+    //   · .z 在 scene.slang 的实例流尾部未被读，但它在 CPU 结构体里
+    //     对应 _pad[0]，与 .y 同理，占用它等于给未来的浮雕留隐患。
+    //   · .w 是 CPU 侧 `_pad[2]` 的最后一个 float，四条 location 里唯一
+    //     既没人读、也不在任何"未来要用"注释里提到的位置。
+    //
+    // 于是 clearcoat 借用真正的死角，stride 保持 112，既有 golden 一个字节都不动。
+    output.vClearcoat = i.inMaterial2.w;
     output.position = mul(world, pbrSceneVSpc.view_proj);
     return output;
 }
@@ -109,6 +128,7 @@ struct pbrSceneFSMBFragmentInput {
     [[vk::location(7)]] float3 vTangent;
     [[vk::location(8)]] float3 vBitangent;
     [[vk::location(9)]] nointerpolation float4 vBaseColor;
+    [[vk::location(10)]] nointerpolation float vClearcoat;
 };
 
 struct pbrSceneFSMBFragmentOutput {
@@ -217,6 +237,31 @@ pbrSceneFSMBFragmentOutput pbrSceneFS(pbrSceneFSMBFragmentInput input) {
     float3 ambient = max(pbrSceneFSpc.lighting.x, 0.0) * (env_diffuse(n) * diffuse_color + env_specular(n, v, roughness, f0));
     float3 emissive = input.vEmissive;
     float3 color = direct + ambient + emissive;
+
+    // ---- t52-D2：清漆层（clearcoat）参与着色 ----
+    //
+    // 这是「材质参数由反射 + CPU 侧人为绑定提供」这条链在 **GPU 侧**的落点。
+    // 它必须真的影响输出像素，否则 `clearcoat` 只是一行 CPU 内存里的元数据，
+    // 「加一个参数只动表」这句话就成了假的。
+    //
+    // 物理上清漆层 = 一层低粗糙度的透明介质覆盖在基底上，效果是：
+    //   · 掠射角方向反射变强（菲涅尔，这里用 (1-N·V)^3 近似）；
+    //   · 掠射角的镜面高光更锐（用固定小粗糙度额外算一次 GGX）。
+    // 强度由 clearcoat 线性控制；**clearcoat=0 时严格不改变任何像素**
+    // （保证既有 golden 与"不开清漆"的材质一个字节都不变）。
+    float clearcoat = clamp(input.vClearcoat, 0.0, 1.0);
+    if (clearcoat > 0.0) {
+        float ndotv_cc = max(dot(n, v), 0.0);
+        float grazing = pow(1.0 - ndotv_cc, 3.0);
+        float cc_rough = 0.08;
+        float cc_d = distribution_ggx(n, h, cc_rough);
+        float cc_g = geometry_smith(n, v, l, cc_rough);
+        float cc_spec = (cc_d * cc_g * 0.25) / max(4.0 * ndotv * ndotl, 1e-5);
+        float3 coat = float3(cc_spec * ndotl * max(pbrSceneFSpc.lighting.y, 0.0))
+                    + float3(grazing) * max(pbrSceneFSpc.lighting.x, 0.0);
+        color += coat * clearcoat;
+    }
+
     color *= pbrSceneFSpc.misc.w;
     color = clamp(color, float3(0.0), float3(64.0));
     output.outColor = float4(color * input.vColor.a, input.vColor.a);

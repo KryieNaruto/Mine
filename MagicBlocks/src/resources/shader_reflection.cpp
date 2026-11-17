@@ -563,6 +563,9 @@ device::Result<VertexLayout> make_vertex_layout(const VertexInputSpec& spec) {
   // 构造完立刻自检：把"布局形状不对"挡在构造点，而不是几层之外的建管线里。
   const Status s = validate_vertex_layout_shape(layout, "reflect::make_vertex_layout");
   if (!s.ok()) return s;
+  // 来源标记：这份布局的每一个 location/format/offset 都来自反射产物。
+  // 后端据此区分"反射出来的"与"人拍脑袋 push_back 的"（见 VertexLayout::reflected）。
+  layout.reflected = true;
   return layout;
 }
 
@@ -571,6 +574,516 @@ device::Result<VertexLayout> make_vertex_layout(const EntryKey& key) {
   if (!spec.ok()) return spec.status();
   return make_vertex_layout(*spec.value());
 }
+
+
+// ---------------------------------------------------------------- CPU 侧人为绑定
+//
+// 设计理由全写在 shader_reflection.h 的「CPU 侧人为绑定（t52-D3）」小节里。
+// 这里只强调一件事：**本小节不生产任何默认值**。反射回答"这条流要几个 location、
+// 每个多宽、是不是逐实例"，人回答"这些 location 在 CPU 内存里长什么样"，
+// 两边对不上就是 Invalid —— 没有"取第一个候选"、没有"缺字段就补 0"、
+// 没有"stride 猜 sizeof(某个结构体)"。
+
+namespace {
+
+// 某条流的反射属性，按 location 升序（= 该流内部的字节顺序）。
+//
+// 为什么按 location 排而不是按声明序：反射里 params 的顺序是 slangc 的产出顺序，
+// 而"第 i 个字段对应第 i 个 location"是本契约的对齐口径。用 location 排序把两者
+// 钉死，顺带把"跨流 location 有空洞"这件事自动消解（空洞属于别的流，不参与本条
+// 流的排序）。
+device::Result<std::vector<const VertexInputParam*>> bound_params_of_stream(
+    const VertexInputSpec& spec, const VertexStream& stream, const std::string& where) {
+  std::vector<const VertexInputParam*> bound;
+  for (u32 p = 0; p < stream.param_count; ++p) {
+    const VertexInputParam& pr = stream.params[p];
+    if (looks_like_system_value(pr.name) && param_is_bound(pr)) {
+      return Status::Invalid(where + ": 参数 " + std::string(pr.name == nullptr ? "<unnamed>" : pr.name) +
+                             " 是系统值却带了绑定 —— 系统值不是顶点属性，会让 stride 凭空变长");
+    }
+    if (!param_is_bound(pr)) continue;
+    if (pr.binding != stream.binding) {
+      return Status::Invalid(where + ": 参数 " + std::string(pr.name == nullptr ? "<unnamed>" : pr.name) +
+                             " 声明属于绑定 " + num(pr.binding) + "，却排在绑定 " +
+                             num(stream.binding) + " 的流里");
+    }
+    bound.push_back(&pr);
+  }
+  std::sort(bound.begin(), bound.end(),
+            [](const VertexInputParam* a, const VertexInputParam* b) {
+              return a->location < b->location;
+            });
+  const Status uniq =
+      check_locations_unique_within_stream(bound, describe_key(spec.key).c_str(), "cpu-binding");
+  if (!uniq.ok()) return uniq;
+  return bound;
+}
+
+}  // namespace
+
+device::Result<BoundVertexStream> bind_cpu_vertex_stream(const VertexInputSpec& spec,
+                                                         const CpuVertexBinding& cpu) {
+  const std::string entry = describe_key(spec.key);
+  const std::string cpu_name = cpu.cpu_struct == nullptr ? std::string("<null>") : std::string(cpu.cpu_struct);
+  const std::string where = "reflect::bind_cpu_vertex_stream(" + entry + " ← " + cpu_name + ")";
+  auto fail = [&](const std::string& why) { return Status::Invalid(where + ": " + why); };
+
+  // ---- 0. 语义键必须给出。空键无法认领，也无法进生成头的 cpu_struct 列。
+  if (cpu_name.empty() || cpu_name == "<null>") {
+    return fail("cpu_struct 为空 —— CPU 侧绑定必须自报是哪个 C++ 结构体/字节块，"
+                "空键无法与生成头的 cpu_struct 列对账");
+  }
+
+  // ---- 1. 认领是哪条流。
+  //
+  // binding >= 0：显式指定，必须存在（同一入口有多条逐顶点流时才需要）。
+  // binding <  0：由反射决定 —— 但只在**恰好一条**流时才无歧义。两条以上就让
+  // 调用方把 binding 写下来：这里猜错一次（认领成实例流）的表现是"每顶点数据
+  // 按每实例步长读"，画面错而 Vulkan 一声不响。
+  const VertexStream* stream = nullptr;
+  if (cpu.binding >= 0) {
+    for (u32 s = 0; s < spec.stream_count; ++s) {
+      if (spec.streams[s].binding == static_cast<u32>(cpu.binding)) {
+        stream = &spec.streams[s];
+        break;
+      }
+    }
+    if (stream == nullptr) {
+      std::string have;
+      for (u32 s = 0; s < spec.stream_count; ++s) {
+        if (!have.empty()) have += ", ";
+        have += num(spec.streams[s].binding);
+      }
+      return fail("显式要求绑定 " + num(static_cast<u32>(cpu.binding)) + "，但该入口只有绑定 [" +
+                  (have.empty() ? std::string("<无顶点流>") : have) + "]");
+    }
+  } else {
+    if (spec.stream_count == 0) {
+      return fail("该入口零顶点流（几何由 vertexIndex 程序化生成），没有可绑定的流 —— "
+                  "给零流入口登记 CPU 顶点结构体一定是搞错了入口");
+    }
+    if (spec.stream_count > 1) {
+      std::string have;
+      for (u32 s = 0; s < spec.stream_count; ++s) {
+        if (!have.empty()) have += ", ";
+        have += "绑定 " + num(spec.streams[s].binding) + (spec.streams[s].instanced ? "(逐实例)" : "(逐顶点)") +
+                " ← " + std::string(spec.streams[s].cpu_struct == nullptr ? "?" : spec.streams[s].cpu_struct);
+      }
+      return fail("该入口有 " + num(spec.stream_count) +
+                  " 条顶点流，binding=-1（由反射决定）在此处有歧义，必须显式写 binding。候选：" + have);
+    }
+    stream = &spec.streams[0];
+  }
+
+  // ---- 2. 收齐这条流的反射属性（按 location 升序）。
+  auto bound_res = bound_params_of_stream(spec, *stream, where);
+  if (!bound_res.ok()) return bound_res.status();
+  const std::vector<const VertexInputParam*>& bound = bound_res.value();
+
+  const std::string stream_where = where + " 绑定 " + num(stream->binding);
+  if (bound.empty()) {
+    return fail("绑定 " + num(stream->binding) +
+                " 在反射里没有任何带绑定的属性 —— 一条空流不该有 CPU 结构体喂它");
+  }
+  if (cpu.fields == nullptr) {
+    return fail("fields 为空指针，但" + stream_where + " 反射出 " + num(static_cast<u32>(bound.size())) +
+                " 个属性");
+  }
+  if (cpu.field_count != bound.size()) {
+    return fail("反射出 " + num(static_cast<u32>(bound.size())) + " 个属性，CPU 侧声明了 " +
+                num(cpu.field_count) +
+                " 个字段 —— 数量不一致意味着必有字段错位（多一个 = shader 不知道的洞，"
+                "少一个 = 读到邻居顶点的字节；两种都零报错）");
+  }
+
+  // ---- 3. 逐字段对账：名序、宽度、标量种类、显式归一化压缩。
+  BoundVertexStream out;
+  out.binding = stream->binding;
+  out.instanced = stream->instanced;  // 由反射给出，调用方无权改
+  out.cpu_struct = cpu.cpu_struct;
+  out.fields = cpu.fields;
+  out.field_count = cpu.field_count;
+  out.attributes.reserve(bound.size());
+
+  u32 covered = 0;  // 字段覆盖到的最高字节位置
+  for (u32 i = 0; i < cpu.field_count; ++i) {
+    const VertexInputParam& pr = *bound[i];
+    const CpuVertexField& f = cpu.fields[i];
+    const std::string rname = pr.name == nullptr ? std::string("<unnamed>") : std::string(pr.name);
+    const std::string fname =
+        f.name == nullptr || f.name[0] == '\0' ? std::string("<unnamed>") : std::string(f.name);
+    const std::string at = stream_where + " 第 " + num(i) + " 个字段（location " + num(pr.location) + "）";
+
+    if (f.name == nullptr || f.name[0] == '\0') {
+      return fail(at + ": CPU 字段名为空 —— 名字序列是本契约的对齐口径，无名无法对账");
+    }
+    if (fname != rname) {
+      return fail(at + ": CPU 写的是 '" + fname + "'，反射给的是 '" + rname +
+                  "' —— 名字序列必须与 location 升序一致（这是最强的错位信号，"
+                  "历史上 36/48 字节事故就是靠它与 offset 一起抓到的）");
+    }
+
+    auto fmt = to_vertex_format(pr.vk_format);
+    if (!fmt.ok()) return fail(at + " '" + rname + "': " + fmt.status().message);
+    auto kind = to_scalar_kind(pr.vk_format);
+    if (!kind.ok()) return fail(at + " '" + rname + "': " + kind.status().message);
+
+    const u32 reflected_width = pr.size_bytes;
+    if (vertex_format_size(fmt.value()) != reflected_width) {
+      return fail(at + " '" + rname + "': 反射的 format 宽度 " + num(vertex_format_size(fmt.value())) +
+                  " 与烘焙的 size_bytes " + num(reflected_width) + " 不一致（表被改坏了？）");
+    }
+
+    if (f.width == 0) {
+      return fail(at + " '" + fname + "': CPU 侧宽度为 0 —— 宽度必须逐字段写清（offsetof 差值或 sizeof），"
+                  "不许由名字或类型推断");
+    }
+
+    if (f.width != reflected_width) {
+      // 唯一允许的"宽度不等"：CPU 侧显式声明了归一化压缩。
+      //   shader float4(16B) ← CPU RGBA8(4B)，归一化后语义等价；
+      //   shader uint(4B)    ← 不可能被压缩成更小，所以 normalized 不能当万能钥匙。
+      if (!f.normalized) {
+        return fail(at + " '" + fname + "': shader 这一位占 " + num(reflected_width) + "B（" +
+                    num(pr.vk_format) + "），CPU 侧声明 " + num(f.width) +
+                    "B —— 宽度不同会把后续字段整体错位。若确实是归一化压缩（例如 float4 ← RGBA8），"
+                    "必须在该字段上显式写 normalized=true；本函数不按名字/类型自动推断");
+      }
+      if (f.width >= reflected_width) {
+        return fail(at + " '" + fname + "': 声明了 normalized=true 但 CPU 宽度 " + num(f.width) +
+                    " >= shader 宽度 " + num(reflected_width) +
+                    " —— 归一化压缩的定义是「CPU 存得更小」，这个声明自相矛盾");
+      }
+      // 压缩存储只能是整型（unorm/snorm 从整型扩到浮点）。shader 侧若已经是
+      // 小整数（uint 索引），把它"归一化"成浮点会让值域彻底变样。
+      if (kind.value() != ScalarKind::Float) {
+        return fail(at + " '" + fname + "': normalized=true 只能用于 shader 侧声明为浮点属性的"
+                    "归一化采样；本属性标量种类是 " + num(static_cast<u32>(kind.value())) +
+                    "（不是 Float），压缩后值域会变样");
+      }
+    } else if (f.normalized) {
+      return fail(at + " '" + fname + "': 声明了 normalized=true，但宽度与 shader 一致（" +
+                  num(f.width) + "B）—— 这不是压缩，标记本身错了");
+    }
+
+    out.attributes.push_back(VertexAttribute{fname.c_str(), pr.location, stream->binding, fmt.value(),
+                                             f.offset});
+    const u32 end = f.offset + f.width;
+    if (end > covered) covered = end;
+  }
+
+  // ---- 4. 字段之间不许重叠、首字段必须落在 0。
+  //
+  // 允许"字段 × 填充"的对齐洞（C++ 结构体天然有），但**不允许两字段共用同一段
+  // 字节**：那说明 offsetof 写错了，而 shader 会读到混合数据。
+  for (u32 i = 0; i < cpu.field_count; ++i) {
+    const CpuVertexField& a = cpu.fields[i];
+    for (u32 j = i + 1; j < cpu.field_count; ++j) {
+      const CpuVertexField& b = cpu.fields[j];
+      const u32 ae = a.offset + a.width;
+      const u32 be = b.offset + b.width;
+      if (a.offset < be && b.offset < ae) {
+        return fail(stream_where + ": 字段 '" + std::string(a.name) + "' [" + num(a.offset) + "," + num(ae) +
+                    ") 与 '" + std::string(b.name) + "' [" + num(b.offset) + "," + num(be) +
+                    ") 重叠 —— 两个 location 共用字节，offsetof 写错了");
+      }
+    }
+  }
+  {
+    const CpuVertexField* first = nullptr;
+    for (u32 i = 0; i < cpu.field_count; ++i) {
+      if (first == nullptr || cpu.fields[i].offset < first->offset) first = &cpu.fields[i];
+    }
+    if (first != nullptr && first->offset != 0) {
+      return fail(stream_where + ": 最低偏移字段 '" + std::string(first->name) + "' 落在 " +
+                  num(first->offset) + "，不是 0 —— 流的第一字节没有 shader 在读，"
+                  "说明 CPU 结构体头部多了字段（或 offsetof 基准不是结构体首地址）");
+    }
+  }
+
+  // ---- 5. stride。
+  //
+  // stride=0 → 由字段自己算（最小可行步长）。给了就必须 >= 字段覆盖范围：
+  // "送得比读得短"正是 8..14 事故（24B 步长喂 32B 数据）的形态。
+  if (cpu.stride == 0) {
+    out.stride = covered;
+    out.padding_bytes = 0;
+  } else {
+    if (cpu.stride < covered) {
+      return fail(stream_where + ": CPU 声明 stride = " + num(cpu.stride) + "，但字段覆盖到第 " +
+                  num(covered) + " 字节 —— 送得比 shader 读得短，从第二个元素起全错位");
+    }
+    out.stride = cpu.stride;
+    out.padding_bytes = cpu.stride - covered;
+  }
+
+  // ---- 6. 反射自己算出的 stride 必须落在 [covered, out.stride]。
+  //
+  // 反射的 stride = Σ 各属性 size_bytes（紧凑累加，见 mb_shader_tool）。CPU 侧
+  // 可以有对齐填充（所以允许 out.stride > 反射 stride），但**不允许比反射还短**
+  // —— 那意味着有两个 shader 属性挤在同一段字节里，是反射表被改坏的信号。
+  if (stream->stride < covered) {
+    return fail(stream_where + ": 反射给出的 stride " + num(stream->stride) + " 小于 CPU 字段覆盖范围 " +
+                num(covered) + "（烘焙产物异常？）");
+  }
+  if (out.stride < stream->stride) {
+    return fail(stream_where + ": CPU 步长 " + num(out.stride) + " 小于反射步长 " + num(stream->stride) +
+                " —— CPU 每个元素都要能把 shader 要的 " + num(stream->stride) +
+                " 字节喂完，短了就必然读到邻居元素");
+  }
+
+  // ---- 7. 摊平结果本身也要过形状校验（stride>0、不越界、location 不重复）。
+  VertexLayout shape;
+  VertexInputBinding vb;
+  vb.binding = out.binding;
+  vb.stride = out.stride;
+  vb.instanced = out.instanced;
+  shape.bindings.push_back(vb);
+  shape.attributes = out.attributes;
+  const Status shape_status = validate_vertex_layout_shape(shape, "reflect::bind_cpu_vertex_stream");
+  if (!shape_status.ok()) return shape_status;
+  return out;
+}
+
+device::Result<BoundVertexStream> bind_cpu_vertex_stream(const EntryKey& key,
+                                                         const CpuVertexBinding& cpu) {
+  auto spec = find_vertex_input(key);
+  if (!spec.ok()) return spec.status();
+  return bind_cpu_vertex_stream(*spec.value(), cpu);
+}
+
+device::Result<VertexLayout> bind_cpu_vertex_streams(const VertexInputSpec& spec,
+                                                     const CpuVertexBinding* bindings,
+                                                     u32 binding_count,
+                                                     std::vector<BoundVertexStream>* out_streams) {
+  const std::string entry = describe_key(spec.key);
+  const std::string where = "reflect::bind_cpu_vertex_streams(" + entry + ")";
+  auto fail = [&](const std::string& why) { return Status::Invalid(where + ": " + why); };
+
+  if (out_streams != nullptr) out_streams->clear();
+
+  // 零流入口 + 零绑定 = 唯一合法的空契约（几何按 vertexIndex 生成）。
+  if (spec.stream_count == 0) {
+    if (binding_count != 0) {
+      return fail("该入口零顶点流，却给了 " + num(binding_count) +
+                  " 份 CPU 绑定 —— 多出来的绑定说明调用方认错了入口");
+    }
+    return VertexLayout{};
+  }
+  if (bindings == nullptr || binding_count == 0) {
+    return fail("该入口有 " + num(spec.stream_count) +
+                " 条顶点流，却一份 CPU 绑定都没给 —— 布局里少一条流等于"
+                "「shader 在用、layout 里没有」，驱动只会报缺 location，不会说清是流没绑");
+  }
+
+  // 每条流认领一份绑定，认领不到的绑定 / 被认领两次的流 / 没被认领的流都是错。
+  std::vector<BoundVertexStream> streams;
+  streams.reserve(spec.stream_count);
+  std::vector<bool> claimed(spec.stream_count, false);
+
+  // 认领口径（确定性的，不依赖流声明顺序）：
+  //   ① binding >= 0 的绑定只认领同号那条流；同一条流被认领两次 / 认领到不存在的
+  //      流 → Invalid。
+  //   ② 剩余的流按 binding 升序，依次吃掉 binding<0 的绑定（按它们在数组里的
+  //      出现顺序）；数量对不上 → Invalid。
+  // 为什么②要"数量必须相等"而不是"能配几个算几个"：逐顶点流与逐实例流的形状
+  // 不同，绑错一次的表现是"每顶点数据按每实例步长读"，零报错全错位。
+  std::vector<const CpuVertexBinding*> per_stream(spec.stream_count, nullptr);
+  bool any_problem = false;
+  std::string problem;
+
+  for (u32 i = 0; i < binding_count; ++i) {
+    if (bindings[i].binding < 0) continue;
+    const u32 b = static_cast<u32>(bindings[i].binding);
+    bool matched = false;
+    for (u32 s = 0; s < spec.stream_count; ++s) {
+      if (spec.streams[s].binding != b) continue;
+      matched = true;
+      if (per_stream[s] != nullptr) {
+        any_problem = true;
+        problem = "绑定 " + num(b) + " 被两份 CPU 绑定同时认领（cpu_struct=" +
+                  std::string(per_stream[s]->cpu_struct) + " 与 " + std::string(bindings[i].cpu_struct) +
+                  "）—— 一份流只能有一份 CPU 形状";
+      } else {
+        per_stream[s] = &bindings[i];
+      }
+    }
+    if (!matched) {
+      any_problem = true;
+      problem = "给了一份 binding=" + num(b) + " 的 CPU 绑定，但该入口没有绑定 " + num(b) + " 的顶点流";
+    }
+  }
+  if (any_problem) return fail(problem);
+
+  // 剩余流（按 binding 升序）依次吃掉 binding<0 的绑定（按出现顺序）。
+  std::vector<u32> remaining;
+  for (u32 s = 0; s < spec.stream_count; ++s) {
+    if (per_stream[s] == nullptr) remaining.push_back(s);
+  }
+  std::sort(remaining.begin(), remaining.end(),
+            [&](u32 a, u32 b) { return spec.streams[a].binding < spec.streams[b].binding; });
+  std::vector<u32> implicit;
+  for (u32 i = 0; i < binding_count; ++i) {
+    if (bindings[i].binding < 0) implicit.push_back(i);
+  }
+
+  if (implicit.size() != remaining.size()) {
+    std::string unbound;
+    for (u32 s : remaining) {
+      if (!unbound.empty()) unbound += ", ";
+      unbound += num(spec.streams[s].binding);
+    }
+    return fail("该入口有 " + num(spec.stream_count) + " 条流、其中 " +
+                num(static_cast<u32>(remaining.size())) + " 条（绑定 " + (unbound.empty() ? "-" : unbound) +
+                "）没有显式 binding 的 CPU 绑定，而 binding=-1 的绑定有 " +
+                num(static_cast<u32>(implicit.size())) +
+                " 份 —— 数量对不上就无法一一对应。逐顶点流与逐实例流的形状不同，"
+                "绑错一次就是把每顶点数据按每实例步长读，必须显式写明");
+  }
+  for (std::size_t k = 0; k < remaining.size(); ++k) {
+    per_stream[remaining[k]] = &bindings[implicit[k]];
+  }
+
+  // 逐流对账。
+  for (u32 s = 0; s < spec.stream_count; ++s) {
+    if (per_stream[s] == nullptr) {
+      return fail("绑定 " + num(spec.streams[s].binding) + " 的流没有 CPU 形状（内部逻辑异常）");
+    }
+    auto one = bind_cpu_vertex_stream(spec, *per_stream[s]);
+    if (!one.ok()) return one.status();
+    streams.push_back(one.value());
+  }
+
+  VertexLayout layout;
+  layout.bindings.reserve(streams.size());
+  for (const BoundVertexStream& bs : streams) {
+    VertexInputBinding vb;
+    vb.binding = bs.binding;
+    vb.stride = bs.stride;
+    vb.instanced = bs.instanced;
+    layout.bindings.push_back(vb);
+    for (const VertexAttribute& a : bs.attributes) layout.attributes.push_back(a);
+  }
+
+  // 跨流形状校验（location 全局唯一、offset+宽度不越 stride）。
+  const Status shape = validate_vertex_layout_shape(layout, "reflect::bind_cpu_vertex_streams");
+  if (!shape.ok()) return shape;
+  // 来源标记：反射 + 人为 CPU 声明对账得出的布局（不是纯反射，也绝不是手写）。
+  layout.reflected = true;
+  if (out_streams != nullptr) *out_streams = streams;
+  return layout;
+}
+
+device::Result<VertexLayout> bind_cpu_vertex_streams(const EntryKey& key,
+                                                     const CpuVertexBinding* bindings,
+                                                     u32 binding_count,
+                                                     std::vector<BoundVertexStream>* out_streams) {
+  auto spec = find_vertex_input(key);
+  if (!spec.ok()) return spec.status();
+  return bind_cpu_vertex_streams(*spec.value(), bindings, binding_count, out_streams);
+}
+
+// ---------------------------------------------------------------- 入口绑定表
+//
+// 为什么是进程级静态表而不是参数：同一个 C++ 结构体（primitives::Vertex）在
+// l3SceneVS / pbrSceneVS / cubeVS 三个入口的形状必须一致，而这三条管线分别由
+// 渲染器、CLI、demo 三个 TU 建。表放 L1，谁都能读；新增一个入口只加一行
+// (module, entry) → 绑定，**不改任何固定枚举、不改任何结构体**。
+//
+// 线程模型与 AdaptedEntries() 一致：构建一次、之后只读。唯一允许的写入口是
+// clear_entry_vertex_binding_registry()，且只给测试用。
+
+namespace {
+
+// 静态表的容器。用函数内 static 避免静态初始化顺序问题。
+std::vector<EntryVertexBinding>& registry() {
+  static std::vector<EntryVertexBinding> table;
+  return table;
+}
+
+}  // namespace
+
+Status register_entry_vertex_bindings(const EntryVertexBinding* entries, u32 entry_count) {
+  auto& table = registry();
+  if (entries == nullptr) {
+    if (entry_count != 0) {
+      return Status::Invalid("reflect::register_entry_vertex_bindings: entries 为空但 entry_count = " +
+                             num(entry_count));
+    }
+    table.clear();
+    return Status::Ok_();
+  }
+
+  // 先全量自检、再一次性替换：半张表生效会让"某些入口有契约、某些没有"
+  // 变成一种谁都没预料到的中间态。
+  std::vector<EntryVertexBinding> staged;
+  staged.reserve(entry_count);
+  for (u32 i = 0; i < entry_count; ++i) {
+    const EntryVertexBinding& e = entries[i];
+    const std::string where = "reflect::register_entry_vertex_bindings[" + num(i) + "] " +
+                              describe_key(e.key);
+    if (e.key.module == nullptr || e.key.module[0] == '\0' || e.key.entry == nullptr ||
+        e.key.entry[0] == '\0' || e.key.stage == nullptr || e.key.stage[0] == '\0') {
+      return Status::Invalid(where + ": 入口三元组必须三段齐全（module/entry/stage）");
+    }
+    if (e.bindings == nullptr && e.binding_count != 0) {
+      return Status::Invalid(where + ": bindings 为空但 binding_count = " + num(e.binding_count));
+    }
+    // 入口名必须唯一：同名两条会让 find_entry_vertex_binding 变成掷骰子。
+    for (std::size_t k = 0; k < staged.size(); ++k) {
+      if (EntryKey::same(staged[k].key.entry, e.key.entry)) {
+        return Status::Invalid(where + ": 入口名 '" + std::string(e.key.entry) +
+                               "' 在表里重复（已登记 " + describe_key(staged[k].key) +
+                               "）。入口名是后端唯一的反查键，重名会让查表结果不确定");
+      }
+    }
+    // 逐流回反射对账 —— 登记不通过就不许进表。
+    auto layout = bind_cpu_vertex_streams(e.key, e.bindings, e.binding_count, nullptr);
+    if (!layout.ok()) {
+      return Status(layout.status().code, where + ": " + layout.status().message);
+    }
+    staged.push_back(e);
+  }
+  table = std::move(staged);
+  return Status::Ok_();
+}
+
+device::Result<const EntryVertexBinding*> find_entry_vertex_binding(const char* entry_name) {
+  const std::string where = "reflect::find_entry_vertex_binding(" +
+                            std::string(entry_name == nullptr ? "<null>" : entry_name) + ")";
+  if (entry_name == nullptr || entry_name[0] == '\0') {
+    return Status::Invalid(where + ": 入口名为空 —— 空名无法在表里定位");
+  }
+  const auto& table = registry();
+  const EntryVertexBinding* found = nullptr;
+  for (const EntryVertexBinding& e : table) {
+    if (!EntryKey::same(e.key.entry, entry_name)) continue;
+    if (found != nullptr) {
+      return Status::Invalid(where + ": 入口名在绑定表里不唯一（" + describe_key(found->key) + " 与 " +
+                             describe_key(e.key) + "）—— 表被改坏了？");
+    }
+    found = &e;
+  }
+  if (found == nullptr) {
+    // 刻意不返回"最像的那个"：把 A 的顶点契约挂到 B 上是 t9-F2 那类事故的根源。
+    return Status::Invalid(where + ": 绑定表里没有这个入口。要么该入口还没人登记 CPU 顶点"
+                           "形状，要么入口名写错了 —— 先 register_entry_vertex_bindings");
+  }
+  return found;
+}
+
+device::Result<const EntryVertexBinding*> entry_vertex_binding_at(u32 index) {
+  const auto& table = registry();
+  if (index >= table.size()) {
+    return Status::Invalid("reflect::entry_vertex_binding_at(" + num(index) + "): 表里只有 " +
+                           num(static_cast<u32>(table.size())) + " 条");
+  }
+  return &table[index];
+}
+
+u32 entry_vertex_binding_count() { return static_cast<u32>(registry().size()); }
+
+void clear_entry_vertex_binding_registry() { registry().clear(); }
 
 device::Result<std::vector<DescriptorSlot>> make_descriptor_slots(const DescriptorSpec& spec) {
   const std::string entry = describe_key(spec.key);

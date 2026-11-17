@@ -397,29 +397,18 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     }
     ib_keep->flush_pending();
     // overlay2d 管线的 desc 在 l3_cli 里没有独立的公开函数，这里按 shader 契约构造。
+    // 顶点布局来自 reflection + OverlayVertex 的字段台账对账（t52-D6）。
     res::PipelineDesc od;
     {
-      res::VertexInputBinding b;
-      b.binding = 0;
-      b.stride = sizeof(mbp::OverlayVertex);
-      b.instanced = false;
-      od.vertexLayout.bindings.push_back(b);
-    }
-    {
-      res::VertexAttribute a;
-      a.location = 0;
-      a.binding = 0;
-      a.format = res::VertexFormat::Float2;
-      a.offset = 0;
-      od.vertexLayout.attributes.push_back(a);
-    }
-    {
-      res::VertexAttribute a;
-      a.location = 1;
-      a.binding = 0;
-      a.format = res::VertexFormat::UByte4Norm;
-      a.offset = 8;  // OverlayVertex::color 的偏移
-      od.vertexLayout.attributes.push_back(a);
+      const auto binding = res::reflect::cpu_vertex_binding<mbp::OverlayVertex>(
+          "primitives::OverlayVertex", mbp::kOverlayVertexFields, 0);
+      auto lay = res::reflect::single_stream_layout(
+          res::reflect::EntryKey{"overlay", "overlay2dVS", "vertex"}, binding);
+      if (!lay.ok()) {
+        return dev::Status::InitFailed(std::string("MSAA 像素用例: overlay 顶点布局对账失败: ") +
+                                       lay.status().message);
+      }
+      od.vertexLayout = lay.value();
     }
     res::ShaderModule v;
     v.stage = res::ShaderStage::Vertex;
@@ -1746,18 +1735,14 @@ TEST(MsaaPixel, Pipeline_DeclaresDepthAttachment) {
   ASSERT_TRUE(vkd != nullptr) << "需要 VulkanRenderDevice";
 
   res::PipelineDesc desc;
+  // 顶点布局来自 reflection + kTestNdcVertexFields 对账（t52-D6）。
   {
-    res::VertexInputBinding b;
-    b.binding = 0;
-    b.stride = sizeof(mb_msaa::NdcVertex);
-    desc.vertexLayout.bindings.push_back(b);
-  }
-  {
-    res::VertexAttribute a;
-    a.location = 0;
-    a.binding = 0;
-    a.format = res::VertexFormat::Float2;
-    desc.vertexLayout.attributes.push_back(a);
+    const auto binding = res::reflect::cpu_vertex_binding<mb_msaa::NdcVertex>(
+        "msaa_test::NdcVertex", mb_msaa::kTestNdcVertexFields, 0);
+    auto lay = res::reflect::single_stream_layout(
+        res::reflect::EntryKey{"debug", "pixelRegressionVS", "vertex"}, binding);
+    ASSERT_TRUE(lay.ok()) << "顶点布局对账失败: " << lay.status().message;
+    desc.vertexLayout = lay.value();
   }
   res::ShaderModule v;
   v.stage = res::ShaderStage::Vertex;

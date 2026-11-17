@@ -28,6 +28,7 @@
 // 判据刻意做得对"实现细节"不敏感（不锁具体颜色值，只锁"画出来了"），
 // 这样它抓的是"零像素"这个真实故障，而不是某种特定渲染结果的指纹。
 #include <gtest/gtest.h>
+#include "magicblocks/resources/cpu_vertex_structs.h"
 #include "magicblocks/resources/shader_reflection.h"
 
 #include <array>
@@ -81,21 +82,29 @@ struct PosVertex {
   float y = 0.0f;
 };
 
+// PosVertex 的字段台账（t52-D3/D6 的 CPU 那一半）。
+// 与 reflection 里 pixelRegressionVS 的顶点流（location 0 = float2 inNdc）对账。
+constexpr res::reflect::CpuVertexField kPosVertexFields[] = {
+    {"inNdc", 0u, 8u, false},
+};
+
 res::PipelineDesc pixel_pipeline_desc() {
   res::PipelineDesc d;
 
-  res::VertexInputBinding vb;
-  vb.binding = 0;
-  vb.stride = sizeof(PosVertex);
-  vb.instanced = false;
-  d.vertexLayout.bindings.push_back(vb);
-
-  res::VertexAttribute a;
-  a.location = 0;
-  a.binding = 0;
-  a.format = res::VertexFormat::Float2;
-  a.offset = 0;
-  d.vertexLayout.attributes.push_back(a);
+  // 顶点布局来自 reflection + kPosVertexFields 对账（t52-D6），不再手抄
+  // location/format/offset/stride。
+  {
+    const auto binding = res::reflect::cpu_vertex_binding<PosVertex>(
+        "pixel_regression_test::PosVertex", kPosVertexFields, 0);
+    auto lay = res::reflect::single_stream_layout(
+        res::reflect::EntryKey{"debug", "pixelRegressionVS", "vertex"}, binding);
+    if (!lay.ok()) {
+      std::fprintf(stderr, "[pixel_regression] 顶点布局对账失败: %s\n",
+                   lay.status().message.c_str());
+      std::abort();
+    }
+    d.vertexLayout = lay.value();
+  }
 
   {
     res::ShaderModule m;

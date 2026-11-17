@@ -74,49 +74,30 @@ constexpr res::u32 kSceneUboBinding = 0;
 
 res::PipelineDesc instanced_pipeline_desc(dev::u32 samples) {
   res::PipelineDesc d;
-  {
-    res::VertexInputBinding vb;
-    vb.binding = 0;
-    vb.stride = sizeof(mbp::Vertex);
-    vb.instanced = false;
-    d.vertexLayout.bindings.push_back(vb);
-  }
-  {
-    res::VertexInputBinding vb;
-    vb.binding = 1;
-    vb.stride = sizeof(mbp::InstanceAttribs);
-    vb.instanced = true;
-    d.vertexLayout.bindings.push_back(vb);
-  }
-  auto attr = [&d](dev::u32 loc, dev::u32 b, res::VertexFormat f, dev::u32 off) {
-    res::VertexAttribute a;
-    a.location = loc;
-    a.binding = b;
-    a.format = f;
-    a.offset = off;
-    d.vertexLayout.attributes.push_back(a);
-  };
-  // 顶点流 0：与 l3SceneVS 反射的 4 条逐顶点输入一一对应。
-  attr(0, 0, res::VertexFormat::Float3, 0);
-  attr(1, 0, res::VertexFormat::Float3, 16);
-  attr(2, 0, res::VertexFormat::UByte4Norm, 32);
-  attr(3, 0, res::VertexFormat::Float2, 36);
-  // 顶点流 1：l3SceneVS 每实例 7 条输入，Location **8..14**。
+  // 顶点布局来自 reflection + 两份 CPU 字段台账（t52-D6），不再手抄 11 条
+  // location/format/offset。
   //
-  // 这里必须逐条写全 7 条。少写任何一条，管线创建时验证层会报
-  //   pVertexInputState->pVertexAttributeDescriptions does not have a Location N,
-  //   but [VK_SHADER_STAGE_VERTEX_BIT] has [Input variable, Location N, "i.inModel3"...]
-  // 并让整条管线 fail-loud 返回错误、后续绘制全部不产出像素 —— 表现为"稳态零分配"
-  // 这类用例在暖机阶段就 Assert 失败，报错却指向缓冲分配，很容易误判成分配器 bug。
-  // 偏移来自 InstanceAttribs 的 112 字节布局：模型矩阵 4×16B + 基础色 16B +
-  // 材质 2×16B，正好铺满 112 字节。
-  attr(8, 1, res::VertexFormat::Float4, 0);    // inModel0
-  attr(9, 1, res::VertexFormat::Float4, 16);   // inModel1
-  attr(10, 1, res::VertexFormat::Float4, 32);  // inModel2
-  attr(11, 1, res::VertexFormat::Float4, 48);  // inModel3
-  attr(12, 1, res::VertexFormat::Float4, 64);  // inBaseColor
-  attr(13, 1, res::VertexFormat::Float4, 80);  // inMaterial
-  attr(14, 1, res::VertexFormat::Float4, 96);  // inMaterial2
+  // 两条流都**显式写 binding**：l3SceneVS 是两流入口（0 = 逐顶点、1 = 逐实例），
+  // 而"实例流落在 location 8..14"这件事只有反射说得准（slangc 按「累计基准 +
+  // 声明值」重排，4..7 是空档）。曾经这里手写 location 4..10，驱动把
+  // inBaseColor 塞进 inModel0，模型矩阵读到颜色 → 顶点全投影到屏幕外，
+  // 而 Vulkan 校验层只在建管线时打十几条 "not consumed by vertex shader"。
+  {
+    const res::reflect::CpuVertexBinding bindings[] = {
+        res::reflect::cpu_vertex_binding<mbp::Vertex>("primitives::Vertex",
+                                                      mbp::kVertexFields, 0),
+        res::reflect::cpu_vertex_binding<mbp::InstanceAttribs>(
+            "primitives::InstanceAttribs", mbp::kInstanceAttribsFields, 1),
+    };
+    auto lay = res::reflect::bind_cpu_vertex_streams(
+        res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"}, bindings, 2);
+    if (!lay.ok()) {
+      std::fprintf(stderr, "[steady_state] 顶点布局对账失败: %s\n",
+                   lay.status().message.c_str());
+      std::abort();
+    }
+    d.vertexLayout = lay.value();
+  }
   {
     res::ShaderModule m;
     m.stage = res::ShaderStage::Vertex;

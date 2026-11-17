@@ -30,6 +30,7 @@
 #include "magicblocks/primitives/types.h"
 #include "magicblocks/resources/buffer.h"
 #include "magicblocks/resources/command.h"
+#include "magicblocks/resources/cpu_vertex_structs.h"
 #include "magicblocks/resources/pipeline.h"
 #include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
@@ -38,6 +39,7 @@ namespace dev = magicblocks::device;
 namespace res = magicblocks::resources;
 namespace prim = magicblocks::primitives;
 namespace mb = magicblocks;
+namespace reflect = magicblocks::resources::reflect;
 
 namespace {
 
@@ -77,6 +79,25 @@ struct Vertex {
   float _pad2;
 };
 static_assert(sizeof(Vertex) == 48, "cube 顶点流必须是 48 字节，与 cube.vert 的 4 属性一致");
+
+// cube 顶点的字段台账（t52-D3/D6 的 CPU 那一半）。
+//
+// 与 reflection 里 cubeVS 的顶点流逐字段对账：
+//   inPosition @0 12B Float3 / inNormal @16 12B Float3 /
+//   inColor    @32 4B RGBA8（反射里 format=37、size=4，压缩已在构建期落地）/
+//   inUv       @36 8B Float2
+//
+// 为什么这份声明允许"重复" primitives::Vertex 的形状：cube_demo 是**独立的
+// demo 程序**，它不链接 L3 的 mesh（那一层带 mesh_factory / 图元生成器）。
+// 该重复的不是"形状"本身，而是"从反射 + 声明对账出布局"这件事 —— 那份逻辑
+// 只有一份（reflect::bind_cpu_vertex_stream）。这里多出来的只是"我送的是
+// 哪些成员、在哪个偏移"，那是 demo 自己的事实。
+constexpr res::reflect::CpuVertexField kCubeVertexFields[] = {
+    {"inPosition", static_cast<dev::u32>(offsetof(Vertex, position)), 12u, false},
+    {"inNormal", static_cast<dev::u32>(offsetof(Vertex, normal)), 12u, false},
+    {"inColor", static_cast<dev::u32>(offsetof(Vertex, color)), 4u, false},
+    {"inUv", static_cast<dev::u32>(offsetof(Vertex, uv)), 8u, false},
+};
 
 struct FaceDef {
   float normal[3];
@@ -230,45 +251,27 @@ bool parse_args(int argc, char** argv, Args* out) {
 res::PipelineDesc cube_pipeline_desc() {
   res::PipelineDesc desc;
 
-  res::VertexInputBinding binding{};
-  binding.binding = 0;
-  binding.stride = sizeof(Vertex);
-  binding.instanced = false;
-
-  res::VertexAttribute pos{};
-  pos.location = 0;
-  pos.binding = 0;
-  pos.format = res::VertexFormat::Float3;
-  pos.offset = offsetof(Vertex, position);
-
-  // location 1:法线。0..3 是 cubeVS 顶点流的反射产物（L1 只要求 location
-  // 不重复，不要求连续）。
-  res::VertexAttribute nrm{};
-  nrm.location = 1;
-  nrm.binding = 0;
-  nrm.format = res::VertexFormat::Float3;
-  nrm.offset = offsetof(Vertex, normal);
-
-  // location 2:颜色。CPU 侧是 4 字节归一化 RGBA8，shader 里声明 float4。
-  res::VertexAttribute col{};
-  col.location = 2;
-  col.binding = 0;
-  col.format = res::VertexFormat::UByte4Norm;
-  col.offset = offsetof(Vertex, color);
-
-  // location 3:纹理坐标。立方体不贴图，但 must-be-used 规则要求这条流真的
-  // 存在（见 cube.vert 的注释），所以它必须在布局里。
-  res::VertexAttribute uv{};
-  uv.location = 3;
-  uv.binding = 0;
-  uv.format = res::VertexFormat::Float2;
-  uv.offset = offsetof(Vertex, uv);
-
-  desc.vertexLayout.bindings.push_back(binding);
-  desc.vertexLayout.attributes.push_back(pos);
-  desc.vertexLayout.attributes.push_back(nrm);
-  desc.vertexLayout.attributes.push_back(col);
-  desc.vertexLayout.attributes.push_back(uv);
+  // 顶点布局来自 reflection（cubeVS 的顶点流）+ kCubeVertexFields 逐字段对账
+  // （t52-D6）。曾经这里手抄 stride/location/format/offset，与 shader 漂移时
+  // Vulkan 不会报错，只会从第二个顶点起全错位。
+  {
+    const auto binding = res::reflect::cpu_vertex_binding<Vertex>(
+        "debug_cube::Vertex", kCubeVertexFields, 0);
+    auto bound = res::reflect::bind_cpu_vertex_stream(
+        res::reflect::EntryKey{"debug", "cubeVS", "vertex"}, binding);
+    if (!bound.ok()) {
+      std::fprintf(stderr, "[cube_demo] cube 顶点布局对账失败: %s\n",
+                   bound.status().message.c_str());
+    } else {
+      res::VertexInputBinding vb;
+      vb.binding = bound.value().binding;
+      vb.stride = bound.value().stride;
+      vb.instanced = bound.value().instanced;
+      desc.vertexLayout.bindings.push_back(vb);
+      desc.vertexLayout.attributes = bound.value().attributes;
+      desc.vertexLayout.reflected = true;
+    }
+  }
 
   res::ShaderModule vs;
   vs.stage = res::ShaderStage::Vertex;

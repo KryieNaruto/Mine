@@ -233,7 +233,13 @@ else()
   set(MB_REFLECTION_HEADER "${MB_GENERATED_DIR}/magicblocks_shader_reflection.h")
 
   add_executable(mb_shader_tool "${MB_TOOLS_DIR}/mb_shader_tool.cpp")
-  target_include_directories(mb_shader_tool PRIVATE "${MB_SLANG_ROOT}/Include/slang")
+  # t52-D5:工具现在直接 #include 真实的 CPU 顶点结构体头文件(mesh.h / overlay2d.h /
+  # painter.h / batch.h),用 sizeof / offsetof 取真值 —— 不再自己手抄一份字段台账。
+  # 这些头是 G3 保证的"零 Vk*"层(include/magicblocks/{primitives,resources}),
+  # host 侧编译不需要 Vulkan SDK,所以工具可以直接吃它们。
+  target_include_directories(mb_shader_tool PRIVATE
+    "${MB_SLANG_ROOT}/Include/slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
   target_compile_features(mb_shader_tool PRIVATE cxx_std_20)
   if(MSVC)
     target_compile_options(mb_shader_tool PRIVATE /utf-8 /EHsc)

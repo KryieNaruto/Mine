@@ -7,10 +7,15 @@ import java.io.File
 import java.io.IOException
 
 /**
- * 材质参数编号 —— 必须与 C++ 侧 `primitives::MaterialParamId` **逐个对齐**。
+ * 材质参数编号 —— 前 7 项与 C++ 侧 `kMaterialParamSpecs` 的前 7 行**逐个对齐**。
  *
- * 为什么用常量而不是让 UI 直接写字段名：JNI 边界上只能传整数，
- * 两边共用一份编号表才不会出现"UI 改了 A、引擎改的是 B"。
+ * 【t52-D2】这张表**不再是参数集合的真值来源**。真值在 C++ 侧的
+ * `kMaterialParamSpecs`（CPU 侧人为绑定的参数表），由 [MbRenderer.nativeMaterialParamNames]
+ * 与 [MbRenderer.nativeMaterialParams] 逐位返回。这里的常量只服务既有滑条：
+ * 它们按编号签好了，一次全量迁移会把 UI 一起拖进来（D7 是 P2 的事）。
+ *
+ * **加参数时不要往这里加常量**：用 [MbRenderer.setMaterialParamByName] 按名字改，
+ * 滑条由 `nativeMaterialParamNames()` 动态生成。
  */
 object MaterialParam {
     const val BASE_COLOR_R = 0
@@ -20,6 +25,8 @@ object MaterialParam {
     const val ROUGHNESS = 4
     const val METALLIC = 5
     const val EMISSIVE = 6
+
+    /** 旧滑条用到的最小长度（== 前 7 行的下界）。**不是**参数总数。 */
     const val COUNT = 7
 }
 
@@ -167,13 +174,34 @@ object MbRenderer {
     /**
      * 改当前材质的一个参数。
      *
-     * [param] 见 MaterialParamId：0=R 1=G 2=B 3=A 4=粗糙度 5=金属度 6=自发光。
+     * [param] 见 MaterialParam：0=R 1=G 2=B 3=A 4=粗糙度 5=金属度 6=自发光。
      * 值越界 → false 且**不钳制**（滑条要把错误显示出来，而不是静默截断）。
+     *
+     * 【t52-D2】这条出口只为既有滑条保留。编号到参数的映射现在查 C++ 侧的
+     * `kMaterialParamSpecs`，不再由枚举决定 —— 用它访问"第 7 个之后的参数"是错的，
+     * 那些参数请走 [nativeSetMaterialParamByName]。
      */
     external fun nativeSetMaterialParam(handle: Long, param: Int, value: Float): Boolean
 
-    /** 当前材质的 7 个参数，顺序与 MaterialParamId 一致。handle 无效 → null。 */
+    /**
+     * 按**名字**改当前材质的一个参数（t52-D2 的主路径）。
+     *
+     * 名字来自 [nativeMaterialParamNames]；不认识的名字 → false（明确失败，不回退）。
+     * 加参数时不需要改 Kotlin 侧任何一个常量。
+     */
+    external fun nativeSetMaterialParamByName(handle: Long, name: String, value: Float): Boolean
+
+    /**
+     * 当前材质的全部参数值，顺序 == [nativeMaterialParamNames]。
+     * handle 无效 → null。长度由 C++ 侧的参数表决定（不是写死的 7）。
+     */
     external fun nativeMaterialParams(handle: Long): FloatArray?
+
+    /**
+     * 参数名的有序清单（`base_color_r`, `roughness`, …），给 UI 动态生成滑条用。
+     * 顺序与 [nativeMaterialParams] 逐位对应。
+     */
+    external fun nativeMaterialParamNames(handle: Long): Array<String>?
 
     /** 当前预设 id；-1 表示当前是自定义材质（没有对应预设）。 */
     external fun nativeMaterialPresetId(handle: Long): Int
@@ -380,11 +408,23 @@ class EngineSession {
     fun setMaterialPreset(presetId: Int): Boolean =
         handle != 0L && MbRenderer.nativeSetMaterialPreset(handle, presetId)
 
-    /** 改一个参数。false = 值非法，**引擎侧没有写入**。 */
+    /** 改一个参数（按编号，既有滑条用）。false = 值非法，**引擎侧没有写入**。 */
     fun setMaterialParam(param: Int, value: Float): Boolean =
         handle != 0L && MbRenderer.nativeSetMaterialParam(handle, param, value)
 
-    /** 当前材质参数（7 个，顺序同 MaterialParamId）。未就绪返回全 0。 */
+    /**
+     * 按名字改一个参数（t52-D2 主路径）。
+     *
+     * 名字来自 [materialParamNames]；不认识 → false。**加参数不需要改这里的任何常量。**
+     */
+    fun setMaterialParamByName(name: String, value: Float): Boolean =
+        handle != 0L && MbRenderer.nativeSetMaterialParamByName(handle, name, value)
+
+    /** 参数名的有序清单；未就绪返回空数组。顺序与 [materialParams] 逐位对应。 */
+    fun materialParamNames(): Array<String> =
+        if (handle == 0L) emptyArray() else MbRenderer.nativeMaterialParamNames(handle) ?: emptyArray()
+
+    /** 当前材质参数，顺序同 [materialParamNames]。未就绪返回全 0。 */
     fun materialParams(): FloatArray =
         if (handle == 0L) FloatArray(MaterialParam.COUNT)
         else MbRenderer.nativeMaterialParams(handle) ?: FloatArray(MaterialParam.COUNT)
