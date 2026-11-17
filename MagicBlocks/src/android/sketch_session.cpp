@@ -12,6 +12,7 @@
 #include <string>
 
 #include "magicblocks/primitives/mesh.h"
+#include "magicblocks/resources/descriptor.h"           // find_descriptor_slot_in_set
 #include "magicblocks/resources/shader_reflection.h"  // entry_point_name_for_symbol
 #include "magicblocks_shaders.h"
 
@@ -54,6 +55,14 @@ constexpr float kPlaneBackOff = 0.02f;
 // 把页耗尽 —— 那时屏幕上什么都画不出来，状态栏挂着"当前页无空位"。
 // 补页重试是正确用法；上限只是防止某个"需求比页还大"的死循环把帧挡住。
 constexpr int kPageRetries = 4;
+
+// l3SceneTexturedVS 里视图投影块所在的 binding 号（set 0）。
+//
+// 与 shaders/l3_scene_textured.vert 的 `layout(std140, binding = 1) uniform` 一致：
+// binding 0 被 uStampTex 占用，所以块只能落在 1。这个号**不能**只靠这里的常量
+// 自说自话 —— record_draw 里会拿反射对账（见 ensure_ubo_binding_matches_reflection），
+// 两边错位时宁可直接失败，也不要"绑到空槽、画面全黑却不报错"。
+constexpr res::u32 kUboBinding = 1;
 
 prim::Color4 stroke_color_for_index(std::uint64_t i) {
   // 黄金分割色相：连续几笔颜色互不相同，但**完全确定**（不用随机数、不读时钟）。
@@ -273,6 +282,7 @@ void SketchSession::release_gpu() {
   instance_buffer_.reset();
   index_buffer_.reset();
   vertex_buffer_.reset();
+  ubo_.reset();
   instances_.clear();
   first_index_.clear();
   index_count_.clear();
@@ -549,11 +559,28 @@ bool SketchSession::upload_meshes(const featsketch::SketchMeshSet& set, std::str
     }
   }
 
+  // ---- 2.5) 视图投影 UBO（t34 B：128B push constant → binding 1 的 UBO）----
+  // 与几何同寿命：rebuild 时一起建。Uniform 桶是**设备页**，必须先预取。
+  std::unique_ptr<res::IBuffer> ubo;
+  {
+    auto* alloc = device_->memory_allocator();
+    if (alloc == nullptr) return fail("rebuild: 设备没有内存分配器(无法预取 Uniform 页)");
+    const dev::Status rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1);
+    if (!rs.ok()) return fail("rebuild: 预取 Uniform 页失败: " + rs.message);
+    res::BufferDesc ubd;
+    ubd.size = sizeof(float) * 32;  // view_proj(64) + normal_matrix(64)
+    ubd.usage = res::BufferUsage::Uniform;
+    auto b = device_->create_buffer(ubd);
+    if (!b.ok()) return fail("rebuild: UBO 创建失败: " + b.status().message);
+    ubo = std::move(b.value());
+  }
+
   // ---- 3) 换上新几何（旧的在赋值时析构；先等 GPU 跑完由设备侧保证） ----
   release_gpu();
   vertex_buffer_ = std::move(vb);
   index_buffer_ = std::move(ib);
   instance_buffer_ = std::move(inst);
+  ubo_ = std::move(ubo);
   instances_ = std::move(instances);
   first_index_ = std::move(first_index);
   index_count_ = std::move(index_count);
@@ -575,7 +602,7 @@ bool SketchSession::record_draw(res::ICommandList* cmd, const float view_proj[16
     return true;
   }
 
-  // push constant：view_proj(64) + normal_matrix(64) = 128B（移动端上限）。
+  // view_proj(64) + normal_matrix(64) = 128B。
   // 无非均匀缩放，法线矩阵取单位阵即可（见 L3 spec §6.2.2）。
   struct ScenePC {
     float view_proj[16];
@@ -587,10 +614,53 @@ bool SketchSession::record_draw(res::ICommandList* cmd, const float view_proj[16
   pc.normal_matrix[10] = 1.0f;
   pc.normal_matrix[15] = 1.0f;
 
-  constexpr dev::u32 kStageVertex = 0x1u;
-  constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
-    return fail("record_draw: push_constants 失败: " + s.message);
+  // 与反射对账（只做一次）：确认 l3SceneTexturedVS 的 binding 1 确实是一个
+  // uniform buffer 槽位、且块大小与 sizeof(ScenePC) 相符。
+  //
+  // 为什么值得这一步：如果 shader 那边把块挪到别的 binding，这里仍绑 1 的话，
+  // 结果是"绑到一个空槽"——不崩、不报错，画面只是全黑/全白。正是这种静默错位
+  // 让 t34 B 的迁移拖了这么久才知道到底哪里没接上。
+  if (!ubo_binding_checked_) {
+    auto slots = res::reflect::make_descriptor_slots(
+        res::reflect::EntryKey{"scene", "l3SceneTexturedVS", "vertex"});
+    if (!slots.ok()) {
+      return fail("record_draw: 反射产出描述符槽位失败(scene/l3SceneTexturedVS/vertex): " +
+                  slots.status().message);
+    }
+    const res::DescriptorSlot* slot =
+        res::find_descriptor_slot_in_set(slots.value(), 0, kUboBinding);
+    if (slot == nullptr) {
+      return fail("record_draw: 反射里 set=0 binding=" + std::to_string(kUboBinding) +
+                  " 不存在（视图投影块换了 binding？）");
+    }
+    if (slot->kind != res::DescriptorKind::UniformBuffer) {
+      return fail("record_draw: 反射里 set=0 binding=" + std::to_string(kUboBinding) +
+                  " 不是 uniform buffer");
+    }
+    if (slot->uniform_block_bytes != sizeof(pc)) {
+      return fail("record_draw: 反射块大小 " + std::to_string(slot->uniform_block_bytes) +
+                  " 与 sizeof(ScenePC)=" + std::to_string(sizeof(pc)) + " 不一致");
+    }
+    ubo_binding_checked_ = true;
+  }
+
+  // 视图投影 + 法线矩阵 → UBO（t34 B：原先是 128B push constant）。
+  //
+  // 【为什么不能再用 push_constants】l3SceneTexturedVS 的块在 .slang 里已是
+  // `layout(std140, binding = 1) uniform`，反射给出的 push_size = 0，管线没有
+  // push 块，于是 `push_constant_stage_mask()` 返回 0，
+  // `push_constants(stage_mask=0, ...)` 会被 vulkan_command.cpp:466 直接拒掉
+  // （"stage_mask 只允许 Vertex|Fragment，得到 0"）。fsk_cli 上已实测复现。
+  //
+  // 每 record_draw 写一次（不是逐 draw）：所有笔画共用同一份，无逐笔差异。
+  if (ubo_ == nullptr) return fail("record_draw: UBO 未创建（rebuild 未成功？）");
+  {
+    const dev::Status us = ubo_->upload(&pc, sizeof(pc));
+    if (!us.ok()) return fail("record_draw: UBO 写入失败: " + us.message);
+    ubo_->flush_pending();
+    if (auto s = cmd->bind_uniform_buffer(ubo_->id(), kUboBinding); !s.ok()) {
+      return fail("record_draw: bind UBO 失败: " + s.message);
+    }
   }
 
   if (auto s = cmd->bind_vertex_buffer(vertex_buffer_->id(), 0, 0); !s.ok()) {
@@ -672,6 +742,30 @@ res::PipelineDesc SketchSession::pipeline_desc(res::u32 samples, bool has_depth)
   d.blend.dst_color = res::BlendFactor::OneMinusSrcAlpha;
   d.blend.src_alpha = res::BlendFactor::One;
   d.blend.dst_alpha = res::BlendFactor::OneMinusSrcAlpha;
+
+  // 描述符槽位**全部来自反射**，不手写 binding。
+  //
+  // 【为什么必须显式声明】t34 B 之后 l3SceneVSpc 是 binding 0 的 128B UBO。
+  // `ICommandList::bind_uniform_buffer` 的闸门读的是
+  // `pipeline->desc().descriptorSlots`（vulkan_command.cpp:1110），**不是**管线
+  // 内部合并过的 descriptor_slots_ —— 后者会在 init() 里由反射自动补齐，
+  // 但前者不会。不声明就绑，报的是"当前管线没有声明命名槽位表"。
+  //
+  // 反射拿不到就 fail-loud：那说明烘焙产物与源码不同步，猜默认值只会得到
+  // 一条"建得出来但绑不上"的管线。
+  {
+    const res::reflect::EntryKey vs_key{"scene", "l3SceneVS", "vertex"};
+    auto slots = res::reflect::make_descriptor_slots(vs_key);
+    if (!slots.ok()) {
+      std::fprintf(stderr,
+                   "[MB][SketchSession::pipeline_desc] 反射产出描述符槽位失败"
+                   "（入口 scene/l3SceneVS/vertex）: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    d.descriptorSlots = slots.take();
+    d.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
+  }
 
   // 挤出体是**实体**：不测深度就会穿帮（侧壁画在顶盖上面）。但深度开关必须与
   // 目标同口径 —— 目标没有深度附件时开深度，管线与 pass 不兼容，

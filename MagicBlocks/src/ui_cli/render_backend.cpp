@@ -35,6 +35,10 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
 
+// t34 B：l3SceneVSpc 是 set 0 / binding 0 的 UNIFORM_BUFFER（128B）。
+// 数字来源：shaders/generated/magicblocks_shader_reflection.h 的 kL3SceneVSBindings。
+constexpr res::u32 kSceneUboBinding = 0;
+
 // 与 model_cli / l3_cli 同口径的实例化 3D 管线(顶点 + 实例属性)。
 //
 // 顶点布局**全部来自反射契约**，不再手写 location。
@@ -95,6 +99,21 @@ res::PipelineDesc scene_pipeline_desc(dev::u32 samples, bool has_depth) {
       std::abort();
     }
     d.push_constant_bytes = push.value();
+  }
+  // t34 B：l3SceneVSpc 已迁到 binding 0 的 128B UBO（反射里 push_size 归零，
+  // 所以上面的 push.value() 现在是 0）。描述符槽位必须同样来自反射：
+  // `ICommandList::bind_uniform_buffer` 的闸门读 `desc().descriptorSlots`
+  // 原始声明（vulkan_command.cpp:1110），不声明就绑不上。
+  {
+    auto slots = res::reflect::make_descriptor_slots(
+        res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"});
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[MB] 反射产出 l3SceneVS 描述符槽位失败: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    d.descriptorSlots = slots.take();
+    d.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
   }
   d.attachment.color_format = dev::Format::RGBA8_UNORM;
   d.attachment.has_depth = has_depth;
@@ -220,6 +239,9 @@ Thumbnail render_thumbnail(dev::IRenderDevice& device, SceneResources& res,
     out.error = "缩略图尺寸为 0";
     return out;
   }
+  // t34 B：每帧常量 UBO 的持有者。命令流只记句柄，缓冲必须活到 submit 之后；
+  // 这里用函数作用域（submit 在返回前发生），不引入成员状态。
+  std::unique_ptr<res::IBuffer> ubo_owner;
   if (!res.ok()) {
     out.error = "场景资源未就绪: " + res.error();
     return out;
@@ -315,9 +337,43 @@ Thumbnail render_thumbnail(dev::IRenderDevice& device, SceneResources& res,
     return out;
   }
   const ScenePC pc = make_pc(*camera);
-  if (auto s = cmd.value()->push_constants(cmd.value()->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
-    out.error = "push_constants 失败: " + s.message;
-    return out;
+  // t34 B：每帧相机常量从 push constant 迁到 binding 0 的 128B UBO
+  // （std140 = 128，C++ sizeof(ScenePC) = 128，两边一致）。原来 push_constants
+  // 在管线没有 push 块时 stage_mask 返回 0，被 vulkan_command.cpp:466 拒掉。
+  //
+  // 每帧一次：本函数一次录制只发一个 draw，写一次、共享给该 draw，安全。
+  // 缓冲在本作用域持有到函数返回 —— 而 submitted 在返回前就发生了，句柄有效。
+  res::IBuffer* ubo = nullptr;
+  {
+    res::IMemoryAllocator* alloc = device.memory_allocator();
+    if (alloc == nullptr) {
+      out.error = "设备没有内存分配器";
+      return out;
+    }
+    // Uniform 是**独立**的内存桶，必须单独预取，否则报"当前页无空位"。
+    if (auto s = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !s.ok()) {
+      out.error = "预取 Uniform 页失败: " + s.message;
+      return out;
+    }
+    res::BufferDesc ubd;
+    ubd.size = sizeof(pc);
+    ubd.usage = res::BufferUsage::Uniform;
+    auto ub = device.create_buffer(ubd);
+    if (!ub.ok()) {
+      out.error = "创建每帧常量缓冲失败: " + ub.message();
+      return out;
+    }
+    ubo_owner = std::move(ub.value());
+    ubo = ubo_owner.get();
+    if (auto s = ubo->upload(&pc, sizeof(pc)); !s.ok()) {
+      out.error = "写每帧常量失败: " + s.message;
+      return out;
+    }
+    ubo->flush_pending();  // upload 只是入队
+    if (auto s = cmd.value()->bind_uniform_buffer(ubo->id(), kSceneUboBinding); !s.ok()) {
+      out.error = "bind_uniform_buffer 失败: " + s.message;
+      return out;
+    }
   }
 
   const res::IBuffer* vb = mesh->vertex_buffer();
@@ -573,8 +629,33 @@ bool render_scene_area(dev::IRenderDevice& device, SceneResources& res,
       return fail("bind_pipeline 失败: " + s.message);
     }
     const ScenePC pc = make_pc(*camera);
-    if (auto s = cmd.value()->push_constants(cmd.value()->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
-      return fail("push_constants 失败: " + s.message);
+    // t34 B：同上（缩略图那处）—— 每帧相机常量走 binding 0 的 128B UBO。
+    // 本命令列表在 return 之前就提交了，所以这里的函数作用域持有足够。
+    // ⚠️ 这个持有者必须声明在**本函数**作用域：缩略图那处的 ubo_owner 是另一个
+    // 函数的局部变量，跨函数不可见（首版写成复用它 → C2065）。
+    std::unique_ptr<res::IBuffer> ubo_owner;
+    res::IBuffer* ubo = nullptr;
+    {
+      res::IMemoryAllocator* alloc = device.memory_allocator();
+      if (alloc == nullptr) return fail("设备没有内存分配器");
+      // Uniform 是**独立**的内存桶，必须单独预取。
+      if (auto s = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !s.ok()) {
+        return fail("预取 Uniform 页失败: " + s.message);
+      }
+      res::BufferDesc ubd;
+      ubd.size = sizeof(pc);
+      ubd.usage = res::BufferUsage::Uniform;
+      auto ub = device.create_buffer(ubd);
+      if (!ub.ok()) return fail("创建每帧常量缓冲失败: " + ub.message());
+      ubo_owner = std::move(ub.value());
+      ubo = ubo_owner.get();
+      if (auto s = ubo->upload(&pc, sizeof(pc)); !s.ok()) {
+        return fail("写每帧常量失败: " + s.message);
+      }
+      ubo->flush_pending();  // upload 只是入队
+      if (auto s = cmd.value()->bind_uniform_buffer(ubo->id(), kSceneUboBinding); !s.ok()) {
+        return fail("bind_uniform_buffer 失败: " + s.message);
+      }
     }
     if (auto s = cmd.value()->bind_vertex_buffer(vb->id(), 0, 0); !s.ok()) {
       return fail("bind 顶点缓冲失败: " + s.message);

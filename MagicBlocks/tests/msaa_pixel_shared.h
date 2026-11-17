@@ -234,6 +234,24 @@ inline mbres::PipelineDesc l3_scene_pipeline_desc(u32 samples, const unsigned ch
   // 规则 I 落地后 l3SceneFS 的 push 块归零（原先是顶点索引增量），
   // 取最大值会自动跟着变，不会像写死 128 那样静默错值。
   d.push_constant_bytes = max_push_constant_bytes(d);
+  // 描述符槽位来自反射（t34 B：l3SceneVSpc 是 binding 0 的 128B UBO
+  // {mat4 view_proj, mat4 normal_matrix}，push_size 已归零）。
+  //
+  // `ICommandList::bind_uniform_buffer` 的闸门读 `desc().descriptorSlots`
+  // 原始声明（vulkan_command.cpp:1110），不读管线内部合并后的表 ——
+  // 不在这里声明就绑不上，报"当前管线没有声明命名槽位表"。
+  // 与 stroke_ribbon_pipeline_desc 同一口径，不另造真值。
+  {
+    auto slots = mbres::reflect::make_descriptor_slots(
+        mbres::reflect::EntryKey{"scene", vs_entry, "vertex"});
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[msaa] 反射产出 %s 描述符槽位失败: %s\n", vs_entry,
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    d.descriptorSlots = slots.take();
+    d.sampled_texture_slots = 0;
+  }
   return d;
 }
 
@@ -293,7 +311,22 @@ inline mbres::PipelineDesc stroke_ribbon_pipeline_desc(u32 samples, const unsign
   d.raster.cull = mbres::CullMode::None;
   d.samples = samples > 1 ? samples : 1u;
   d.primitive = mbres::PrimitiveType::TriangleList;
-  d.push_constant_bytes = max_push_constant_bytes(d);  // strokeRibbon: 16B = viewport_size(8) + pad(8)
+  // 描述符槽位来自反射（t34 B：strokeRibbonVSpc 是 binding 0 的 16B UBO）。
+  //
+  // `ICommandList::bind_uniform_buffer` 的闸门读 `desc().descriptorSlots`
+  // 原始声明（vulkan_command.cpp:1110），不读管线内部合并后的表 ——
+  // 不在这里声明就绑不上，报"当前管线没有声明命名槽位表"。
+  {
+    auto slots = mbres::reflect::make_descriptor_slots(
+        mbres::reflect::EntryKey{"overlay", "strokeRibbonVS", "vertex"});
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[msaa] 反射产出 strokeRibbonVS 描述符槽位失败: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    d.descriptorSlots = slots.take();
+    d.sampled_texture_slots = 0;
+  }
   return d;
 }
 

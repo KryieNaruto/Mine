@@ -625,6 +625,24 @@ res::PipelineDesc scene_pipeline_desc(std::uint32_t samples) {
   d.raster.cull = res::CullMode::Back;
   d.samples = samples == 0 ? 1u : samples;
   d.primitive = res::PrimitiveType::TriangleList;
+  // 描述符槽位**全部来自反射**，不手写 binding。
+  //
+  // 【为什么必须显式声明】t34 B 之后 l3SceneVSpc 是 binding 0 的 128B UBO。
+  // `ICommandList::bind_uniform_buffer` 的闸门读的是
+  // `pipeline->desc().descriptorSlots`（vulkan_command.cpp:1110），**不是**
+  // 管线内部合并过的 descriptor_slots_ —— 后者 init() 会由反射自动补齐，
+  // 前者不会。不声明就绑，报"当前管线没有声明命名槽位表"。
+  {
+    const res::reflect::EntryKey vs_key{"scene", "l3SceneVS", "vertex"};
+    auto slots = res::reflect::make_descriptor_slots(vs_key);
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[MB][fsk_cli] 反射产出描述符槽位失败: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    d.descriptorSlots = slots.take();
+    d.sampled_texture_slots = 0;
+  }
   // push 尺寸由反射算出（取各阶段声明尺寸的最大者），不再手写数字。
   //
   // 规则 I 落地后顶点/实例索引从 push constant 改成注入顶点属性，于是
@@ -765,8 +783,10 @@ int render_to_png(const Capture& c, const CpuResult& r, const std::string& outpu
 
   {
     res::IMemoryAllocator* alloc = device->memory_allocator();
-    for (res::MemoryKind kind :
-         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+    // Uniform 桶：视图投影 UBO 用（t34 B：128B push constant → binding 0 的 UBO）。
+    // 和 Vertex/Index 是**分开**的桶，不预取就会在建 UBO 时报"当前页无空位"。
+    for (res::MemoryKind kind : {res::MemoryKind::Vertex, res::MemoryKind::Index,
+                                 res::MemoryKind::Staging, res::MemoryKind::Uniform}) {
       if (auto s = alloc->reserve_pages(kind, 4); !s.ok()) {
         std::fprintf(stderr, "[fsk] 预取内存页失败: %s\n", s.message.c_str());
         return 1;
@@ -874,6 +894,38 @@ int render_to_png(const Capture& c, const CpuResult& r, const std::string& outpu
   }
   res::IPipeline* pipeline = pl_r.value().get();
 
+  // 视图投影 UBO（t34 B：128B push constant → binding 0 的 UBO）。
+  //
+  // l3SceneVS 的块在 .slang 里已是 `layout(std140, binding = 0) uniform`，
+  // 反射里 push_size = 0。管线没有 push 块 → `push_constant_stage_mask()` 返回 0 →
+  // `push_constants(stage_mask=0, ...)` 被 vulkan_command.cpp:466 直接拒掉
+  // （"stage_mask 只允许 Vertex|Fragment，得到 0"）。t37 就是在这里实测撞上的。
+  struct ScenePC {
+    float view_proj[16];
+    float normal_matrix[16];
+  } pc{};
+  std::memcpy(pc.view_proj, camera->view_proj_matrix().m, sizeof(float) * 16);
+  pc.normal_matrix[0] = 1.0f;
+  pc.normal_matrix[5] = 1.0f;
+  pc.normal_matrix[10] = 1.0f;
+  pc.normal_matrix[15] = 1.0f;
+
+  constexpr res::u32 kUboBinding = 0;  // l3SceneVSpc 在 set 0 的 b0
+  res::BufferDesc ubd;
+  ubd.size = sizeof(pc);
+  ubd.usage = res::BufferUsage::Uniform;
+  auto ubo_r = device->create_buffer(ubd);
+  if (!ubo_r.ok()) {
+    std::fprintf(stderr, "[fsk] 创建视图投影 UBO 失败: %s\n", ubo_r.status().message.c_str());
+    return 1;
+  }
+  std::unique_ptr<res::IBuffer> ubo = std::move(ubo_r.value());
+  if (auto s = ubo->upload(&pc, sizeof(pc)); !s.ok()) {
+    std::fprintf(stderr, "[fsk] 写 UBO 失败: %s\n", s.message.c_str());
+    return 1;
+  }
+  ubo->flush_pending();
+
   auto cmd_r = device->create_command_list();
   if (!cmd_r.ok()) {
     std::fprintf(stderr, "[fsk] 创建命令列表失败: %s\n", cmd_r.message().c_str());
@@ -914,19 +966,9 @@ int render_to_png(const Capture& c, const CpuResult& r, const std::string& outpu
     std::fprintf(stderr, "[fsk] bind_pipeline 失败: %s\n", s.message.c_str());
     return 1;
   }
-  struct SketchPC {
-    float view_proj[16];
-    float normal_matrix[16];
-  } pc{};
-  std::memcpy(pc.view_proj, camera->view_proj_matrix().m, sizeof(float) * 16);
-  pc.normal_matrix[0] = 1.0f;
-  pc.normal_matrix[5] = 1.0f;
-  pc.normal_matrix[10] = 1.0f;
-  pc.normal_matrix[15] = 1.0f;
-  constexpr dev::u32 kStageVertex = 0x1u;
-  constexpr dev::u32 kStageFragment = 0x10u;
-  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
-    std::fprintf(stderr, "[fsk] push_constants 失败: %s\n", s.message.c_str());
+  // 视图投影已在上面写进 UBO，这里只绑一次（t34 B：原先是 push_constants）。
+  if (auto s = cmd->bind_uniform_buffer(ubo->id(), kUboBinding); !s.ok()) {
+    std::fprintf(stderr, "[fsk] bind UBO 失败: %s\n", s.message.c_str());
     return 1;
   }
   if (auto s = cmd->bind_vertex_buffer(inst_buf->id(), 1, 0); !s.ok()) {

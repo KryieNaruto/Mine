@@ -130,6 +130,18 @@ bool file_exists(const std::string& p) {
 constexpr dev::u32 kW = 128;
 constexpr dev::u32 kH = 128;
 
+// t34 B：三条管线的"每帧一次"数据从 push constant 迁到 UBO，绑定号取自
+// `shaders/generated/magicblocks_shader_reflection.h`（不是手写的意图）：
+//   kL3SceneVSBindings       {"l3SceneVSpc",         set 0, binding 0, 6, 128B}
+//   kStrokeRibbonVSBindings  {"strokeRibbonVSpc",    set 0, binding 0, 6, 16B}
+//   kOverlay2dVSBindings     {"overlay2dVSpc",       set 0, binding 0, 6, 16B}
+// 三者都是 set 0 / binding 0，且三者**各自**是独立管线（一次录制只用一条），
+// 所以常量值相同不构成冲突；分开命名是为了让"某个 shader 换了 binding"时
+// 只有对应那一处编译期需要改，而不是三处共用一个数字静默错位。
+constexpr res::u32 kL3SceneUboBinding = 0;
+constexpr res::u32 kStrokeRibbonUboBinding = 0;
+constexpr res::u32 kOverlay2dUboBinding = 0;
+
 // 清屏色：近乎黑。判"是不是背景"用 tol=6，容忍 RGBA8 量化。
 constexpr float kClearR = 0.02f;
 constexpr float kClearG = 0.02f;
@@ -237,6 +249,8 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
   std::unique_ptr<res::IBuffer> vb_keep;
   std::unique_ptr<res::IBuffer> vb2_keep;
   std::unique_ptr<res::IBuffer> ib_keep;
+  // t34 B：overlay2d / stroke_ribbon 的视口块现在是 UBO，不再是 push constant。
+  std::unique_ptr<res::IBuffer> ubo_keep;
   std::unique_ptr<res::IPipeline> pipe_keep;
   res::IPipeline* pipeline = nullptr;
   dev::u32 draw_vertices = 0;
@@ -309,6 +323,13 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     pipe_keep = std::move(pl.value());
     pipeline = pipe_keep.get();
     draw_indices = static_cast<dev::u32>(cube.indices.size());
+    // 相机 UBO（t34 B：原来是 128B push constant，std140 下同尺寸 128B）。
+    res::BufferDesc ubd;
+    ubd.size = 128;  // {mat4 view_proj, mat4 normal_matrix}
+    ubd.usage = res::BufferUsage::Uniform;
+    auto ub = device.create_buffer(ubd);
+    if (!ub.ok()) return ub.status();
+    ubo_keep = std::move(ub.value());
   } else if (scene == Scene::kStrokeRibbon) {
     // 一条斜向条带：4 个顶点组成两个三角形，四边全斜。
     mbp::StrokeVertex verts[4];
@@ -338,6 +359,13 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     pipe_keep = std::move(pl.value());
     pipeline = pipe_keep.get();
     draw_vertices = 4;
+    // 视口 UBO（t34 B：原来是 16B push constant）。
+    res::BufferDesc ubd;
+    ubd.size = 16;  // {vec2 viewport_size, vec2 pad}
+    ubd.usage = res::BufferUsage::Uniform;
+    auto ub = device.create_buffer(ubd);
+    if (!ub.ok()) return ub.status();
+    ubo_keep = std::move(ub.value());
   } else {  // kOverlay2d
     auto overlay = mbp::create_overlay2d();
     if (!overlay) return dev::Status::InitFailed("MSAA 像素用例: 创建覆盖层失败");
@@ -398,12 +426,25 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     v.stage = res::ShaderStage::Vertex;
     v.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dVS);
     v.size_bytes = magicblocks::shaders::kOverlay2dVSSize;
+    // entry_point 必须给：管线要指向 OpEntryPoint，空字符串会被
+    // PipelineDesc 校验直接拒掉（"Vertex 的 entry_point 为空"）。
+    v.entry_point = res::reflect::entry_point_name_for_symbol("kOverlay2dVS");
     od.stages.push_back(v);
     res::ShaderModule f;
     f.stage = res::ShaderStage::Fragment;
     f.spirv = reinterpret_cast<const std::uint8_t*>(magicblocks::shaders::kOverlay2dFS);
     f.size_bytes = magicblocks::shaders::kOverlay2dFSSize;
+    f.entry_point = res::reflect::entry_point_name_for_symbol("kOverlay2dFS");
     od.stages.push_back(f);
+    // 描述符槽位来自反射（t34 B：overlay2dVSpc 是 binding 0 的 16B UBO）。
+    // bind_uniform_buffer 读的是 desc().descriptorSlots 原始声明，不声明就绑不上。
+    {
+      auto slots = res::reflect::make_descriptor_slots(
+          res::reflect::EntryKey{"overlay", "overlay2dVS", "vertex"});
+      if (!slots.ok()) return slots.status();
+      od.descriptorSlots = slots.take();
+      od.sampled_texture_slots = 0;
+    }
     od.blend.enabled = true;
     od.blend.src_color = res::BlendFactor::One;
     od.blend.dst_color = res::BlendFactor::OneMinusSrcAlpha;
@@ -414,12 +455,20 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     od.raster.cull = res::CullMode::None;
     od.samples = samples > 1 ? samples : 1u;
     od.primitive = res::PrimitiveType::TriangleList;
-    od.push_constant_bytes = 8;  // viewport_size(vec2)
+    // t34 B：块已是 UBO，不再声明 push constant（push 尺寸由反射算出为 0）。
+    od.push_constant_bytes = 0;
     auto pl = device.create_pipeline(od);
     if (!pl.ok()) return pl.status();
     pipe_keep = std::move(pl.value());
     pipeline = pipe_keep.get();
     draw_indices = static_cast<dev::u32>(geo.indices.size());
+    // 视口 UBO（t34 B：原来是 8B push constant，std140 下块大小 16）。
+    res::BufferDesc ubd;
+    ubd.size = 16;  // {vec2 viewport_size}，std140 补齐到 16
+    ubd.usage = res::BufferUsage::Uniform;
+    auto ub = device.create_buffer(ubd);
+    if (!ub.ok()) return ub.status();
+    ubo_keep = std::move(ub.value());
   }
 
   auto cl = device.create_command_list();
@@ -471,7 +520,13 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     pc.normal_matrix[5] = 1.0f;
     pc.normal_matrix[10] = 1.0f;
     pc.normal_matrix[15] = 1.0f;
-    s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc);
+    // t34 B：l3SceneVSpc 已是 binding 0 的 128B UBO（{mat4 view_proj, mat4 normal_matrix}），
+    // 反射里 push_size 已归零。原来这里是 push_constants，管线没有 push 块时
+    // stage_mask 返回 0，会被 vulkan_command.cpp:466 拒掉（"只允许 Vertex|Fragment,得到 0"）。
+    // 块尺寸：std140 = 128B，C++ sizeof(ScenePC) = 32*4 = 128B，两边一致。
+    if (auto us = ubo_keep->upload(&pc, sizeof(pc)); !us.ok()) return us;
+    ubo_keep->flush_pending();
+    s = cmd->bind_uniform_buffer(ubo_keep->id(), kL3SceneUboBinding);
     if (!s.ok()) return s;
     cmd->bind_vertex_buffer(vb_keep->id(), 0, 0);
     cmd->bind_vertex_buffer(vb2_keep->id(), 1, 0);
@@ -481,8 +536,18 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     da.instance_count = 1;
     s = cmd->draw_indexed(da);
   } else if (scene == Scene::kStrokeRibbon) {
-    const float vps[4] = {static_cast<float>(kW), static_cast<float>(kH), 0.0f, 0.0f};
-    s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(vps), vps);
+    // t34 B：strokeRibbonVSpc 已是 binding 0 的 16B UBO（{vec2 viewport_size, vec2 pad}）。
+    // 原来这里是 push_constants，管线没有 push 块时 stage_mask 为 0，
+    // 会被 vulkan_command.cpp:466 拒掉（"只允许 Vertex|Fragment,得到 0"）。
+    struct VpUBO {
+      float viewport_size[2];
+      float pad[2];
+    } vps{};
+    vps.viewport_size[0] = static_cast<float>(kW);
+    vps.viewport_size[1] = static_cast<float>(kH);
+    if (auto us = ubo_keep->upload(&vps, sizeof(vps)); !us.ok()) return us;
+    ubo_keep->flush_pending();
+    s = cmd->bind_uniform_buffer(ubo_keep->id(), kStrokeRibbonUboBinding);
     if (!s.ok()) return s;
     cmd->bind_vertex_buffer(vb_keep->id(), 0, 0);
     res::DrawArgs da;
@@ -490,8 +555,16 @@ dev::Result<PixelRun> render_scene(dev::IRenderDevice& device, Scene scene, dev:
     da.instance_count = 1;
     s = cmd->draw(da);
   } else if (scene == Scene::kOverlay2d) {
-    const float vps[2] = {static_cast<float>(kW), static_cast<float>(kH)};
-    s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(vps), vps);
+    // t34 B：overlay2dVSpc 已是 binding 0 的 16B UBO（{vec2 viewport_size}，std140 补齐 16）。
+    struct VpUBO {
+      float viewport_size[2];
+      float pad[2];
+    } vps{};
+    vps.viewport_size[0] = static_cast<float>(kW);
+    vps.viewport_size[1] = static_cast<float>(kH);
+    if (auto us = ubo_keep->upload(&vps, sizeof(vps)); !us.ok()) return us;
+    ubo_keep->flush_pending();
+    s = cmd->bind_uniform_buffer(ubo_keep->id(), kOverlay2dUboBinding);
     if (!s.ok()) return s;
     cmd->bind_vertex_buffer(vb_keep->id(), 0, 0);
     cmd->bind_index_buffer(ib_keep->id(), res::IndexFormat::UInt32, 0);

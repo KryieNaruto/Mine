@@ -142,6 +142,18 @@ class SketchSession {
   std::unique_ptr<res::IBuffer> index_buffer_;
   // 每笔一条实例属性（世界矩阵 / 基色 / 粗糙度 / 金属度）。
   std::unique_ptr<res::IBuffer> instance_buffer_;
+  // 视图投影 + 法线矩阵的 UBO（t34 B：原来是 128B push constant）。
+  //
+  // 为什么必须换成 UBO：l3SceneTexturedVS 的 `PushConstants` 块在 .slang 里已经是
+  // `layout(std140, binding = 1) uniform`，反射里该入口的 push_size 为 0。
+  // 管线没有 push 块 → `push_constant_stage_mask()` 返回 0 →
+  // `ICommandList::push_constants` 在 vulkan_command.cpp:466 直接拒绝
+  // （"stage_mask 只允许 Vertex|Fragment，得到 0"）。
+  //
+  // 按 reflect 给的 binding 1 绑定（binding 0 是 uStampTex 采样器）。
+  std::unique_ptr<res::IBuffer> ubo_;
+  // 反射对账只做一次（结果缓存，不在每帧重算）。
+  bool ubo_binding_checked_ = false;
   std::vector<prim::InstanceAttribs> instances_;
   std::vector<std::uint32_t> first_index_;
   std::vector<std::uint32_t> index_count_;

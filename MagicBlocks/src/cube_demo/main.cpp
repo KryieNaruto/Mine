@@ -43,14 +43,18 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 
-// 与 shaders/cube.vert 的 push_constant 块一一对应。
-// SwiftShader 的 max_push_constant_size 只有 128 字节,两个 mat4 正好用满。
+// 与 shaders/cube.vert 的 **Uniform 块**一一对应（t34 B：原先是 push constant）。
+// std140 下两个 mat4 都是 16 字节对齐的连续 64 字节，块大小 128 与 C++ sizeof 一致。
 struct PushConstants {
   float view_proj[16];  // offset 0
   float world[16];      // offset 64
 };
-constexpr std::uint32_t kPushConstantBytes = sizeof(PushConstants);
-static_assert(kPushConstantBytes == 128, "push constant 必须是 128 字节");
+constexpr std::uint32_t kFrameUboBytes = sizeof(PushConstants);
+static_assert(kFrameUboBytes == 128, "每帧常量块必须是 128 字节（与反射的 128B 一致）");
+
+// t34 B：cubeVSpc 是 set 0 / binding 0 的 UNIFORM_BUFFER
+// （魔法数字来源：shaders/generated/magicblocks_shader_reflection.h 的 kCubeVSBindings）。
+constexpr std::uint32_t kCubeUboBinding = 0;
 
 // ---------------------------------------------------------------- 立方体几何
 //
@@ -263,8 +267,27 @@ res::PipelineDesc cube_pipeline_desc() {
   desc.depth.depthWrite = true;
   desc.depth.depthOp = res::CompareOp::Less;
 
-  // push constant:view_proj(64) + world(64) = 128 字节(SwiftShader 上限就是 128)
-  desc.push_constant_bytes = kPushConstantBytes;
+  // t34 B：cubeVSpc 已从 push constant 迁到 binding 0 的 128B UBO
+  // （{mat4 view_proj, mat4 world}，反射里 push_size 归零）。
+  //
+  // 两处都必须改，缺一不可：
+  //   1) desc 的 push 尺寸归零 —— 管线布局不再声明 push range；
+  //   2) desc 的 descriptorSlots 来自反射 —— `ICommandList::bind_uniform_buffer`
+  //      的闸门读的是 `desc().descriptorSlots` 原始声明
+  //      （vulkan_command.cpp:1110），不是管线内部 init() 合并后的表。
+  //      不声明就绑不上，报"当前管线没有声明命名槽位表"。
+  desc.push_constant_bytes = 0;
+  {
+    auto slots = magicblocks::resources::reflect::make_descriptor_slots(
+        magicblocks::resources::reflect::EntryKey{"debug", "cubeVS", "vertex"});
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[cube_demo] 反射产出 cubeVS 描述符槽位失败: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    desc.descriptorSlots = slots.take();
+    desc.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
+  }
   return desc;
 }
 
@@ -303,7 +326,10 @@ class CubeRenderer {
     // upload() 内部还要一次 Staging 分配,所以 Staging 桶也要预取。
     res::IMemoryAllocator* alloc = device_->memory_allocator();
     for (res::MemoryKind kind :
-         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging}) {
+         {res::MemoryKind::Vertex, res::MemoryKind::Index, res::MemoryKind::Staging,
+          // t34 B：每帧常量缓冲走 Uniform 桶 —— 它是**独立的**桶，
+          // 与 Vertex/Index 不共享页，所以必须单独预取，否则报"当前页无空位"。
+          res::MemoryKind::Uniform}) {
       if (auto s = alloc->reserve_pages(kind, 1); !s.ok()) {
         *err = "预取内存页失败: " + s.message;
         return false;
@@ -439,12 +465,38 @@ class CubeRenderer {
       *err = "bind_pipeline 失败: " + s.message;
       return false;
     }
-    // stage_mask 的位与 VkShaderStageFlagBits 对齐:Vertex=0x1,Fragment=0x10。
-    constexpr dev::u32 kStageVertex = 0x1u;
-    constexpr dev::u32 kStageFragment = 0x10u;
-    if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
-      *err = "push_constants 失败: " + s.message;
+    // t34 B：每帧常量从 push constant 迁到 binding 0 的 UBO。
+    //
+    // 为什么能安全用 UBO：这个块是**每帧一次**（每帧只有一块、draw 之前写一次），
+    // 所以同一帧里没有"后写盖前写"的风险。若将来变成逐 draw 变化，UBO 复用同一份
+    // 描述符集就会静默错值，那时必须改成每 draw 一份。
+    //
+    // 缓冲按帧新建（与 l3_cli 的 bind_frame_ubo 同一口径）：命令流只记句柄，
+    // 它必须活到 submit 之后，所以由 ubo_keep_ 持到下一次录制才释放。
+    if (auto rs = device_->memory_allocator()->reserve_pages(res::MemoryKind::Uniform, 1);
+        !rs.ok()) {
+      *err = "预取 Uniform 页失败: " + rs.message;
       return false;
+    }
+    {
+      res::BufferDesc ubd;
+      ubd.size = kFrameUboBytes;
+      ubd.usage = res::BufferUsage::Uniform;
+      auto ub = device_->create_buffer(ubd);
+      if (!ub.ok()) {
+        *err = "创建每帧常量缓冲失败: " + ub.message();
+        return false;
+      }
+      ubo_keep_ = std::move(ub.value());
+      if (auto s = ubo_keep_->upload(&pc, sizeof(pc)); !s.ok()) {
+        *err = "写每帧常量失败: " + s.message;
+        return false;
+      }
+      ubo_keep_->flush_pending();  // 同上:upload 只是入队
+      if (auto s = cmd->bind_uniform_buffer(ubo_keep_->id(), kCubeUboBinding); !s.ok()) {
+        *err = "bind_uniform_buffer 失败: " + s.message;
+        return false;
+      }
     }
     if (auto s = cmd->bind_vertex_buffer(vertex_buffer_->id(), 0, 0); !s.ok()) {
       *err = "bind_vertex_buffer 失败: " + s.message;
@@ -491,6 +543,9 @@ class CubeRenderer {
   std::unique_ptr<dev::IRenderTarget> target_;
   std::unique_ptr<res::IBuffer> vertex_buffer_;
   std::unique_ptr<res::IBuffer> index_buffer_;
+  // t34 B：每帧常量 UBO。命令流只记句柄，必须活到 submit 之后 —— 所以由成员持有，
+  // 下一次 record_into 开头才释放上一帧那块。
+  std::unique_ptr<res::IBuffer> ubo_keep_;
   std::unique_ptr<res::IPipeline> pipeline_;
   std::uint64_t pipeline_hash_ = 0;
   std::uint32_t index_count_ = 0;

@@ -68,6 +68,11 @@ dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
 }
 
 // 与 l3_cli 的 scene_pipeline_desc 同形的实例化 3D 管线（顶点 + 实例两路绑定）。
+//
+// t34 B：l3SceneVSpc 是 set 0 / binding 0 的 UNIFORM_BUFFER（128B）。
+// 数字来源：shaders/generated/magicblocks_shader_reflection.h 的 kL3SceneVSBindings。
+constexpr res::u32 kSceneUboBinding = 0;
+
 res::PipelineDesc instanced_pipeline_desc(dev::u32 samples) {
   res::PipelineDesc d;
   {
@@ -140,7 +145,26 @@ res::PipelineDesc instanced_pipeline_desc(dev::u32 samples) {
   d.raster.cull = res::CullMode::Back;
   d.samples = samples > 1 ? samples : 1u;
   d.primitive = res::PrimitiveType::TriangleList;
-  d.push_constant_bytes = 128;
+  // t34 B：l3SceneVSpc 已从 push constant 迁到 binding 0 的 128B UBO
+  // （std140 = 128，C++ sizeof(PC) = 128，两边一致；反射里 push_size 归零）。
+  // 两处必须一起改：
+  //   1) push 尺寸归零 —— 管线布局不再声明 push range。写死 128 会让
+  //      push_constant_stage_mask() 返回非 0，而 shader 根本没有 push 块，
+  //      校验层与驱动都不会报，只是静默错值。
+  //   2) descriptorSlots 来自反射 —— `bind_uniform_buffer` 的闸门读
+  //      `desc().descriptorSlots` 原始声明（vulkan_command.cpp:1110）。
+  d.push_constant_bytes = 0;
+  {
+    auto slots = magicblocks::resources::reflect::make_descriptor_slots(
+        magicblocks::resources::reflect::EntryKey{"scene", "l3SceneVS", "vertex"});
+    if (!slots.ok()) {
+      std::fprintf(stderr, "[steady] 反射产出 l3SceneVS 描述符槽位失败: %s\n",
+                   slots.status().message.c_str());
+      std::abort();
+    }
+    d.descriptorSlots = slots.take();
+    d.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
+  }
   return d;
 }
 
@@ -185,6 +209,9 @@ struct FrameRig {
   //   若 renderer 晚于它用过的资源析构，析构里会碰到已销毁的对象（SEH 0xC0000005）。
   std::unique_ptr<res::IBuffer> vb;
   std::unique_ptr<res::IBuffer> ib;
+  // t34 B：每帧相机常量 UBO（binding 0，128B）。**复用同一块**：稳态用例判的是
+  // 暖机之后桶页数不增长，每帧新建缓冲会让 Uniform 桶自己涨，等于用例自造噪音。
+  std::unique_ptr<res::IBuffer> ubo;
   std::unique_ptr<res::IPipeline> pipeline;
   std::unique_ptr<dev::IRenderTarget> target;
   std::unique_ptr<mbp::IMesh> mesh;
@@ -242,6 +269,17 @@ dev::Status build_rig(dev::IRenderDevice& device, dev::u32 instance_count, Frame
     return dev::Status::InitFailed("上传索引失败");
   }
   rig->ib->flush_pending();
+
+  // t34 B：每帧相机常量的容器（128B，binding 0）。一次建好、逐帧只 upload 覆盖，
+  // 所以暖机之后的稳态帧在 Uniform 桶上零新增。
+  {
+    res::BufferDesc ubd;
+    ubd.size = 128;  // {mat4 view_proj, mat4 normal_matrix}，std140 = C++ sizeof = 128
+    ubd.usage = res::BufferUsage::Uniform;
+    auto ub = device.create_buffer(ubd);
+    if (!ub.ok()) return ub.status();
+    rig->ubo = std::move(ub.value());
+  }
 
   // ⚠️ 不要用 mbp::create_mesh()：它内部调 buffer->write()，而 Vertex/Index 落在
   // **设备页桶**（CPU 不可映射），write() 会明确返回 Unsupported → create_mesh 返回
@@ -326,20 +364,23 @@ dev::Status run_one_frame(dev::IRenderDevice& device, FrameRig* rig) {
   pc.normal_matrix[5] = 1.0f;
   pc.normal_matrix[10] = 1.0f;
   pc.normal_matrix[15] = 1.0f;
-  // ⚠️ 顺序：push_constants 要求**已绑定管线**（录制期校验），而管线由 draw_mesh_instanced
-  // 自己绑定。所以这里先把管线绑上，再推常量，最后才画 —— 重复绑定同一条管线是合法的
-  // （不会额外产生 pipeline switch，因为驱动侧相同句柄）。
+  // ⚠️ 顺序：`bind_uniform_buffer` 要求**已绑定管线**（录制期校验），而管线由
+  // draw_mesh_instanced 自己绑定。所以这里先把管线绑上，再绑 UBO，最后才画 ——
+  // 重复绑定同一条管线是合法的（不会额外产生 pipeline switch，驱动侧同一句柄），
+  // 而 stage 位不满足同样的前置条件；这条前置条件在 UBO 迁移后**没有变**。
   s = cmd->bind_pipeline(rig->pipeline.get(), 0x5354'4541'4459ull);
   if (!s.ok()) return s;
-  // 阶段位**必须**从管线实际声明里取，不能手敲 `VERTEX|FRAGMENT`。
+  // t34 B：每帧相机常量从 push constant 迁到 binding 0 的 128B UBO。
+  // 原来 push_constants 在管线没有 push 块时 stage_mask 返回 0，
+  // 被 vulkan_command.cpp:466 拒掉（"只允许 Vertex|Fragment,得到 0"）。
   //
-  // l3SceneFS 不声明 push constant 块（push_size = 0），把 FRAGMENT 位一起推上去会被
-  // 录制期校验 fail-loud 拒绝：
-  //   "请求的阶段 0x11 超出了当前管线声明的 push stage 0x01"
-  // 本用例用的是 kL3SceneVS(128B, VERTEX) + kL3SceneFS(0B)——所以正确阶段位恰好是 0x01。
-  // 这条校验是对的：向一个没有 push 块的阶段推常量，在 Vulkan 上是 UB。
-  const dev::u32 push_stage = cmd->push_constant_stage_mask();
-  s = cmd->push_constants(push_stage, 0, sizeof(pc), &pc);
+  // ⚠️ 本用例守的是**稳态**：判据是暖机之后的桶页数不再增长。
+  // 这条 UBO 若每帧新建，Uniform 桶的已分配字节就会逐帧上涨 ——
+  // 那不是"回归"而是本用例自己造噪音。所以它由 rig 持有并**复用**同一块，
+  // 每帧只 upload 覆盖内容（缓冲大小不变，不新增页）。
+  if (auto us = rig->ubo->upload(&pc, sizeof(pc)); !us.ok()) return us;
+  rig->ubo->flush_pending();
+  s = cmd->bind_uniform_buffer(rig->ubo->id(), kSceneUboBinding);
   if (!s.ok()) return s;
 
   s = rig->renderer->draw_mesh_instanced(*cmd, 0x5354'4541'4459ull, rig->mesh.get(),

@@ -698,12 +698,34 @@ res::PipelineDesc textured_pipeline_desc() {
     push = pc.value()->size_bytes;
   }
   d.push_constant_bytes = push;
-  // binding 0 = uStampTex(反射已核对:VS/FS 都是 set0/binding0)。
-  d.descriptorSlots = {slot(0, DescriptorKind::Texture2D, kVert | kFrag)};
+  // t34 B：l3SceneTexturedVSpc 已从 push constant 迁到 **binding 1** 的 128B UBO，
+  // 而 binding 0 留给 uStampTex。所以这里的槽位表必须能同时表达"b0 纹理 + b1 UBO"，
+  // 手写单条 `{b0 Texture2D}` 会让 UBO 在 layout 里根本不存在 → 绑不上。
+  //
+  // 直接取反射（与 l3_cli / fsk_cli / sketch_session 同一口径），不再手写：
+  // make_descriptor_slots 会把该入口声明的全部 binding 都产出来。
+  // 说明：`bind_uniform_buffer` 的闸门读 `desc().descriptorSlots` 原始声明
+  // （vulkan_command.cpp:1110），所以这张表就是绑定能否成立的前提。
+  {
+    auto slots = mb::resources::reflect::make_descriptor_slots(
+        mb::resources::reflect::EntryKey{"scene", "l3SceneTexturedVS", "vertex"});
+    if (!slots.ok()) {
+      ADD_FAILURE() << "反射产出 l3SceneTexturedVS 描述符槽位失败: "
+                    << slots.status().message;
+      return d;
+    }
+    d.descriptorSlots = slots.value();
+    d.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
+  }
   return d;
 }
 
 constexpr res::u32 kDrawSide = 16;
+
+// t34 B：l3SceneTexturedVSpc 是 set 0 / **binding 1** 的 UNIFORM_BUFFER（128B），
+// binding 0 留给 uStampTex。数字来源：
+// shaders/generated/magicblocks_shader_reflection.h 的 kL3SceneTexturedVSBindings。
+constexpr res::u32 kTexturedUboBinding = 1;
 
 // 一次"上传 → 绑定 → 真的画"的完整帧。
 //
@@ -933,9 +955,36 @@ DrawFrame draw_textured_frame(dev::IRenderDevice& device, bool submit_flush) {
   pc.normal_matrix[5] = 1.0f;
   pc.normal_matrix[10] = 1.0f;
   pc.normal_matrix[15] = 1.0f;
-  if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
-    out.error = "push_constants: " + s.message;
-    return out;
+  // t34 B：每帧相机常量从 push constant 迁到 **binding 1** 的 128B UBO
+  // （std140 = 128，C++ sizeof(PC) = 128，两边一致）。原来的 push_constants
+  // 在管线没有 push 块时 stage_mask 返回 0，被 vulkan_command.cpp:466 拒掉。
+  //
+  // 每帧一次：本函数一次录制只发一个 draw，写一次共享给该 draw，安全。
+  // 缓冲由函数作用域持有 —— submit 在第 984 行、本函数返回之前发生。
+  std::unique_ptr<res::IBuffer> ubo_owner;
+  {
+    if (auto s = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !s.ok()) {
+      out.error = "reserve_pages(Uniform): " + s.message;
+      return out;
+    }
+    res::BufferDesc ubd;
+    ubd.size = sizeof(pc);
+    ubd.usage = res::BufferUsage::Uniform;
+    auto ub = device.create_buffer(ubd);
+    if (!ub.ok()) {
+      out.error = "create_buffer(ubo): " + ub.message();
+      return out;
+    }
+    ubo_owner = std::move(ub.value());
+    if (auto s = ubo_owner->upload(&pc, sizeof(pc)); !s.ok()) {
+      out.error = "ubo upload: " + s.message;
+      return out;
+    }
+    ubo_owner->flush_pending();  // upload 只是入队
+    if (auto s = cmd->bind_uniform_buffer(ubo_owner->id(), kTexturedUboBinding); !s.ok()) {
+      out.error = "bind_uniform_buffer: " + s.message;
+      return out;
+    }
   }
 
   if (auto s = cmd->bind_vertex_buffer(vb.value()->id(), 0); !s.ok()) {
