@@ -125,6 +125,36 @@ res::PipelineDesc named_desc(std::vector<DescriptorSlot> slots) {
   return d;
 }
 
+// skyFS 在 .slang 里**声明了**的两个槽位,值是反射的事实,不是这里编的:
+//   set=0 binding=1  skyFSpc        UNIFORM_BUFFER  block_bytes=64  stage=Frag
+//   set=0 binding=0  skyFSuSkyCube  Cube            count=1         stage=Frag
+//   (见 shaders/generated/magicblocks_shader_reflection.h 的 kSkyFSBindings)
+//
+// 【为什么这个常量必须存在 —— t40 守卫就是这么抓出来的】
+// 上面原先把 `push_constant_bytes` 改成从反射取,却把**描述符槽位**留着让人
+// 在用例里手写 `{Cube b0, Texture2D b3}`。于是这条管线声明了 skyFS 的字节码,
+// 却对 skyFS 真有的两个槽位只写了一个(还写了一个它没有的 b3)。
+// 以前没人报:反射兜底会悄悄把 b1 补进 layout,校验层不报 07988,而命令层按
+// 调用方那份表判,**b1 永远不会被绑** —— 正是"TheSky 的 inv_proj_rot 读全 0"。
+// t40 的 A ⊋ B 守卫把这件事变成了 `create_pipeline` 返回 Invalid。
+//
+// 现在改法跟 `push_constant_bytes` 那一段同一个口径:**从反射取**。
+// 用例仍可在这条基线上按需增删(它自己声明的 b3 是"调用方多声明"的方向,
+// 不触发守卫)。
+res::PipelineDesc sky_fs_desc() {
+  res::PipelineDesc d = named_desc({});
+  auto slots = mb::resources::reflect::make_descriptor_slots(
+      mb::resources::reflect::EntryKey{"sky", "skyFS", "fragment"});
+  if (slots.ok()) {
+    d.descriptorSlots = slots.take();
+  } else {
+    // 反射失败说明产物/表坏了,不是本用例要考的事;留空让建管线处如实报错。
+    std::fprintf(stderr, "[MB][l1_descriptor_test] 反射给不出 skyFS 的槽位表: %s\n",
+                 slots.status().message.c_str());
+  }
+  return d;
+}
+
 // 老通路(x1)的管线描述:单 binding 纹理数组。
 res::PipelineDesc legacy_desc(std::uint32_t slots) {
   res::PipelineDesc d = named_desc({});
@@ -481,16 +511,23 @@ TEST(DescriptorSlots, NamedTableCreatesOneDescriptorSetOnDevice) {
   auto d = require_sw_device();
   if (!d) return;
 
-  // 稀疏 binding(0 和 3):既验证"按 binding 号建布局",也验证不是按下标。
-  auto pd = named_desc({slot(0, DescriptorKind::Cube, kFrag),
-                        slot(3, DescriptorKind::Texture2D, kFrag)});
+  // 从 skyFS 的**真实**槽位表出发(b0 Cube + b1 UBO),再**加**一条稀疏 binding 3。
+  //
+  // 为什么要从真实表出发而不是自己拼 {Cube b0, Texture2D b3}:
+  // 这条管线的字节码就是 skyVS+skyFS,它真有的槽位是 b0/b1。自己拼一张只有 b0/b3
+  // 的表,等于"布局按反射建了 b1、调用方却说我没有 b1" —— t40 的守卫会(正确地)
+  // 拒掉它。用例要考的是"按 binding 号建布局、不是按下标",那条 b3 保留即可;
+  // b1 是这条管线的事实,不该为了凑用例删掉。
+  auto pd = sky_fs_desc();
+  pd.descriptorSlots.push_back(slot(3, DescriptorKind::Texture2D, kFrag));
   auto pr = d->create_pipeline(pd);
   ASSERT_TRUE(pr.ok()) << pr.message();
   res::IPipeline* p = pr.value().get();
 
   // 声明了槽位 → **恰好 1 个** set(裁定 X1:不做多集)。
   EXPECT_EQ(p->descriptor_set_count(), 1u);
-  EXPECT_EQ(p->declared_texture_slots(), 2u);
+  EXPECT_EQ(p->declared_texture_slots(), 3u)
+      << "skyFS 真实 2 槽 + 本用例加的 1 槽";
   EXPECT_EQ(p->sampled_texture_slots(), 0u) << "命名表通路的 sampled_texture_slots 必须为 0";
 
   auto* vp = dynamic_cast<backend::VulkanPipeline*>(p);
@@ -503,18 +540,22 @@ TEST(DescriptorSlots, NamedTableCreatesOneDescriptorSetOnDevice) {
   const res::DescriptorSlot* s0 = vp->descriptor_slot(0);
   ASSERT_NE(s0, nullptr);
   EXPECT_EQ(s0->kind, DescriptorKind::Cube);
+  const res::DescriptorSlot* s1 = vp->descriptor_slot(1);
+  ASSERT_NE(s1, nullptr);
+  EXPECT_EQ(s1->kind, DescriptorKind::UniformBuffer) << "skyFS 的 b1 是 skyFSpc";
   const res::DescriptorSlot* s3 = vp->descriptor_slot(3);
   ASSERT_NE(s3, nullptr);
   EXPECT_EQ(s3->kind, DescriptorKind::Texture2D);
-  EXPECT_EQ(vp->descriptor_slot(1), nullptr) << "没声明的 binding 必须查不到";
+  EXPECT_EQ(vp->descriptor_slot(2), nullptr) << "没声明的 binding 必须查不到";
 }
 
 TEST(DescriptorSlots, NamedBindSucceedsOnDevice) {
   auto d = require_sw_device();
   if (!d) return;
 
-  auto pd = named_desc({slot(0, DescriptorKind::Cube, kFrag),
-                        slot(3, DescriptorKind::Texture2D, kFrag)});
+  // 同 NamedTableCreatesOneDescriptorSetOnDevice:从 skyFS 的真实表出发 + 加 b3。
+  auto pd = sky_fs_desc();
+  pd.descriptorSlots.push_back(slot(3, DescriptorKind::Texture2D, kFrag));
   auto pr = d->create_pipeline(pd);
   ASSERT_TRUE(pr.ok()) << pr.message();
   res::IPipeline* p = pr.value().get();

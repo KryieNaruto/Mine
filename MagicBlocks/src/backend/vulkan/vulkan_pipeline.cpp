@@ -1410,6 +1410,97 @@ Status VulkanPipeline::init() {
       return Status::Invalid("VulkanPipeline: 反射合并后的描述符槽位表不合法: " + why);
     }
 
+    // ---------------------------------------------------------------
+    // ★ t40：A ⊋ B 分叉守卫 —— 「反射补进来的槽位，调用方没写进 B」= 硬失败。
+    //
+    // 【两张表】A = `descriptor_slots_`（上面刚合并完，**layout 按它建**）；
+    //           B = `desc_.descriptorSlots`（**调用方手写**，命令层用它做闸门）。
+    //
+    // 【为什么必须有这道守卫】上面那段"反射兜底"只往 A 里补，**不补 B**。
+    // 补进去的槽位：
+    //   · layout 里有 → 校验层认为声明齐全，不会报 07988；
+    //   · 命令层眼里不是命名槽位 → `bind_uniform_buffer` / `record_sampled_binding`
+    //     一进门就按 B 判，看到的是"这条管线没声明这个 binding"，于是**谁也不绑它**；
+    //   · 结果是那块 UBO 读全 0（相机不动 / 材质参数不生效）或那张纹理未定义，
+    //     而**所有计数器都正常**：没有 VUID、没有错误返回、帧率照涨。
+    // 这是"一个能判红的环节从未执行"的典型 —— 靠人读代码和 review 兜不住，
+    // 所以在这里把它变成一次明确的失败。
+    //
+    // 【为什么不只是 Debug 断言】tools/build.ps1:48 配的是
+    // `-DCMAKE_BUILD_TYPE=Release`，`assert()` 在该配置下被 NDEBUG 整条编译掉，
+    // 守卫会**静默消失**，而那正是要防的形态。所以这里不写 assert，只是普通
+    // 的 `return Status::Invalid(...)`：Debug / Release 走同一条代码路径，
+    // 没有 NDEBUG 分支，也没有"仅调试期生效"的开关。
+    //
+    // 【只覆盖实际要绑定的种类】Texture2D / Cube / StorageBuffer / UniformBuffer
+    // 四种都要靠命令层去绑，全部算在内。跳过的只有两种**本来就没有绑定通道**的：
+    //   · `count == 0`：占位槽，什么都不绑（validate 已拒，这里只是防御）；
+    //   · `stage_mask == 0`：没有任何阶段可见的死声明（validate 已拒）。
+    // 换句话说：**凡是不在这个名单里的，都不是"合法不绑"，而是漏了。**
+    //
+    // 【纯逻辑用例不受影响】整段在 `has_ctx_ && ctx_.device != VK_NULL_HANDLE`
+    // 分支内部：无设备态时反射兜底根本不跑，A 与 B 由同一段代码填出来（要么都空，
+    // 要么都是调用方那份），A ⊋ B 不可能成立。所以 `*_Pipeline` 那批用例的
+    // "调用方声明了什么"判据一字不变。
+    // 【为什么"纯老形态管线"要豁免】`descriptorSlots` 与 `sampled_texture_slots`
+    // 是**互斥**的两套声明（vulkan_pipeline.cpp:451 会拒掉同时非空）。一条管线若
+    // 只写 `sampled_texture_slots = N`（纯老形态、一个名字都不写），就是**明说**
+    // "我的描述符按数组下标访问，不走命名槽位表" —— 命令层那时走的是老分支
+    // （`vulkan_command.cpp:825-863` 的 `named == false` 路径，按
+    // `binding < declared_texture_slots()` 合成结论），本来就不读 B。
+    // 补进来的反射槽位在这种管线上**确实绑不上**（`bind_uniform_buffer` 会明确
+    // 拒绝，见 `vulkan_command.cpp:1237` 的注释），所以那不是"静默分叉"，
+    // 是"这套布局本来就没有这个能力"。把它报成 Invalid 只会让本来正确的老用例变红。
+    //
+    // 反过来，只要管线**写了任何一条** B（哪怕没写全），它就是在用命名槽位表，
+    // 这时漏掉反射声明的槽位才是真分叉 —— 守卫照报。
+    const bool pure_legacy = desc_.descriptorSlots.empty() && desc_.sampled_texture_slots > 0;
+    if (!pure_legacy) {
+      std::vector<const resources::DescriptorSlot*> missing;
+      for (const resources::DescriptorSlot& a : descriptor_slots_) {
+        // 只关心"真的需要命令层去绑"的槽位（见上）。
+        if (a.count == 0 || a.stage_mask == 0) continue;
+        if (resources::find_descriptor_slot_in_set(desc_.descriptorSlots, a.set, a.binding) !=
+            nullptr) {
+          continue;  // B 里有 → 一致，无事
+        }
+        missing.push_back(&a);
+      }
+      if (!missing.empty()) {
+        const auto kind_name = [](resources::DescriptorKind k) -> const char* {
+          switch (k) {
+            case resources::DescriptorKind::Texture2D: return "Texture2D";
+            case resources::DescriptorKind::Cube: return "Cube";
+            case resources::DescriptorKind::StorageBuffer: return "StorageBuffer";
+            case resources::DescriptorKind::UniformBuffer: return "UniformBuffer";
+          }
+          return "?";
+        };
+        std::string msg =
+            "VulkanPipeline: 描述符槽位两张表分叉 —— .slang 反射声明了、layout 也建上了，"
+            "但 PipelineDesc::descriptorSlots 里没有（命令层因此永远不会去绑它们）。";
+        msg += "缺 " + std::to_string(missing.size()) + " 个槽位：";
+        for (std::size_t i = 0; i < missing.size(); ++i) {
+          const resources::DescriptorSlot& a = *missing[i];
+          if (i != 0) msg += "；";
+          msg += "set=" + std::to_string(a.set) + " binding=" + std::to_string(a.binding) +
+                 " kind=" + kind_name(a.kind);
+          if (a.count != 1) msg += " count=" + std::to_string(a.count);
+          if (a.kind == resources::DescriptorKind::UniformBuffer) {
+            msg += " block_bytes=" + std::to_string(a.uniform_block_bytes);
+          }
+        }
+        msg +=
+            "。后果不是报错而是**静默**：布局里声明齐全，校验层不报 07988；"
+            "命令层按 PipelineDesc::descriptorSlots 判，谁也不会绑这些槽，"
+            "着色器读到全 0 或未定义值（相机不动 / 参数不生效）。"
+            "修法：把这几条写进 PipelineDesc::descriptorSlots，"
+            "推荐直接 `d.descriptorSlots = make_descriptor_slots(EntryKey{...}).take()` "
+            "让两边同源，而不是手抄一份。";
+        return Status::Invalid(msg);
+      }
+    }
+
     // ---- 同号 binding 上的"不同类型"要登记成 mutable ----
     //
     // 这一步是本节的收尾：上面把两阶段的两种类型都收进了 wants，但 layout 里
