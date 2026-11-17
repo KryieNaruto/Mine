@@ -530,6 +530,12 @@ TEST(Texture, CreateUploadAndReadbackRoundTrip) {
   res::IMemoryAllocator* a = d->memory_allocator();
   ASSERT_NE(a, nullptr);
   ASSERT_TRUE(a->reserve_pages(res::MemoryKind::Texture, 1).ok());
+  // 设备态上传要从 Staging 桶切一块 CPU 可写的暂存(t47:VkImage 落在一张
+  // DEVICE_LOCAL 的专用图像页上,CPU 写不进去,必须经 vkCmdCopyBufferToImage 搬)。
+  // 分配器**从不**自己触发 VMA,所以"用之前先 reserve_pages"是调用方的义务 ——
+  // 与下面读回那块 Staging 是同一个桶、同一条契约。以前上传拿纹理自己的
+  // HostVisible 子块当暂存,这条义务只落在读回一侧;t47 把上传也纳进来了。
+  ASSERT_TRUE(a->reserve_pages(res::MemoryKind::Staging, 1).ok());
 
   res::TextureDesc td;
   td.extent = {4, 3};
@@ -548,10 +554,6 @@ TEST(Texture, CreateUploadAndReadbackRoundTrip) {
   std::array<std::uint8_t, 48> pixels{};
   for (std::size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<std::uint8_t>(i * 5 + 7);
   ASSERT_TRUE(t->upload(pixels.data(), pixels.size(), 0).ok());
-
-  // 设备态读回要从 Staging 桶切一块 CPU 可见缓冲(R5),分配器不会自己触发 VMA,
-  // 所以调用方(未来是 L2 帧调度)必须先 reserve_pages。
-  ASSERT_TRUE(a->reserve_pages(res::MemoryKind::Staging, 1).ok());
 
   std::array<std::uint8_t, 48> back{};
   const dev::Status rb = t->readback_rgba8(back.data(), back.size());

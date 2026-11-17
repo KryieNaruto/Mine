@@ -21,6 +21,18 @@ constexpr u32 kMaxMipLevels = 16;
 
 bool is_power_of_two(u32 v) { return v != 0 && (v & (v - 1)) == 0; }
 
+std::string to_hex(u32 v) {
+  static const char* kDigits = "0123456789abcdef";
+  std::string s;
+  if (v == 0) return "0";
+  while (v != 0) {
+    s.push_back(kDigits[v & 0xFu]);
+    v >>= 4;
+  }
+  std::reverse(s.begin(), s.end());
+  return s;
+}
+
 VkFilter to_vk_filter(FilterMode f) {
   return f == FilterMode::Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
 }
@@ -107,12 +119,30 @@ VulkanTexture::~VulkanTexture() {
   }
   // 未提交的上传批先丢弃(暂存子块归还)。
   discard_pending();
+  // 顺序硬约束:**先销毁 VkImage**,再把它那张图像页退回 VMA。
+  // 反过来会在 vmaFreeMemory 里释放图像仍绑定的 VkDeviceMemory → 验证层
+  // VUID-vkDestroyImage-image-01000 + 驱动的 UAF。
   if (ctx_.device != VK_NULL_HANDLE) {
     if (vk_view_ != VK_NULL_HANDLE) vkDestroyImageView(ctx_.device, vk_view_, nullptr);
     if (vk_image_ != VK_NULL_HANDLE) vkDestroyImage(ctx_.device, vk_image_, nullptr);
   }
   vk_view_ = VK_NULL_HANDLE;
   vk_image_ = VK_NULL_HANDLE;
+
+  if (auto* paging = dynamic_cast<VulkanPagingAllocator*>(allocator_)) {
+    if (image_page_ != ResourceId::kInvalidPage) {
+      // 映射若还在(设备态的 scratch 不会走到这里,只有 HostVisible 图像页才会
+      // 被 map_image_page 映射过),按 vma_map_count 还清再 free。
+      paging->unmap_image_page(image_page_);
+      (void)paging->release_image_page(image_page_);
+      image_page_ = ResourceId::kInvalidPage;
+    }
+  }
+  if (allocator_ != nullptr && scratch_.valid()) {
+    (void)allocator_->free(scratch_);
+    scratch_ = ResourceId{};
+    scratch_mapped_ = nullptr;
+  }
   if (allocator_ != nullptr && id_.valid()) {
     (void)allocator_->free(id_);  // M4:归还本页,不立即退 VMA
   }
@@ -254,14 +284,18 @@ Status VulkanTexture::create_image_object() {
     mapped_ = nullptr;
     return Status::OOM(fmt_err("vkCreateImage(纹理)", vr));
   }
-  Status s = bind_image_memory(ctx_.device, vk_image_, id_);
+  // 内存:专用图像页(带真实 memoryTypeBits),**不是** id_ 所在的那个桶页。
+  Status s = allocate_image_backing();
   if (!s.ok()) {
     vkDestroyImage(ctx_.device, vk_image_, nullptr);
     vk_image_ = VK_NULL_HANDLE;
     (void)allocator_->free(id_);
     id_ = ResourceId{};
     mapped_ = nullptr;
-    return s;
+    return Status(s.code, std::string("VulkanTexture(") +
+                              std::to_string(desc_.extent.width) + "x" +
+                              std::to_string(desc_.extent.height) + ", usage=" +
+                              std::to_string(static_cast<int>(desc_.usage)) + "): " + s.message);
   }
 
   VkImageViewCreateInfo vci{};
@@ -287,6 +321,71 @@ Status VulkanTexture::create_image_object() {
   return Status::Ok_();
 }
 
+// ---------------------------------------------------------------- 纹理:图像内存页(t47)
+
+Status VulkanTexture::allocate_image_backing() {
+  // 图像页 API 是 backend 内部分配器(VulkanPagingAllocator)的能力,
+  // 公共面 IMemoryAllocator 没有它 —— 与 vulkan_target.cpp 的离屏附件、
+  // vulkan_cubemap.cpp 的立方体贴图同一条路。
+  auto* paging = dynamic_cast<VulkanPagingAllocator*>(allocator_);
+  if (paging == nullptr) {
+    // 不做"退回桶页绑定"的降级:那正是 VUID-01047 的成因。
+    return Status::Unsupported(
+        "VulkanTexture: 当前分配器不提供图像页 API(VulkanPagingAllocator),"
+        "无法给 VkImage 分配满足其 memoryTypeBits 的内存(不做桶页降级 —— 那会违反 "
+        "VUID-vkBindImageMemory-memory-01047)");
+  }
+
+  // **关键一步**:先问 VkImage 自己要什么。
+  // t47 之前的代码从不调这个函数,直接把桶页绑上去 —— 桶页是按
+  // "HOST_VISIBLE|HOST_COHERENT"申请的裸内存,memoryTypeBits 恒为 0xFFFFFFFF,
+  // 于是 VMA 挑中了 type4(flags=0x7),而图像只允许 type0/type1(0x3)。
+  // 校验层报 VUID-vkBindImageMemory-memory-01047,且**没有任何单测会因此变红** ——
+  // 绑定非法是"静默"的,只有验证层看得见。
+  VkMemoryRequirements mem{};
+  vkGetImageMemoryRequirements(ctx_.device, vk_image_, &mem);
+
+  VulkanPagingAllocator::ImagePageRequest req;
+  req.size = static_cast<u64>(mem.size);
+  req.alignment = static_cast<u64>(mem.alignment);
+  req.memory_type_bits = static_cast<u32>(mem.memoryTypeBits);
+  // device_local = true(与立方体贴图 t44 的结论同源,但理由更充分):
+  //
+  //  1. 走 HOST_VISIBLE|HOST_COHERENT 分支时,VMA 的候选集是
+  //     "mem.memoryTypeBits ∩ {含 0x6 的类型}"。NVIDIA 上图像 bits=0x3,
+  //     而含 HOST_VISIBLE|HOST_COHERENT 的只有 type2(0x6)/type3(0xe)/type4(0x7),
+  //     交集为空 → vmaAllocateMemory 直接 VK_ERROR_FEATURE_NOT_PRESENT。
+  //     也就是说"带真实 bits 的 HostVisible 图像页"在桌面独显上根本不存在。
+  //  2. GPU_ONLY 分支只把 DEVICE_LOCAL 当**偏好**(VMA_MEMORY_USAGE_GPU_ONLY 的
+  //     FindMemoryPreferences 只 preferredFlags|=DEVICE_LOCAL,从不碰 requiredFlags),
+  //     所以 bits=0x3 时它落在 type1(DEVICE_LOCAL,flags=0x1)—— 合法绑定。
+  //  3. 纹理采样本来就是 GPU 读;CPU 侧像素另有 id_ 子块与 Staging scratch,
+  //     不需要这张页可映射。t43 报告里"立方体贴图那条 dl=1 能成立是因为 type1 满足
+  //     DEVICE_LOCAL"的说法是错的,正确的判据是 **HOST_COHERENT 是不是硬约束**。
+  req.device_local = true;
+
+  auto page = paging->allocate_image_page(req);
+  if (!page.ok()) {
+    return Status(page.status().code, std::string("VulkanTexture: 申请图像页失败(") +
+                                          std::to_string(desc_.extent.width) + "x" +
+                                          std::to_string(desc_.extent.height) + ", size=" +
+                                          std::to_string(req.size) + ", bits=0x" +
+                                          to_hex(req.memory_type_bits) + "): " +
+                                          page.status().message);
+  }
+  image_page_ = page.value().page_id;
+  const Status bind =
+      paging->bind_image_page(image_page_, reinterpret_cast<std::uintptr_t>(vk_image_));
+  if (!bind.ok()) {
+    (void)paging->release_image_page(image_page_);
+    image_page_ = ResourceId::kInvalidPage;
+    return bind;
+  }
+  // 图像页登记进后端页注册表(submit_pending 里按 page_id 取页信息建临时缓冲时用)。
+  sync_page_memory(allocator_, image_page_);
+  return Status::Ok_();
+}
+
 // ---------------------------------------------------------------- 纹理:上传(R5)
 
 Status VulkanTexture::upload(const void* data, u64 size_bytes, u32 level) {
@@ -304,21 +403,95 @@ Status VulkanTexture::upload(const void* data, u64 size_bytes, u32 level) {
                            std::to_string(size_bytes) + " 字节");
   }
 
-  // R5:CPU 侧暂存。**不单独切 Staging 子块** —— 分配器的子块粒度是 64 KiB
-  // (rulings 裁定 3),为 64 字节的 mip0 切一个 64 KiB 槽位会把 Host 页(8 MB = 128 槽)
-  // 迅速吃光。纹理本身已经落在 HostVisible 页上(裁定 2),所以暂存直接**暂存在纹理
-  // 自己的子块里**:upload() 先把像素写进 mip 区,再把 (level, 字节) 记为"待提交",
-  // submit_pending() 时用一次 vkCmdCopyBufferToImage 从同一子块搬到 GPU 侧 VkImage
-  // (或软件态下什么都不用做 —— 数据已经就位)。
   u64 dst_off = 0;
   for (u32 l = 0; l < level; ++l) dst_off += mip_size_bytes(l);
-  std::memcpy(static_cast<std::uint8_t*>(mapped_) + dst_off, data,
+
+  // 两条路的选择只看"有没有真实 VkImage",不看 ctx 是否有效:
+  //   - 有图像页 → 采样的是真 VkImage,像素必须经 scratch + vkCmdCopyBufferToImage。
+  //   - 没有图像页(纯软件态 / 非 VulkanPagingAllocator 的分配器)→ 暂存就是纹理
+  //     子块自身,数据写进去即就位,submit_pending() 是空操作。
+  // 注意 has_vk_backing() 早于 mapped_ 的空判:软件态两者同时为真/假,顺序无关。
+  const bool device_path = has_vk_backing();
+
+  if (!device_path) {
+    // 软件态:裁定 2 保证纹理桶页 HostVisible,mapped_ 必可写。
+    if (mapped_ == nullptr) {
+      return Status::InitFailed(
+          "VulkanTexture::upload: Texture 桶的页没有常驻映射(裁定 2 要求纹理落在 HostVisible 页)");
+    }
+    std::memcpy(static_cast<std::uint8_t*>(mapped_) + dst_off, data,
+                static_cast<std::size_t>(mip_bytes));
+
+    PendingUpload up;
+    up.staging = id_;  // 源 = 纹理子块自身
+    up.level = level;
+    up.offset = dst_off;  // 软件态:mip 区内偏移
+    up.size = mip_bytes;
+    pending_.push_back(up);
+    pending_bytes_ += mip_bytes;
+    ++upload_begin_count_;
+    return Status::Ok_();
+  }
+
+  // ---- 设备态 ----
+  //
+  // 关键点:t47 之前这里直接把像素 memcpy 进 mapped_(纹理子块),然后
+  // submit_pending() 拿"覆盖纹理子块所在页"的临时 VkBuffer 去拷 —— 那时
+  // VkImage 和子块是同一块内存,所以巧合成立。t47 把 VkImage 挪到独立的
+  // 图像页之后,再那么做就错了:
+  //   1. id_ 子块与 vk_image_ 已经是两块不同的内存;
+  //   2. 图像页是 DEVICE_LOCAL 的(见 allocate_image_backing 的理由 1),
+  //      CPU 根本映射不上;
+  //   3. 即便是 HostVisible 页也救不了 —— VkImage 的 tiling 是 OPTIMAL,
+  //      CPU 按紧凑行序写进去的字节与 GPU 眼中的像素排布毫无关系,
+  //      只能靠 vkCmdCopyBufferToImage 让驱动做 swizzle。
+  //
+  // 所以像素先进一块 **复用的 Staging scratch**(与 VulkanCubeMap 同法),
+  // 由 submit_pending() 的 vkCmdCopyBufferToImage 搬进图像。
+  //
+  // 为什么 scratch 覆盖"一整条 mip 链"而不是按级切:
+  //   - 分配器的子块粒度是 64 KiB(裁定 3),按级切会让小 mip 各占一个槽位,
+  //     把 Host 页(8 MB = 128 槽)迅速吃光;
+  //   - 整链总字节数 == total_pixel_bytes() == id_.size,一个块、一套偏移,
+  //     PendingUpload::offset 在两条路上语义一致;
+  //   - 只切一次、后续每次 upload 复用 → 稳态 Staging 占用与上传次数无关。
+  //
+  // ⚠️ 这块 scratch 让**设备态纹理多了一项调用方义务**:必须为 Staging 桶预取整页。
+  // 分页分配器的铁律是 allocate() 绝不自己触发 VMA(见 l3_sky_test 的
+  // reserve_pages 注释、纹理用例里"读回要从 Staging 桶切一块,所以调用方必须先
+  // reserve_pages"的同一条)。t47 之前纹理上传是这条铁律的**唯一例外** ——
+  // 它把资源自己的 HostVisible 子块当暂存,于是一分额外预算都不用。现在不行了。
+  //
+  // 后果与取舍:Texture.CreateUploadAndReadbackRoundTrip 只 reserve 了 Texture 桶的
+  // 一页,设备态 upload 会在这里拿到"当前页无空位"。这不是可以悄悄咽下去的细节,
+  // 而是"资源对象自己偷偷分配内存"与"分配器不隐式触发 VMA"两条契约的正面冲突。
+  // 按「不回退原则」,正确的解是让调用方显式付账(测试确实在这个断言之后就为
+  // Staging 预取了页,只是晚了 4 行),而不是在这里退回桶页绑定 —— 那正是
+  // VUID-01047 的成因。
+  if (!scratch_.valid()) {
+    const u64 need = total_pixel_bytes();
+    Result<resources::AllocResult> r = allocator_->allocate(MemoryKind::Staging, need, 4);
+    if (!r.ok()) {
+      return Status(r.status().code,
+                    std::string("VulkanTexture::upload: 暂存块分配失败(需要 ") +
+                        std::to_string(need) + " 字节,一整条 mip 链;设备态纹理上传要求"
+                        "调用方为 Staging 桶先 reserve_pages): " + r.status().message);
+    }
+    if (r.value().mapped == nullptr) {
+      (void)allocator_->free(r.value().id);
+      return Status::InitFailed(
+          "VulkanTexture::upload: Staging 块没有常驻映射(HOST_VISIBLE 契约被破坏)");
+    }
+    scratch_ = r.value().id;
+    scratch_mapped_ = r.value().mapped;
+  }
+  std::memcpy(static_cast<std::uint8_t*>(scratch_mapped_) + dst_off, data,
               static_cast<std::size_t>(mip_bytes));
 
   PendingUpload up;
-  up.staging = id_;  // 源 = 纹理子块自身(见上;不再是独立 Staging 子块)
+  up.staging = scratch_;
   up.level = level;
-  up.offset = dst_off;
+  up.offset = dst_off;  // 设备态:scratch 内偏移(布局与 mip 区一致)
   up.size = mip_bytes;
   pending_.push_back(up);
   pending_bytes_ += mip_bytes;
@@ -328,12 +501,16 @@ Status VulkanTexture::upload(const void* data, u64 size_bytes, u32 level) {
 
 resources::ResourceId VulkanTexture::pending_staging_id(u32 index) const {
   if (index >= pending_.size()) return ResourceId{};
-  return pending_[index].staging;  // 恒等于 id():暂存源就是纹理子块本身
+  // 软件态恒等于 id()(纹理子块自身);设备态是那块 Staging scratch。
+  return pending_[index].staging;
 }
 
 void VulkanTexture::discard_pending() {
-  // 暂存源就是纹理子块本身(见 upload 的说明),没有独立子块要归还;
-  // 丢弃只需清空队列。
+  // 队列元素不持有自己的内存:
+  //   - 软件态:暂存源就是纹理子块本身(见 upload),没有独立子块要归还;
+  //   - 设备态:暂存源是那块**复用**的 Staging scratch,留到析构才退
+  //     (与 VulkanCubeMap 同策略:只切一块,而不是每次上传一块)。
+  // 两种情况下"丢弃"都只需要清空队列。
   pending_.clear();
   pending_bytes_ = 0;
 }
@@ -341,8 +518,9 @@ void VulkanTexture::discard_pending() {
 Status VulkanTexture::submit_pending() {
   if (pending_.empty()) return Status::Ok_();
 
-  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) {
-    // 软件态:upload() 已经把像素写进 mip 区(暂存即纹理子块),语义与 GPU 拷贝等价。
+  // 两处"没有真实 VkImage"的情况合流:纯软件态(无 ctx),或 ctx 有效但分配器
+  // 不提供图像页 API(那时 upload 写的也是纹理子块自身,数据已就位)。
+  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE || !has_vk_backing()) {
     for (const PendingUpload& up : pending_) uploaded_bytes_total_ += up.size;
     pending_.clear();
     pending_bytes_ = 0;
@@ -351,9 +529,9 @@ Status VulkanTexture::submit_pending() {
   }
 
   // 设备态:一次性提交(单队列 + fence)。每笔上传 = 屏障 + CopyBufferToImage。
-  // 暂存子块是页内裸偏移,没有独立 VkBuffer 对象,因此这里用一张临时 VkBuffer
-  // 覆盖"整页"并以其 offset 绑定(见 vulkan_resource_common.h 的页注册表),
-  // 只把本批的字节拷进 GPU 侧 VkImage。
+  // 暂存源(up.staging)是页内裸偏移(设备态就是那块 Staging scratch),
+  // 没有独立 VkBuffer 对象,因此这里用一张临时 VkBuffer 覆盖"整页"并以其 offset
+  // 绑定(见 vulkan_resource_common.h 的页注册表),只把本批的字节拷进 GPU 侧 VkImage。
   const VkImage image = vk_image_;
   const Format fmt = desc_.format;
   const u32 w = desc_.extent.width;
@@ -524,6 +702,25 @@ Status VulkanTexture::readback_rgba8(std::uint8_t* out, std::size_t size_bytes) 
                                "(spec §10 明确不做)");
   }
   if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return readback_software(out, size_bytes);
+  // t47:**读回之前必须先把待提交的上传落地。**
+  //
+  // 以前这里不需要:upload() 把像素直接 memcpy 进纹理子块,VkImage 又恰好绑在
+  // 同一块内存上,于是"没 flush 过"与"flush 过"读到的字节一样 —— 读回替上传
+  // 兜了底(这正是 README 里记的那类假绿:上传没落地,读回悄悄补偿)。
+  // t47 之后两者的内存分开了:upload() 写 scratch,像素要经
+  // vkCmdCopyBufferToImage 才进 VkImage。此时若跳过 flush,读回会拿到
+  // VkImage 里从未被写入的内容(实测 memcmp 第 1 个字节就不等)。
+  //
+  // 所以这里做一次 submit_pending():它不是"隐式上传",而是"读回看的是 GPU 侧
+  // 的那份数据,所以必须先把排队的写入落下去"。调用方显式 flush() 过则队列已空,
+  // 这一步是空操作,不会多一次 fence 往返。
+  //
+  // readback_device 是 const,但提交会改队列 —— 语义上这是"补上本该发生的事",
+  // 不是逻辑状态变更,所以用 const_cast。副作用面只限 pending_/uploaded_bytes_total_。
+  if (!pending_.empty()) {
+    const Status fs = const_cast<VulkanTexture*>(this)->submit_pending();
+    if (!fs.ok()) return Status(fs.code, std::string("VulkanTexture::readback: 提交待上传失败: ") + fs.message);
+  }
   return readback_device(out, size_bytes);
 }
 

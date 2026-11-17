@@ -12,6 +12,8 @@
 //     注意:纹理上传**不**额外切 Staging 子块(64 KiB 粒度会让小 mip 浪费整个槽位),
 //     暂存同缓冲区语义由纹理自己的 HostVisible 子块承担;缓冲侧的上传(R5 的
 //     Upload.StagingGoesThroughAllocator)在 VulkanBuffer 里严格走 Staging 桶。
+//     **设备态是例外**(t47):那里 VkImage 落在一张专用图像页上,像素改由一块
+//     复用的 Staging scratch 承担,详见 allocate_image_backing 与 upload 的注释。
 //   - **读回口径**:行序自左上、逐像素 R,G,B,A,与 IRenderTarget::readback_rgba8
 //     一致(golden 可以两者混用)。深度格式 → Unsupported(明确报错)。
 //   - **采样器**:SamplerDesc 的 filter/mip_filter/wrap/compare 逐项校验,
@@ -53,7 +55,8 @@ class VulkanTexture final : public ITexture {
  public:
   // 纯软件态:用父分配器已预取的 Texture 桶页,不建 VkImage。
   VulkanTexture(resources::IMemoryAllocator* allocator, const TextureDesc& desc);
-  // 设备态:额外建真实 VkImage 并绑定到子块所在页的偏移处。
+  // 设备态:像素仍走 Texture 桶子块(CPU 侧),另建真实 VkImage 落在一张
+  // 满足其 VkMemoryRequirements 的专用图像页上(t47)。
   VulkanTexture(const VulkanContext& ctx, resources::IMemoryAllocator* allocator,
                 const TextureDesc& desc);
 
@@ -85,6 +88,8 @@ class VulkanTexture final : public ITexture {
   bool has_vk_view() const { return vk_view_ != VK_NULL_HANDLE; }
   VkImageView vk_view() const { return vk_view_; }
   VkFormat vk_format() const { return vk_format_; }
+  // 设备态的真实图像页(allocate_image_page 给的专用页);软件态恒 kInvalidPage。
+  u32 image_page_id() const { return image_page_; }
 
   u32 page_id() const { return id_.page_id; }
   // 某 mip 级的紧凑字节数(行间无 padding;单测算期望长度用)。
@@ -101,8 +106,11 @@ class VulkanTexture final : public ITexture {
   // 的 mip0 占一个 64 KiB 槽位会把 Host 页(8 MB = 128 槽)迅速吃光;纹理本身已在
   // HostVisible 页上(裁定 2),所以 CPU 侧暂存直接用纹理自己的子块。
   // 因此这个数恒为 0,保留它是为了让单测显式断言"没有额外 Staging 分配"。
+  // (设备态需要一块 Staging scratch 承载像素 → 见 pending_staging_id;那块 scratch
+  //  在 VulkanTexture 生命周期内只切一次并反复复用,不是"每次上传切一块",所以
+  //  这条"没有额外 Staging 分配"的契约在稳态下仍然成立。)
   u64 staging_alloc_count() const { return 0; }
-  // 待提交上传的暂存源恒为纹理子块自身(== id())。
+  // 待提交上传的暂存源:软件态 == id()(纹理子块自身);设备态 == scratch_。
   ResourceId pending_staging_id(u32 index) const;
   // 最近一次提交失败的原因(空 = 全部成功)。
   const std::string& upload_commit_error() const { return commit_error_; }
@@ -111,18 +119,33 @@ class VulkanTexture final : public ITexture {
   // 失败不重试;已成功的部分计入 uploaded_bytes_total。
   device::Status submit_pending();
   // 丢弃尚未提交的上传批(整帧取消),归还暂存子块。
+  // (设备态的 Staging scratch 保留到析构为止,与 ICubeMap 的 scratch 同一策略:
+  //  六次上传只切一块,而不是每次一块。)
   void discard_pending();
 
  private:
   struct PendingUpload {
     ResourceId staging{};
     u32 level = 0;
-    u64 offset = 0;  // mip 级内的字节偏移
+    u64 offset = 0;  // 级内字节偏移(软件态是 mip 区偏移;设备态是 scratch 内偏移)
     u64 size = 0;
   };
 
   device::Status allocate_block();
   device::Status create_image_object();
+  // 设备态专用:按 VkImage 的**真实** VkMemoryRequirements 要一张满足其
+  // memoryTypeBits 的专用图像页并把 VkImage 绑上去(t47)。
+  //
+  // 为什么不能用桶页:t47 之前这里走的是 bind_image_memory(vk_image_, id_),
+  // 把 VkImage 绑到 MemoryKind::Texture 桶页上按 id_.offset 定位。可桶页是
+  // alloc_page_storage 里**没有 VkImage 可参照**时申请的裸内存,它的
+  // req.memoryTypeBits 恒为 0xFFFFFFFF(见该函数注释),VMA 因此在"必须
+  // HOST_VISIBLE|HOST_COHERENT"的约束下挑了 type4(flags=0x7),
+  // 而图像自己只允许 type0/type1(0x3)→ 校验层 VUID-vkBindImageMemory-memory-01047。
+  // 那是"绑定那一刻才知道、且从不被检查"的越界,只能靠把图像的要求前馈给
+  // 分配器来根治。
+  device::Status allocate_image_backing();
+  bool has_vk_backing() const { return image_page_ != ResourceId::kInvalidPage; }
   device::Status commit_staging();
   // 读回辅助:把 mip 0 的像素搬进 dst(dst 是紧凑 RGBA8)。
   device::Status readback_device(std::uint8_t* out, std::size_t size_bytes) const;
@@ -136,6 +159,23 @@ class VulkanTexture final : public ITexture {
   ResourceId id_{};
   void* mapped_ = nullptr;
   u64 texel_bytes_ = 0;
+
+  // ---- 设备态的内存来源(t47)----
+  //
+  // 设备态里同一张纹理有**两份**内存,各司其职,都不与别的资源共享:
+  //   1. id_(MemoryKind::Texture 桶子块,HostVisible 页):CPU 侧的像素影子。
+  //      upload() 的整级替换语义写在这里,readback 也从这里读,布局是紧凑 mip 链。
+  //      **它不再被 VkImage 绑定**(t47 之前绑的是它 → VUID-01047)。
+  //   2. image_page_(allocate_image_page 给的专用页):VkImage 的真正宿主,按
+  //      VkMemoryRequirements 申请,memoryTypeBits 前馈给 VMA,所以绑定必然合法。
+  // 两者的一致性由 upload()/submit_pending() 的拷贝保证。
+  u32 image_page_ = ResourceId::kInvalidPage;
+  // 像素的 CPU 可写暂存(MemoryKind::Staging 桶)。设备态下不能拿 image_page_
+  // 当暂存:那是裸的 VkImage 内存(可能 DEVICE_LOCAL),且 VkImage 的 tiling 是
+  // OPTIMAL,CPU 按紧凑行序写进去的字节与 GPU 眼中的像素排布无关。
+  // 一块 scratch 覆盖**一整条 mip 链**,在纹理生命周期内只切一次、反复复用。
+  ResourceId scratch_{};
+  void* scratch_mapped_ = nullptr;
 
   VkFormat vk_format_ = VK_FORMAT_UNDEFINED;
   VkImage vk_image_ = VK_NULL_HANDLE;
