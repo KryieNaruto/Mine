@@ -230,6 +230,59 @@ Status build_ibl_prefiltered(const IblEnvironment& env, const IblConfig& config,
                              IblCubeMips* out);
 Status build_ibl_brdf_lut(const IblConfig& config, IblTexture2D* out);
 
+// ---------------------------------------------------------------- 可分帧的切片
+//
+// 为什么还需要这一组：上面三个入口是"一口气算完"。哪怕拆成三段，单段
+// （BRDF LUT）在手机上仍是**秒级**，而 init 是在**主线程、第一帧之前**跑的 ——
+// 也就是说启动画面会卡住这么久。规矩是"不许用 waitidle 等烘焙完成"，同理
+// 也不该让主线程干等 CPU 烘焙。
+//
+// 所以把 LUT 的积分**按行切片**：调用方每帧给一个 CPU 时间预算（微秒），
+// 算到预算用完就返回 NotReady，下一帧接着算，直到 Done。全程不阻塞 GPU、
+// 不等待任何 fence —— 与渲染并行。
+//
+// 语义：
+//   - 调用方负责在两次调用之间**持有** BrdfLutCook（它是纯 CPU 状态）；
+//   - 每次调用沿用 cook 里记下的 config 与进度，传进来的 config 只在第一次
+//     （或进度为 0）时被采纳；中途换 config 会被拒绝（返回 Invalid），
+//     否则会拼出"上半块用旧参数、下半块用新参数"的表；
+//   - budget_us == 0 表示"不设预算，算完为止"（等价于 build_ibl_brdf_lut）；
+//   - 返回 Done 时 out 里是完整可上传的表，且**逐字节等于**
+//     build_ibl_brdf_lut 的结果（切片只改"什么时候算"，不改"算什么"）。
+enum class CookState { NotReady, Done };
+
+struct BrdfLutCook {
+  IblConfig config{};
+  bool started = false;
+  u32 next_row = 0;      // 下一次要算的行
+  u32 samples = 0;       // 本次烘焙使用的样本数(已解析)
+  IblTexture2D lut{};    // 逐步填满的输出
+  // 采样序列缓存：Hammersley 与方位角 (sin,cos) 只依赖 i，跨调用复用。
+  std::vector<float> xi_table;
+  std::vector<float> sc_table;
+};
+
+Status cook_ibl_brdf_lut(BrdfLutCook* cook, const IblConfig& config, u32 budget_us,
+                         IblTexture2D* out, CookState* state);
+
+// 同理，预滤波也切片（按 面 × 行）。它是"换天空盒"时的真实代价
+// （桌面 Release 实测约 0.5 秒，真机约 8.7 秒），必须能分帧。
+struct PrefilterCook {
+  IblConfig config{};
+  bool started = false;
+  IblCubeMips cube{};
+  u32 next_mip = 0;   // 当前 mip 级
+  u32 next_face = 0;  // 当前面
+  u32 next_row = 0;   // 当前面内行
+  // 每个 mip 级的采样序列缓存(每个 mip 的样本数不同)。
+  std::vector<float> xi_table;
+  std::vector<float> sc_table;
+};
+
+Status cook_ibl_prefiltered(PrefilterCook* cook, const IblEnvironment& env,
+                            const IblConfig& config, u32 budget_us, IblCubeMips* out,
+                            CookState* state);
+
 // ---------------------------------------------------------------- 上传
 
 // 把 IblCubeMips 传成一个可采样的 R1 立方体贴图(格式 RGBA8_UNORM,mip 链完整)。

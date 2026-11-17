@@ -88,7 +88,15 @@ VulkanCommandList::VulkanCommandList() : has_ctx_(false) {}
 VulkanCommandList::VulkanCommandList(const VulkanContext& ctx) : ctx_(ctx), has_ctx_(true) {}
 
 VulkanCommandList::~VulkanCommandList() {
+  // 顺序:先结束/释放命令缓冲(它会引用下面那些 pass 对象),再销毁 pass 对象。
+  //
+  // ★ release_pass_targets() 这一行不能省。destroy_vk_command_buffer() 只清
+  //   "当前这一组"句柄;一条命令列表录过多个 pass 时,前面那些组已经被
+  //   retire_pending_pass_targets() 挪进队列,只有 release_pass_targets() 会放它们。
+  //   少调一次 = 每多录一个 pass 漏 3 个对象(VkImageView / VkRenderPass /
+  //   VkFramebuffer),设备销毁时校验层报 VUID-vkDestroyDevice-device-05137。
   destroy_vk_command_buffer();
+  release_pass_targets();
 }
 
 Status VulkanCommandList::init() {
@@ -644,6 +652,26 @@ Status VulkanCommandList::begin_pass(const RenderPassDesc& pass) {
     const bool simple_shape = target_samples == 1 && !target_has_depth;
     VkImage color = simple_shape ? target_color_image(pass.target) : VK_NULL_HANDLE;
     if (color != VK_NULL_HANDLE) {
+      // 【多 pass 换目标：先把上一组句柄结清，再覆盖】
+      //
+      // vk_render_pass_ / vk_framebuffer_ / vk_color_view_ 是**一组**单成员，
+      // 本函数每次都无条件覆盖它们。而 destroy_vk_command_buffer() 只销毁
+      // "当前这一组"，所以一条命令列表里录第 2 个 pass 时，第 1 个 pass 的
+      // 三个对象就被就地遗忘 —— 设备销毁时校验层报
+      //   VUID-vkDestroyDevice-device-05137: has 3 leaked objects
+      //   VkImageView / VkRenderPass / VkFramebuffer
+      //
+      // 症状极隐蔽：单 pass 的用例完全干净（ZTmp 探针实测零泄漏），只有
+      // "一张图里录多个 pass"才每换一次目标漏 3 个 —— 这正是 RenderGraph
+      // 接入（record() 按计划逐个 pass 开/关）之后才暴露出来的形态。
+      //
+      // 安全性：走到这里时上一组的命令（vkCmdBeginRenderPass/vkCmdEndRenderPass）
+      // 已经录进同一个 vk_cmd_，Vulkan 规定这些对象必须活到**命令缓冲执行完成**。
+      // 但本旁路只在"颜色单采样 + 无深度 + 非交换链"的简单形状下开真 pass，
+      // 且同一 vk_cmd_ 尚未提交 —— 见上方能力纪律说明。因此这里的正确做法
+      // 与 end_pass() 同口径：**不在这里销毁**，而是把上一组记进待清理队列，
+      // 由 submit_and_wait() 在 fence 等到之后统一释放。
+      retire_pending_pass_targets();
       const VkFormat fmt = vk_format_of(target_color_format(pass.target));
       VkAttachmentDescription att[1] = {};
       att[0].format = fmt;
@@ -1358,8 +1386,47 @@ void VulkanCommandList::release_pass_targets() {
     vkDestroyRenderPass(ctx_.device, vk_render_pass_, nullptr);
     vk_render_pass_ = VK_NULL_HANDLE;
   }
+  // 之前那些"录完就被换下来"的 pass 组也在这里一并释放。
+  //
+  // 顺序(先 framebuffer,再 view,最后 render pass)与上面单成员的口径一致:
+  // 依赖是 framebuffer → 附件视图 → render pass,反序销毁才不留悬垂句柄。
+  for (const PassTargets& p : retired_pass_targets_) {
+    if (p.framebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(ctx_.device, p.framebuffer, nullptr);
+    if (p.color_view != VK_NULL_HANDLE) vkDestroyImageView(ctx_.device, p.color_view, nullptr);
+    if (p.depth_view != VK_NULL_HANDLE) vkDestroyImageView(ctx_.device, p.depth_view, nullptr);
+    if (p.render_pass != VK_NULL_HANDLE) vkDestroyRenderPass(ctx_.device, p.render_pass, nullptr);
+  }
+  retired_pass_targets_.clear();
   has_vk_pass_target_ = false;
   pass_targets_pending_cleanup_ = false;
+}
+
+// 把"当前这一组"pass 句柄挪进待清理队列。
+//
+// 从 begin_pass 覆盖那四个成员**之前**调用。语义:
+//   · 旧一组对象仍被已录进 vk_cmd_ 的 vkCmdBeginRenderPass/vkCmdEndRenderPass
+//     引用,Vulkan 要求它们活到命令缓冲执行完成 —— 所以只"挪走",不销毁;
+//   · 真正的销毁在 submit_and_wait() 等到 fence 之后(release_pass_targets)。
+//
+// 只挪非空的项:not_simple_shape 分支下这几个成员本来就是 VK_NULL_HANDLE,
+// 推进队列会攒一堆空组。
+void VulkanCommandList::retire_pending_pass_targets() {
+  if (vk_render_pass_ == VK_NULL_HANDLE && vk_framebuffer_ == VK_NULL_HANDLE &&
+      vk_color_view_ == VK_NULL_HANDLE && vk_depth_view_ == VK_NULL_HANDLE) {
+    return;
+  }
+  PassTargets p;
+  p.render_pass = vk_render_pass_;
+  p.framebuffer = vk_framebuffer_;
+  p.color_view = vk_color_view_;
+  p.depth_view = vk_depth_view_;
+  retired_pass_targets_.push_back(p);
+  vk_render_pass_ = VK_NULL_HANDLE;
+  vk_framebuffer_ = VK_NULL_HANDLE;
+  vk_color_view_ = VK_NULL_HANDLE;
+  vk_depth_view_ = VK_NULL_HANDLE;
+  // 有待清理组 ⇒ 提交后必须走 release_pass_targets。
+  pass_targets_pending_cleanup_ = true;
 }
 
 void VulkanCommandList::abandon_vk_side_channel() {
@@ -1384,6 +1451,9 @@ Status VulkanCommandList::submit_and_wait() {
     last_submit_error_.clear();
     const bool keep = recording_;
     destroy_vk_command_buffer();
+    // 软件态没有真实 Vk 对象,retired 队列里不可能有东西;但**保险起见**仍清一次,
+    // 免得"先在有设备的列表上 retire、再被复用成软件态"时留下悬空句柄。
+    retired_pass_targets_.clear();
     pass_targets_pending_cleanup_ = false;
     recorded_.clear();
     command_pipeline_.clear();

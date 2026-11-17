@@ -420,11 +420,31 @@ class VulkanCommandList final : public ICommandList {
 
   VkCommandBuffer vk_cmd_ = VK_NULL_HANDLE;
   bool vk_recording_ = false;  // 真实 VkCommandBuffer 已 vkBeginCommandBuffer
-  // pass 里的 framebuffer 视图(每次 begin_pass 建、end_pass 销毁)。
+  // pass 里的 framebuffer 视图(每次 begin_pass 建、submit 之后销毁)。
   VkRenderPass vk_render_pass_ = VK_NULL_HANDLE;
   VkFramebuffer vk_framebuffer_ = VK_NULL_HANDLE;
   VkImageView vk_color_view_ = VK_NULL_HANDLE;
   VkImageView vk_depth_view_ = VK_NULL_HANDLE;
+
+  // 一条命令列表里录过的**每一组** pass 句柄,等 submit 的 fence 等到之后统一释放。
+  //
+  // 为什么必须是队列而不是单成员:上面那四个句柄每个 begin_pass 都会被覆盖一次,
+  // 而一条命令列表里可以录多个 pass(RenderGraph 的 record() 就是按计划逐个
+  // 开/关)。用单成员时,录第 2 个 pass 就把第 1 个 pass 的三个对象就地遗忘 ——
+  // 设备销毁时校验层报 VUID-vkDestroyDevice-device-05137 的
+  // "has 3 leaked objects: VkImageView / VkRenderPass / VkFramebuffer"。
+  //
+  // 单 pass 的用例完全看不到这个形态(最后一组正好被正常清理),只有多 pass
+  // 才每换一次目标漏 3 个 —— 所以它长期没被发现。
+  struct PassTargets {
+    VkRenderPass render_pass = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkImageView color_view = VK_NULL_HANDLE;
+    VkImageView depth_view = VK_NULL_HANDLE;
+  };
+  std::vector<PassTargets> retired_pass_targets_;
+  // 把当前这一组(若非空)挪进 retired_pass_targets_ 并复位成员。
+  void retire_pending_pass_targets();
 };
 
 }  // namespace magicblocks::backend
