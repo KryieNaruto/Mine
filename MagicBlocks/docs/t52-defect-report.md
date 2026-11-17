@@ -1,0 +1,769 @@
+# MagicBlocks 缺陷报告
+
+生成时间：2026-11-17 20:15
+审计基线：HEAD `4e84979`（t46 纹理 memoryTypeBits 修复后）
+真机：`XCD1205AF826201978` / MDP1221 / Android 14 / API 34 / arm64-v8a / 2160×1440
+APK：`0D670CC280A69EB952CC5FAC7DFED1CCD9C4406A7083F0AAB3E84E01AEC01A71`（19:42 构建）
+裁定回填：2026-11-17 20:30（用户对原 §八「待用户裁定」的 7 条批复，详见 §八）
+
+**读法**：§一 的「状态」列与 §二~§六 中带 `⚠️ 裁定` 的段落，是**裁定后的结论**；
+不带标记的正文仍是审计当天的实测记录，作为取证保留。**本轮修复范围只看 §8.3。**
+
+---
+
+## 一、缺陷总表
+
+**状态列口径（2026-11-18 00:15 复测，HEAD `6c3cfe9`）**：以真机实测/门禁实跑为准，不沿用审计日（11-17 20:15）数字。
+
+| # | 缺陷 | 严重度 | 影响 | 状态 | 凭据 |
+|---|---|---|---|---|---|
+| **D1** | swapchain 重复创建导致 4.7 GB 显存泄漏 | **致命** | App 数分钟内被系统杀死 / 启动即 SIGSEGV | **部分修** · 双重销毁与句柄失效已修，**重复创建本体未修，真机复现** | `af9fc8f`（修 D12-D 那条）+ 本次复测 |
+| **D2** | `Material` 参数只有 7 个固定枚举，无自定义槽位 | **高（定性被推翻）** | 无法实现「自定义参数实时调」 | **已修** | `378667f` |
+| **D3** | 顶点格式编译期写死 48B，无 lambda 组装入口 | **高（定性被推翻）** | 无法新增自定义顶点格式 | **已修** | `378667f` |
+| **D4** | RenderGraph 不推导屏障，`render_graph_impl.cpp` 零 `vkCmdPipelineBarrier` | ~~高~~ | 同步靠 L0/L1 给出，本层负责依赖分析→录制序→按槽位拆分 | **非缺陷** · 裁定四：三方库不推导，我们也不推导；本轮只更正措辞并核对 `render_graph.h:41-46` 声明↔实现一致 | 裁定四 + `docs/t52-P3b-narrative-alignment.md`（本轮未改代码） |
+| **D5** | 反射不认识 CPU 结构体，手抄字段表 | 中 | 「自动生成布局」只到一半 | **已修** | `378667f` |
+| **D6** | 6 处顶点布局完全绕开反射（无对账） | 中 | CLI/demo 路径裸奔 | **已修** | `378667f` |
+| **D7** | 拖动材质滑块不实时生效（松手才发 JNI） | 中 | 违反「实时显示」要求 | **已修** | 代码 `378667f`；证据 `96a09a8` |
+| **D8** | `SyncModel.UiAndSdkChannelsStayIndependent` 红 | 中 | 同步正确性直接反例 | **已修用例，仍红** · 定位为用例缺陷（SDK 通道缺顶点流，已补）；剩余现象（实例化绘制在离屏目标上塌成底色）跨到设备侧，待单独立项 | 本轮定位 + `docs/t52-P3b-narrative-alignment.md` §1 |
+| **D9** | 立方体渲染成一整块黄褐色实心方块 | 中 | 画面错误 | **已修（离屏举证）** · 真机截图未做 | 代码 `378667f`；证据 `96a09a8` |
+| **D10** | `magicblocks_msaa_test.cpp` 断言口径自相矛盾 | 低 | 用例不稳定 | **已修** | `58c42e2` |
+| **D11** | `gradle-wrapper.jar` 缺失 + Gradle 版本与 AGP 冲突 | 低 | 任何人 clone 后编不出 APK | **已修** | `af9fc8f` |
+| **D12** | 27 条未解释 `vk-ERROR` | 中 | 校验层报错但用例绿 | **已修**（五族归因，阳性 0） | `af9fc8f` |
+| **R3** | 「depth 不需要带上 MSAA」措辞之争 | — | — | **按意图已达成** · 裁定五 | 裁定五 |
+| **T1** | `MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain` 用例与造出的错误对不上 | 低 | 用例不稳定 | **已处置**：删冗余分支（`:1017-1029`），主体保留并转绿 | `af9fc8f` + `58c42e2` |
+| **G1** | golden 是否重录 | — | 物理 GPU 上「几乎什么都没画」 | **按裁定不重录**，本次未动任何 golden | 裁定七 |
+| **D13**（新） | 首次 `surfaceChanged` 前 `mb-render` 线程 SIGSEGV（`present_current()` 空指针） | **致命** | 启动约 15s 必崩 | **新发现，未修** | 本次复测真机 tombstone |
+
+已修复（本轮）：
+
+| # | 缺陷 | 修复提交 |
+|---|---|---|
+| F1 | SwiftShader 依赖 + ICD 注册 + 已装产物 | `885211f` |
+| F2 | `require_software_rasterizer` 整套强筛机制 | `75677b4` |
+| F3 | 立方体贴图 `device_local` 写死（14 条红） | `ed2d55c` |
+| F4 | 两道红门控（`check_no_vk_error` / `check_deps_tests`） | `ae78a0f` |
+| F5 | 2D 纹理绑定无视 `memoryTypeBits`（20 条 VUID-01047 → 0） | `4e84979` |
+
+---
+
+## 二、D1：swapchain 重复创建导致 4.7 GB 显存泄漏【致命】
+
+### 复测数据（2026-11-18 00:05，HEAD `6c3cfe9`，真机）—— **D1 未修，已复现**
+
+**载体与产物三元组**（必须核对，避免与 Dev 版混淆）：
+
+| 项 | 值 |
+|---|---|
+| 载体 | **真机 XCD1205AF826201978**（`XPPen/MDP1221_CN`，Android 14，arm64-v8a，MemTotal 8,006,196 kB） |
+| APK 构建时间 | 2026-11-18 00:01:15 |
+| `versionCode` / `versionName` | **1 / 1.0** |
+| `lastUpdateTime` | **2026-11-18 00:01:28** |
+| APK SHA256 | **`9AF048064E01BA4FCB3D5475FF4CB4628041AE2C648F16AD71E387D9C95D4341`**（37,677,861 B） |
+| 设备内 APK 实测 SHA256 | 同上（`adb pull` 后复算一致，排除"装的不是这个包"） |
+
+> 设备上原有的 Dev 版为 `vc=3 / v2.0.0 / lastUpdateTime 20:02:18`，与本包**不同族**，其数据未被采信。
+
+冷启动后逐点采样（同一次运行）：
+
+| 时刻 | Graphics (KB) |
+|---|---|
+| 2s | 0（进程刚起） |
+| 4s | 394,368 |
+| 8s | 394,368 |
+| 11~12s | 394,368 |
+| **13s** | **1,258,728** |
+| **16s** | **4,697,676** |
+| 18s | 4,697,676 |
+| 20s | 4,695,628 |
+
+**图形内存从 394 MB 跳到 4.70 GB，与审计日曲线同形（394MB → 3.12GB → 4.70GB）。**
+
+关键补充（本次新增，且推翻了 P0 的"零增长"结论）：**前后台切换后 Graphics 回落到 394,368 KB 基线**
+（实测 3 轮 background→foreground，每轮都是 394,368）。所以 D1 不是"每帧单调累积"，
+而是**启动阶段一次性多出来的 4.3 GB**：一份没被销毁的完整交换链集合
+（4~5 张颜色图 + MSAA 图 + 5 张深度图 @2160×1440 4x）与估算量级吻合。
+这也解释了 P0 那次 63 秒浸泡为何显示"平稳"——**采样起点已经是 4.68 GB，只看到了尾巴，
+没覆盖 8~18 秒的上冲段**。该结论不再成立。
+
+#### 复测中新发现的致命缺陷 D13：`present_current()` 空指针崩溃
+
+冷启动约 15 秒后 `mb-render` 线程 **SIGSEGV**，进程被杀。真机 tombstone：
+
+```
+F libc : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0xc in tid 11206 (mb-render)
+Cause: null pointer dereference
+#00 android::Fence::waitForever(char const*)                        libui.so
+#01 android::BufferQueueProducer::queueBuffer(...)                  libgui.so
+#02 android::Surface::queueBuffer(...)                              libgui.so
+#03 vulkan::driver::QueuePresentKHR(...)                            libvulkan.so
+#04 magicblocks::backend::VulkanSwapchain::present_current()+288    libmagicblocks.so
+#05 magicblocks::android::SceneRenderer::render_frame(...)+1036     libmagicblocks.so
+#06 Java_com_magicblocks_pad_MbRenderer_nativeRenderFrame+148       libmagicblocks.so
+```
+
+崩前 0.4 秒的日志显示**两条交换链先后建成、中间没有 detach**：
+
+```
+00:06:47.402 [swapchain] 2160x1440 images=4      ← 第 1 次（surfaceCreated 路径）
+00:06:47.533 attachSurface 2160x1440 -> true
+00:06:47.538 surfaceChanged 2160x1440
+00:06:47.569 [swapchain] 2160x1440 images=5      ← 第 2 次，未先销毁第 1 次
+00:06:47.609 attachSurface 2160x1440 -> true
+00:06:48.008 SIGSEGV in present_current()
+```
+
+与 D1 同源：`attach_surface()` 内部确有 `swapchain_.reset()`（`scene_renderer.cpp:1317`），
+但**旧的 `VulkanSwapchain` 仍被渲染线程持有**——`EngineSurfaceView.surfaceChanged` 在
+`renderThread != null` 时直接 `return`（跳过 detach），旧对象里的 `native_window_` 随
+surface 失效，`present_current()` 拿它 `vkQueuePresentKHR` 即空指针解引用。
+
+**修复方向**：把「重建交换链」收敛成"先停渲染线程 → 销毁旧交换链 → 建新的 → 再起线程"
+的单一入口，而不是在 `VulkanSwapchain` 析构里补。本次只取证，未改代码。
+
+### 原审计数据（2026-11-17 20:15，保留作历史对照，**勿再引用为现状**）
+
+重启应用后每 3~7 秒采样一次 `dumpsys meminfo`：
+
+| 时间 | Graphics | TOTAL PSS | TOTAL RSS |
+|---|---|---|---|
+| 2s | 394,368 KB | 473,916 KB | 579,144 KB |
+| 5s | 394,368 KB | — | — |
+| 8s | 394,368 KB | 476,771 KB | 582,964 KB |
+| 11s | 394,368 KB | — | — |
+| **14s** | **3,121,688 KB** | — | — |
+| 18s | 4,697,676 KB | — | — |
+| 25s | 4,697,676 KB | 4,796,827 KB | 4,910,916 KB |
+| 60s | 4,697,676 KB | 4,798,627 KB | 4,913,196 KB |
+
+**8 秒到 14 秒之间 Graphics 从 394 MB 跳到 3.12 GB，18 秒到 4.70 GB，此后不再回落。**
+
+### 根因：同一秒内创建了两次 swapchain，第一次从未销毁
+
+真机日志（`adb logcat -s MagicBlocks`）：
+
+```
+20:12:43.102  surfaceCreated
+20:12:55.068  引擎就绪
+20:12:55.084  [swapchain] 2160x1440 images=4 preTransform=0x1     ← 第 1 次创建
+20:12:55.163  [swapchain] 深度图 4 张 @2160x1440 samples=4        ← 4 张深度图
+20:12:55.204  attachSurface 2160x1440 -> true
+20:12:55.209  surfaceChanged 2160x1440
+20:12:55.251  [swapchain] 2160x1440 images=5 preTransform=0x1     ← 第 2 次创建，未先销毁第 1 次
+20:12:55.293  [swapchain] 深度图 5 张 @2160x1440 samples=4        ← 又 5 张深度图
+```
+
+关键：`vulkan_swapchain.cpp:380` 有 `(void)destroy_depth_images();`，但那是**同一个 swapchain 对象内部**的清空。第二次创建走的是 `surfaceChanged` 路径，**创建了一个新 swapchain 对象，旧对象及其 4 张 MSAA 深度图、5 张颜色图、MSAA 图、视图全部泄漏**。
+
+### 单次分配量估算
+
+- 2160 × 1440 = 3,110,400 像素
+- 颜色 8-bit×4 = 12.44 MB/张
+- MSAA 4x 颜色 = 49.77 MB/张
+- 深度 D16 4x = 24.88 MB/张
+
+第一份 4 张 + 第二份 5 张，含 MSAA 与深度，量级约 **700 MB~1 GB**；实测增量约 4.3 GB，说明**泄漏的不仅是这两份**——`surfaceChanged` 很可能在短时间内被多次触发，或每帧都在重建（日志只印了两次，但 `2160x1440 images=4` 与 `images=5` 交替出现说明有两套并存）。
+
+**需要实测确认的**：在 `vulkan_swapchain` 的 `create`/`recreate` 路径上加分配计数（`vma_alloc_count` 已有），观察 10 秒内分配次数。若远大于 2，则是每帧重建，问题更严重。
+
+### 已知关联现象
+
+t50 报告：`input tap` 曾在 5 秒内把应用整个杀掉（`am_kill remove task` + `wm_destroy_activity`，**无 FATAL 无 tombstone**），随后一次 `am_pss` 记录进程 **4.9 GB RSS**。
+
+**这是低内存杀进程的典型特征，不是崩溃。** 设备总内存约 8 GB，单个 App 占 4.9 GB 必然被杀。
+
+### 影响
+
+**这是当前最严重缺陷。** 用户把 APK 装到真机自己测，几分钟内就会被系统杀死，且原因不会显示为崩溃——体验上是"莫名其妙退出"。
+
+---
+
+## 三、D2/D3/D7：新增风格化 Shader 的四个环节
+
+用户假设：写一个 slang → 指定 CPU 侧布局 → vertex 组装 lambda → 创建 Material 调参实时生效。
+
+**实测结论：按当前实现的既有形态，这条链走不通。** 成员真的做了一个 toon shader 走完全程（非推演）。
+
+> **⚠️ 本节判定已被裁定二/三推翻（见 §八）。** 读法必须换：下表「实测现象」列记的是**实际发生了什么**，
+> 它**不是**「正确形态该长什么样」的结论。裁定明确了正确模型 ——
+> **Shader 由 Slang 自动反射，布局是 CPU 侧人为手动绑定，顶点组装是 CPU 侧人为 lambda 组装**。
+> 因此有两处必须按裁定重读：
+> - 环节 2 的 `✅ 不需要` —— 在正确模型下，CPU 布局**本来就应该由人绑**；「反射替人做了」
+>   说明**人为绑定的位置被反射顶替**，属待核对项，**不计为达标**；
+> - 环节 4 的第二点把「7 个固定枚举不够用」当缺陷 —— **方向错误**，真正的缺陷是
+>   `Material` 本身就是固定 `StandardParams`（`material.h:44`），根本不该用固定枚举表达参数。
+>
+> 换句话说：**用户假设本身是对的**，错的是当前实现没有照假设搭。
+
+| 环节 | 实测现象 | 裁定后定性 |
+|---|---|---|
+| 1 写 slang | 能，但需手写 3 处 | ⚠️ 与 D2/D3 同类的收窄，但用户未裁定，维持观察 |
+| 2 指定 CPU 布局 | 反射自动认出 `primitives::Vertex`（stride 48、4 属性）；探针实测 26 条入口 `make_vertex_layout` 成功 26 / 失败 0 | **不计为达标**：CPU 布局本应由人手动绑定，反射自认属越位 |
+| 3 vertex 组装 lambda | 全仓零 lambda 入口；实际是预生成 `std::vector<Vertex>`（`mesh.h:74`）+ `IMeshFactory` 固定 8 个图元方法；`Vertex` 编译期 `static_assert` 固定 48B（`mesh.h:49`） | ❌ **确认缺陷**：裁定三 —— 顶点来自反射，组装来自 CPU lambda，**48B 那个约束是凭空加的** |
+| 4 Material 调参实时 | 链路通；但 ①`MainActivity.kt:1480-1482` **拖动中不调 JNI，松手才生效** ②只有 `MaterialParamId` 7 个固定枚举（`material_presets.h:123`） | ①**确认缺陷**（D7，未裁定，维持）；②**定性推翻**：问题不在枚举少，见下「卡点 1」 |
+
+### 两个结构性卡点（定性已按裁定修正）
+
+**卡点 1（D2）：L3 材质参数被固定枚举钉死 —— 这是设计错误，不是「槽位不够」。**
+
+裁定二：Shader 由 Slang **自动反射**，布局是 **CPU 侧人为手动绑定**的；`Material` 自然可以拿这套
+人为绑定的参数当作**可变量**来改。`StandardParams`（`material.h:44`）+ `MaterialParamId` 7 个枚举
+（`material_presets.h:123`）这套**固定槽**恰好把「可变量」这条通路堵死：
+
+- 加一个参数要动四层（枚举 + range 表 + JNI + UI），**每加一个都要改代码**；
+- 参数集合**不由反射与绑定决定**，而由枚举写死 —— 反射出来的 uniform block 成员被丢弃。
+
+**正确形态是：反射产物给出成员名 / 偏移 / 类型 → CPU 侧人为绑定成一张参数表 → `Material` 通过这张表
+按名字读写可变量。**「固定枚举」这条路线**整个不成立**，不是「枚举要加长」。
+
+**卡点 2（D3）：顶点格式被 48B 钉死 —— 同样是凭空引入的约束。**
+
+裁定三：顶点也是通过 slang **反射**的，顶点组装是 **CPU 侧人为用 lambda 组装**的。
+`MeshData = std::vector<Vertex>`（`mesh.h:74`）与 `static_assert(sizeof(Vertex) == 48)`（`mesh.h:49`）
+把「反射给出的 stream 契约 + 调用方 lambda 产出的字节」压缩成**一种写死的结构体**。
+**没有固定 48B 这种东西** —— 48 只是当前这一套图元的偶然尺寸，被误升格成了全局契约。
+
+**附带**：t26 的 UBO 通道只到 L1 的 `bind_uniform_buffer`，**L3 材质路径完全没接**。按裁定二，
+接通这条通道是让「Material 参数成为可变量」的关键一步。
+
+---
+
+## 四、D4：RenderGraph 的同步职责边界（裁定四：**不是缺陷**）
+
+> **本节标题与定性已按裁定四改写（见 §八）。**
+> 裁定四：**RenderGraph 是三方库，它不推导屏障，我们也不推导。**
+> 因此「`render_graph_impl.cpp` 零 `vkCmdPipelineBarrier`」**不是缺陷，是符合系统设计的行为**，
+> 本层与同步的联动方式就是它的确做了的那些事：**依赖分析 → 录制序 → 按槽位拆分**。
+> 本节保留为**事实记录与说明**，不产生任何代码改动。
+>
+> 术语更正：旧版本节标题写的「与同步**未联动**」是错误措辞 —— 本层与同步**有**明确契约
+> （见下文 §4.3「本层的同步契约」），只是那份契约里**不含**屏障推导。旧稿把「不做某一件事」
+> 写成了「什么都没做」，进而把它当成缺陷报了上来，这才是本条需要撤回的东西。
+
+用户要求 R1：「充分利用同步与异步，除了销毁，禁止使用 waitIdle」，且「这一块要和渲染图联动」。
+
+### waitIdle 已清除干净（这一条达标）
+
+全仓真正的 `vkDeviceWaitIdle` 调用**只剩 2 处**，都在销毁路径：
+
+```
+MagicBlocks/src/backend/vulkan/vulkan_render_device.cpp:145   // 设备析构
+MagicBlocks/src/backend/vulkan/vulkan_swapchain.cpp:107       // 交换链销毁
+```
+
+`vkQueueWaitIdle` 调用点 = **0**（grep 到的 20+ 处全是「改造前」注释）。
+
+`IRenderDevice::wait_idle()` 名字还在，实现已是 `drain()`（只等 N 槽 fence，找不到同步核心明确报错，**绝不回落** `vkDeviceWaitIdle`），`src/android` 无调用者。
+
+**注意**：这个 grep 极易误判——30 多处命中里只有 2 处是真的。必须过滤注释。
+
+### fence / semaphore / 屏障 / subpass
+
+| 机制 | 状态 | 证据 |
+|---|---|---|
+| fence | ✅ 已实现 | `vulkan_sync_core.cpp:239-244`：第 f 帧只等第 f-N 帧的槽 fence，**与「每帧等刚提交」有本质区别** |
+| semaphore | ✅ 已实现 | 每槽 `image_available`/`render_finished` 分开建，acquire→submit→present 四点配对；离屏路径不挂信号量以规避 00067，实测该 VUID 命中 0 |
+| 屏障 | ✅ 已实现 | 12 处 `vkCmdPipelineBarrier` 调用点（`vulkan_texture.cpp` 4 / `vulkan_ui_overlay.cpp` 3 / `vulkan_cubemap.cpp` 2 / `vulkan_target.cpp` 2 / `vulkan_buffer.cpp` 1） |
+| subpass | ⚠️ 部分 | `VkSubpassDependency` 填了且必须逐条对齐（否则 02684），但**全仓 5 处 `subpassCount` 恒为 1**，没有多 subpass 合并 |
+
+### 4.3 本层的同步契约：**不推导屏障**，但「推理依赖 → 定录制序 → 按槽位拆分」全是它干的（裁定四：不是缺陷）
+
+先把**声明与实现的一致性**核对完（这是 D4 唯一要动手的地方）：
+
+| 项 | 声明（`include/magicblocks/scene/render_graph.h:41-46`，R1 段） | 实现（`src/scene/render_graph_impl.cpp`） | 一致？ |
+|---|---|---|---|
+| 执行入口是「录制」不是「执行」 | `:41-45` 只提供 `plan_record()`（纯算顺序）+ `record()`（录 pass 边界），**明文禁止**加 `execute()` | `plan_record()` `:657`、`record()` `:785`、`record_pass()` `:803` 全部只碰 `ICommandList`；头里 `execute` 只出现在「不得新增」的注释一处 | ✅ |
+| 提交与呈现交给外部异步帧环 | `:44-45` | `:785-845` 录 `begin_pass/end_pass` 后直接返回，**零**提交调用 | ✅ |
+| 本层不碰 `wait_slot` / `wait_idle` | `:46` | 该文件仅 11 个 `#include`（`<algorithm>`…`<vector>` + `scene/scene_internal.h`），零 `IFrameSync` / `Vk*` / `wait_*` | ✅ |
+| 按槽位解析目标（R2） | `:48-54` | `frame_slot_of(...)` `:725`，`slot_target` 取不到就 Invalid（`:746-750`） | ✅ |
+| 录出的 pass 恒不挂深度（R3） | `:56-63` | 刻意不搬 `clear_depth`（`:737-739`），目标带深度直接拒（`:757-761`） | ✅ |
+
+**屏障这一项**：`render_graph_impl.cpp` 全 927 行，`vkCmdPipelineBarrier` 命中 **0**、`VkSubpassDependency` 命中 **0** —— 这正是裁定四要求的行为，不是遗漏。
+
+本层与同步的**实际联动**（不是「未实现」）：
+
+1. `analyze()` 从 `AttachmentRef` 的读/写声明里建二部图，算出真实前驱/后继；
+2. `plan_record()` 把依赖序（Kahn 拓扑，同时刻取声明下标最小者）变成**录制序**，并据此裁剪；
+3. `record()` 按录制序把 `begin_pass/end_pass` 录进 `ICommandList`；
+4. 真正的同步（fence / semaphore / 图像布局转换的 `vkCmdPipelineBarrier`）由 L0/L1 在 `begin_pass`/`end_pass` 与提交路径上给出 —— **那是另一层的职责**。
+
+也就是说，「图与同步未联动」这一说法不成立：两者之间有**显式契约**（上面的 1→3 + 契约里明写「本层不推导」），
+只是契约里**不含**屏障推导。旧稿把「不做其中一件事」写成「什么都没做」，再据此定级为「用户最在意、也差得最远」，
+两处措辞都在本节撤回。
+
+**裁定四已明确：RenderGraph 是三方库，它不推导屏障，我们也不推导。** 上面是**设计事实**，不是待修项。
+
+### 两处无界等待（⚠️，不在上屏路径）
+
+```
+vulkan_command.cpp:1491        vkWaitForFences(UINT64_MAX)   仅 CLI/tests 用
+vulkan_resource_common.h:105   vkWaitForFences(UINT64_MAX)   6 处上传/读回
+```
+
+建议统一改为 1s 有界，避免驱动异常时永久挂起。
+
+---
+
+## 五、D5/D6：反射自动化只到一半【中】——**D5/D6 已修（`378667f`）**
+
+> **行号勘误（2026-11-18 复测）**：本节原引用的是审计日的行号，P1 重构后**全部漂移**。
+> 下表左列是原始行号（历史记录，勿再据此定位），右列是 HEAD `6c3cfe9` 的实际情况。
+
+| 原引用 | HEAD `6c3cfe9` 实际情况 |
+|---|---|
+| `scene_renderer.cpp:637`「布局取自 `make_vertex_layout(key)`」 | 现为 `scene_renderer.cpp:741` |
+| `:645`「decl 只喂校验」 | 该行已是 UBO 绑定函数签名，**对不上**；校验路径改经 `reflected_vertex_layout(...)`，见 `:824 / :905 / :1029` |
+| `:643/:651/:661`（校验失败返回空布局） | 行号**全部失效**，现逻辑在 `reflected_vertex_layout` 内 |
+| `mb_shader_tool.cpp:710-732`「11 处 `kCpuVertexStructs`」 | **已移除**：`kCpuVertexStructs` 现在是一张由 `offsetof`/`sizeof` 生成的表（`tools/mb_shader_tool.cpp:761-776`），不再是手抄 11 处 |
+| `mb_shader_tool.cpp:762-786`「8 处 `kEntryCpuStruct`」 | **已改为** `tools/mb_shader_tool.cpp:806-830`，且内容来自真实头文件而非手抄 |
+
+### 该原则**未被违反**（结论不变）
+
+调用方仍要传 `vertex_struct_decl()`/`cube_struct_decl()`，但它是**校验用的声明，不是布局来源**：
+
+- 布局取自 `res::reflect::make_vertex_layout(key)`（HEAD：`scene_renderer.cpp:741`）
+- decl 只喂校验（HEAD 经 `reflected_vertex_layout`，`:824 / :905 / :1029`）
+- 校验失败返回**空布局**，**永不返回 decl**
+
+### 原状：自动化不完整（历史记录）
+
+**D5：反射不认识 CPU 结构体。** 字段宽度/填充/stride 来自手写表：
+
+- `mb_shader_tool.cpp:710-732` —— **11 处** `kCpuVertexStructs`
+- `mb_shader_tool.cpp:762-786` —— **8 处** `kEntryCpuStruct`
+
+**D6：6 处顶点布局完全绕开反射，不做任何对账：**
+
+```
+cube_demo/main.cpp:268-271          4 个属性手写
+block_render.cpp:228
+grid_overlay.cpp:55,63
+l3_cli/main.cpp:520,528,1616,1624
+sky.cpp:108 / mesh.cpp:29-44
+sky_cli/main.cpp:261,267
+```
+
+校验只在 `scene_renderer.cpp` 的三条路径上发生。**Android 主路径安全，CLI 与 demo 路径裸奔。**
+
+### 现状：D5/D6 已收口（HEAD `6c3cfe9` 实测）
+
+6 处绕过反射的顶点布局**现已全部接入对账**，且文件路径与行号如下（均已实测存在
+`bind_cpu_vertex_stream` 或 `make_vertex_layout` 调用）：
+
+```
+src/cube_demo/main.cpp:260                bind_cpu_vertex_stream(...)
+src/features/blocks/block_render.cpp:221  bind_cpu_vertex_stream(...)
+src/features/stack/grid_overlay.cpp:52    bind_cpu_vertex_stream(...)
+src/l3_cli/main.cpp:517                   bind_cpu_vertex_stream(...)
+src/primitives/sky.cpp:121                bind_cpu_vertex_streams(...)
+src/primitives/mesh.cpp:33                bind_cpu_vertex_stream(...)
+src/sky_cli/main.cpp:269                  bind_cpu_vertex_stream(...)
+```
+
+> 注：原报告写的 `cube_demo/main.cpp`、`block_render.cpp`、`grid_overlay.cpp`、`l3_cli/main.cpp`、
+> `sky_cli/main.cpp` 是**简写路径**，实际分别在 `src/cube_demo/`、`src/features/blocks/`、
+> `src/features/stack/`、`src/l3_cli/`、`src/sky_cli/` 下。
+
+- 手写属性点 **8 → 0**，门禁 `kFrozenBaseline` **19 → 0**
+- `static_assert(sizeof(Vertex) == 48)` **已删除**（原 `mesh.h:49`）；
+  `MeshData` 现在 `mesh.h:117`（原引用 `mesh.h:74` 已失效）
+- `material_presets.h:123` 原指 `MaterialParamId` 7 枚举，现该行是裁定说明注释；
+  `MaterialParamId` 退为兼容别名在 `:306`，参数集合真值来源改为 `kMaterialParamSpecs`
+- `material.h:44` `struct StandardParams` **仍然准确**
+
+### 三条架构级偏差（现状）
+
+**A. 反射只给「这个 UBO 多大」，不给「块里有哪些字段」。**
+`block_bytes=128`，但 26 条入口的 `push_size` 全为 0，`PushConstantField` 表**是空的**。要真做「自动生成资源」，缺的是反射契约本身，不是胶水。（本轮未处理）
+
+**B. 顶点对账只到「声明 vs 声明」，没到「声明 vs 内存」。**（D6 已把声明侧对账做完，内存侧仍未做）
+
+**C. `PipelineDesc::vertexLayout` 没有 `reflected` 标记。**（**已修**：D3 补了 `VertexLayout::reflected`，后端硬拒手写布局）
+
+### 附带事实
+
+- `ShaderLibrary` **生产未接线**：`shader_library.cpp:278-283` 明说不自动登记，「反射→管线」这条通路**从未在生产路径跑过**，唯一调用者是测试且用 16 字节假 SPIR-V（`magicblocks_l3_test.cpp:634`）。（**行号经复核仍准确**）
+- `magicblocks_shader_reflection.h:39` 注释写「应等于 24」，`:748` 条件 `==26`，文案又写「12 对」，实际 26 条 / 13 对。**断言正确，注释与文案错误**。（**行号经复核仍准确**；该生成文件现 670 行）
+
+---
+
+## 六、D8~D12：其余缺陷
+
+### D8：`SyncModel.UiAndSdkChannelsStayIndependent` 红【中】——**已定位：用例缺陷；根因未解，用例保持红**
+
+**结论先说**：这条红**不是**「两条通道的布局互相污染」的反例，而是**用例自身**在
+`fullscreenVS` 的顶点输入契约上没跟上迁移 —— SDK 通道**一个像素都没画出来**，
+于是"纯红"这条断言必然为假。**修了用例，但它仍然红**：剩下的原因是「实例化绘制在
+离屏目标上没有生效」，那是渲染行为问题，需要单独定性（见下文「还剩什么」）。
+本轮没有为了让这条变绿而放宽任何断言。
+
+**定位过程（可复现）**
+
+| 步骤 | 做法 | 结果 |
+|---|---|---|
+| 1 | 单独跑用例 | `:1973` `sdk_lu[0]` 期望 ≥200 实际 0；`:1988` `ui_is_green` false |
+| 2 | 临时探针（三种写法各建一次离屏目标，读 `px(0,0)/px(2,2)/px(14,14)`） | ① 不传 `vertexLayout`：三点全 `(0,0,0)`，校验层报 `Input-07990/07904`（缺 Location 0/1）；② 只传布局、不绑缓冲：仍全 `(0,0,0)`；③ 补绑 binding 0/1 两个真缓冲：**变成 4×4 色块，实例 0 纯红** |
+| 3 | 把 ③ 落进用例 | SDK 通道像素**从全黑变成有内容**（本文后面「还剩什么」一节详述） |
+| 4 | 看 UI 通道 | `render_to_memory` 返回 true，但 16×16 全是 `(16,18,22)` —— **UI 通道也没画出绿** |
+
+**第 1 步的关键判读**：`ui_is_green` 为 false 与 SDK 通道**无关**（那条断言只读 `ui_px`）。
+旧报告的读法是「两条通道互相污染」，其实两条通道是各自独立地没画出东西 —— 正好是**相反**的结论。
+
+**第 2 步暴露的真问题（用例缺陷，已修）**：迁移到 Slang 之后 `fullscreenVS` 有**两个**
+R32_UINT 顶点属性（`shaders/slang/screen.slang:15-18`，Location 0 = `gl_VertexIndex`、
+Location 1 = `gl_InstanceIndex`）。设备只对 **binding 0** 有兜底缓冲
+（`vulkan_device_frame.cpp` 的 `Draw` 分支，兜底内容是 `0..N-1`），**binding 1 没有兜底**；
+而用例虽然按反射声明了布局，却从没绑过任何顶点缓冲。
+
+**本轮改了什么（只改用例，`tests/magicblocks_l1_test.cpp`）**
+
+- 在 SDK 通道的 `submit_sdk_frame` 里绑两块**真顶点缓冲**：binding 0 = 6 个三角形索引
+  `{0,1,2,0,2,3}`、binding 1 = 实例号 `0`（常量 0 即"实例 0 的格心"，正是断言要采样的位置）；
+- 绑之前按分配器契约 `reserve_pages(Vertex, 1)` + `reserve_pages(Staging, 1)`
+  （两个桶都是 64 KiB 整页分配，缺页时 `create_buffer` / `upload` 会直接报内存不足）；
+- 补 12 行注释说明为什么必须自己绑，而不是指望兜底。
+
+`Submit` 之后 SDK 目标**确实画出东西了**，说明上面这条定位成立（旧写法是"管线有布局、
+没有数据"，驱动拿到的实例号全是 0）。
+
+**还剩什么（未修，如实登记）**
+
+补完顶点流之后，用例仍然红，但**失败点变了**：
+
+- SDK 目标：`build-p3a`（Release，默认设备）上读回逐点仍为 `(0,0,0)`；
+- UI 目标：`(16,18,22)`（灰），不是它自己画的绿。
+
+两者共同的形态是「**实例化绘制在离屏目标上没有生效，只剩清屏/底色**」，与 D8 原本指控的
+「双通道布局互相污染」无关：
+
+- 同一份 `build-p3a` 里 `SyncModel.BufferLifecycleAcrossFrameRing` / `SyncCore.*` 全绿，
+  它们的三顶点绘制落在离屏目标上**有内容**，说明离屏提交路径本身没坏；
+  差别只在 `instance_count > 1`（本用例是 6 顶点 × 16 实例）。
+- UI 通道的 `render_to_memory` **返回 true** 却读出一片灰 → 像素与返回值不一致，
+  这本身是独立的一条待查项（不能靠"读回成功"当证据）。
+
+**为什么不在这轮继续往下改**：往下就进入「实例化画到离屏目标为什么会塌成一张底色」，
+那是 L1 设备/回放的渲染行为，不是一条文档级修正；而本轮任务对这条的授权是
+「先定位是代码还是用例，再修」**且**「代码改动仅限 D8」。定位结论已给出：**用例侧确定有缺陷
+（已修）**，剩下的现象**跨到了设备侧**，需要单独建一条缺陷去定性，不能顺手改断言让它变绿
+（README 第 6 条原则：差异来源不明时，绝不把现状固化成标准答案）。
+
+**本条在 § 七 统计里的记法**：仍计入失败，**不**记为"本轮修复"。
+
+> **P3-b 复跑追加（2026-11-18 00:35，最终二进制）**：改完用例后重跑，:`1973` 仍报
+> `sdk_lu[0]` 实际 0、`:1988/1989` 仍假。为把「用例侧」与「设备侧」彻底分开，本节把
+> 已确证与未确证的部分严格分开写：
+>
+> | 已**确证** | 依据 |
+> |---|---|
+> | 原用例从没绑过任何顶点缓冲，且 `fullscreenVS` 需要两条 R32_UINT 流（Location 0/1） | `shaders/slang/screen.slang:15-18` × 用例代码 |
+> | 只对 binding 0 有兜底，binding 1 没有 | `vulkan_device_frame.cpp` 的 `Draw` 分支 |
+> | 补上 binding 0/1 后**校验层不再报** `Input-07990/07904`（探针 A→C） | 临时探针输出 |
+>
+> | **未确证**（不得当成结论引用） | 现状 |
+> |---|---|
+> | 「补完顶点流之后 SDK 通道会变成 4×4 色块」 | **只在探针里成立过**；落进用例后 Release 构建仍读出 `(0,0,0)`，两者差异的成因未查 |
+> | 「UI 通道塌成一片灰是实例化绘制的问题」 | 现象只有一条（`render_to_memory` 返回 true 而像素是 `(16,18,22)`），**归因未做** |
+>
+> 也就是说：**用例缺陷这一半是确证并已修的；红还没消，且剩下那一半还没定性。**
+> 下一步应当先回答"探针 C 能画出内容、同构的用例路径画不出"差在哪（探针与用例在建目标 /
+> 提交流程上的唯一区别是探针没走 `require_sw_device()`，两者用的却都是同一份 `build-p3a`），
+> 再决定是设备缺陷还是用例还有第二处问题 —— 在此之前**不要**动断言。
+
+### D9：立方体渲染成一整块黄褐色实心方块【中】——**已修（代码 `378667f`，证据 `96a09a8`）**
+
+原状：三次截图一致，更像光照/材质/几何问题，与同步无关，**当时尚未定位**。
+
+已定位的三处根因（详见 `docs/t52-P2-d9-flat-block.md`）：
+
+1. **主因：取景只看得见一个面。** Kotlin 初始姿态是单位四元数 → `camera_view_proj` 得
+   `back=+Z`、`eye=2.6*(+Z)` → 可见面数 = 1；一个面 + 均匀光照 = 数学上必然一整块纯色。
+2. 中性 IBL 辐照度 1536 像素 R/G/B 全 = 196（`min==max`，漫反射与法线无关）。
+3. `kFaces` 旧标签色 R>>B 给出橙黄色相；`pbr_ready()` 不检查 `scene_items_` 而 JNI 从未调
+   `set_scene_items` → PBR 分支必然失败 → 整帧零提交。
+
+> 原假设「方向光近似顶光、两面不受光所以同色」被实测**推翻**（三个可见面
+> n·l = +X 0.4467 / +Y 0.8437 / +Z 0.2978 全部受光）。
+
+新增离屏用例 `PbrFlatBlockD9.*`（7 个 case，已登记）守三面可见性 / 六面同色相+朝向明暗 /
+中性 IBL 恒定性 / 方向光三面都受光 / 顶点流不塌陷。
+
+**未做**：真机截图复核（本轮未取真机画面证据，D9 仅有离屏举证）。
+
+### D10：`magicblocks_msaa_test.cpp` 断言口径自相矛盾【低】——**已修（`58c42e2`）**
+
+原状：
+
+- `:562` 与 `:579` 用 `best_msaa_in_caps()` 得实际值
+- `:605` 却硬编码 `EXPECT_EQ(chain->msaa_samples(), 4u)`
+
+同一文件相隔 43 行两种口径。应改用变量 `msaa`。
+
+**实测佐证**：本机 `best_msaa_in_caps()=8`，`supported_msaa_levels=[1,2,4,8]`。
+设备**支持 4x**，所以原先的失败并非"设备不支持 4x"，而是请求 8x 后拿 `4u` 去比。
+改用变量 `msaa` 后**立即转绿**（`58c42e2`）。
+
+另：`:925-935` 在同一 `NativeSurface` 循环重复建交换链，必报 `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`，需每次单独建 surface 或先销毁前一条。
+
+> **⚠️ 裁定六已裁：删掉。** 这里说的 `:925-935` 就是
+> `MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain`（`docs/t49-audit-msaa-depth.md:329` 已指出
+> 「它验的东西与造出的错误对不上」——用例想验 MSAA 降级，实际造出的是 WSI 占用错误）。
+> **该用例直接删除，不修。**
+>
+> **实际处置（`af9fc8f`，属对裁定的收窄解释，已报用户拍板）**：该用例已于 2026-11-11
+> 被重写为请求**结构性非法的 3x**（非 2 的幂），并在 `:996-1015` 断言「退回 1x + MS 图数 0 +
+> 不误伤默认路径」——这部分判别力有效且已通过。裁定所指的 `:925-935` 冗余段在现版本对应
+> `:1017-1029`，**已删除该段**，用例主体与名称保留。删除后该用例**转绿**（实测 `[ OK ]`）。
+> 理由是：该段判别力已被前两段覆盖，且它要"修好"必须每轮单独建/销毁 surface，
+> 那正好落进 `WholeObjectRecreateReleasesVram`（D1）的职责，两条用例会重叠。
+
+### D11：`gradle-wrapper.jar` 缺失 + 版本冲突【低】——**已修（`af9fc8f`）**
+
+原状（审计日）：
+
+- `MagicBlocks/android/gradle/wrapper/` 下**只有 `.properties`，没有 `.jar`**
+- `git check-ignore` 确认**未被 ignore**，即从未提交进仓库
+- 且 `distributionUrl` 写 gradle **8.7**，而 AGP **9.1.0** 要求 gradle **≥9.3.1**
+
+现状：
+
+- `gradle-wrapper.jar` 已补入，43,453 B，SHA256
+  `CB0DA6751C2B753A16AC168BB354870EBB1E162E9083F116729CEC9C781156B8`
+- `distributionUrl` 改为 gradle **9.5.0**
+- 实测：本地 gradle 9.5.0 `assembleDebug` BUILD SUCCESSFUL，
+  `aapt2 dump badging` 的 `native-code` 为 `arm64-v8a + x86_64`，与配置一致
+
+### D12：27 条未解释 `vk-ERROR`【中】——**已修（`af9fc8f`，阳性 0 条）**
+
+审计日：`python tools/check_no_vk_error.py --input <stderr>` → **exit 1**。按签名归并：
+
+- 18 条 描述符类型/布局
+- 3 条 交换链销毁
+- 4 条 同步相关（`vkQueueSubmit` unrecorded cmd buffer、`vkEndCommandBuffer` invalid state、`vkQueueSubmit` 期望 SHADOW_READ_ONLY 实际 UNDEFINED、`vkDestroyBuffer` in use by DescriptorSet in use by CmdBuffer）
+- 2 条 连带
+
+**复测（HEAD `6c3cfe9`，`--run` 带命令，`PYTHONIOENCODING=utf-8`）**：
+
+```
+结果: 通过 —— 阳性路径零 [vk-ERROR];负面对照 6 条全部落在豁免表内
+vk-ERROR 次数 : 0  (未豁免 0)
+```
+
+五族归因（详见 `docs/t52-P0-swapchain-leak-and-vk-error.md`）：
+
+| 族 | 条数 | 性质 | 处置 |
+|---|---|---|---|
+| A `pbrSceneFSuIrradiance` 07990 | 11 | 真缺陷：`VulkanShaderPipeline` 未接 MUTABLE_EXT；描述符池缺 `MUTABLE_EXT` 行 | 已修 |
+| B `l3SceneVSpc` 07988 | 9 | 真缺陷（夹具）：`scene_desc()` 不填 `descriptors` | 已修 |
+| C `Command.RejectsInvalidRecordingOrder` | 2 | **负面对照**，故意提交半个 pass | 登记豁免 |
+| D `vkDestroySwapchainKHR` 无效对象 | 3 | 真缺陷：MAILBOX→FIFO 重试留下非空无效句柄 | 已修 |
+| E `Sky.RendersIntoDepthAttachedPass` | 1 | 真缺陷：异步提交未排空即析构 | 已修（补 `wait_idle()`） |
+
+**注意 t46 报告的坑**：`check_no_vk_error.py` 必须用 `--run`，落盘后喂 `--input` 会**误归属**（stdout/stderr 两条独立流，gtest 行无 `t=` 无法交错，门控按「最近一条 `[ RUN ]`」归属，会把全部 27 条塞给最后一个名字匹配的用例）。
+另需 `$env:PYTHONIOENCODING='utf-8'`，否则门禁输出里的 `✓` 在 GBK 控制台抛 `UnicodeEncodeError`，
+看着像门禁崩了（本次复测实际踩到）。
+
+---
+
+## 七、测试现状
+
+### 复测（2026-11-18 00:00，HEAD `6c3cfe9`，干净重建 `build-p3a`）
+
+构建方式：全新目录 + `cmake --build --target all`（含 CLI 等全部目标，避免只建
+`magicblocks_test` 导致 `StackEndToEnd.*` / `MsaaPixel.*` 假失败）。构建前工作树相对
+HEAD **无未提交改动**，故二进制只含 HEAD 内容（无 P1/P2 半成品混入）。
+
+过滤：`-SceneRenderer*Pipeline.*`（会 `std::abort`）。
+
+| 指标 | 复测值 |
+|---|---|
+| 用例总数（实际运行） | **923** |
+| 通过 | **910** |
+| 失败 | **12** |
+| 跳过 | **1** |
+| `vk-ERROR` 阳性路径 | **0** |
+| `vk-ERROR` 负面对照豁免 | **6**（全部落在豁免表内，签名与条数逐条核对） |
+| `vk-ERROR` 未豁免 | **0** |
+
+> 注册总数 943，被过滤掉的 4 个 suite 共 20 个 case（`SceneRendererModelPipeline` 5、
+> `SceneRendererPbrPipeline` 14、`SceneRendererCubePipeline` 1）。
+> 注意 `SceneRendererPipelines`（复数，4 个 case）**不被**该通配符匹配，会照常运行且全绿，
+> 所以 943−20 = 923 而非 919。
+
+**12 条失败逐个列名**：
+
+```
+Offscreen.MatchesGoldenSingleBaseline
+Offscreen.FrameIndexChangesOutput
+Command.RecordsAllOps
+SyncModel.UiAndSdkChannelsStayIndependent
+DescriptorSlots.LegacyPathUnchangedOnDevice
+ui_Offscreen.RendersDeterministicFrame
+ui_Offscreen.MatchesGolden
+Recorder.RecordsAllElevenCommandTypes
+L2Golden.MatchesL2Baseline
+SteadyState.InstancedDrawDoesNotAllocateAfterWarmup
+SteadyState.InstanceBufferGrowsOnlyWhenCapacityExceeded
+MsaaPixel.DefaultPath_UiOffscreenRealSizeEdgeAntialiases
+```
+
+跳过 1 条：`VertexLayoutGate.EmptyLayoutIsAcceptedWhenReflectionAlsoEmpty`。
+
+#### 与 pristine HEAD `4e84979` 逐条比对
+
+基线在独立 worktree（`.probe-p3a/wt-baseline`）检出并全量重建后运行，同过滤条件：
+
+| 指标 | 基线 `4e84979` | 复测 `6c3cfe9` |
+|---|---|---|
+| 用例总数 | 900 | **923**（+23） |
+| 通过 | 883 | **910**（+27） |
+| 失败 | 16 | **12**（−4） |
+| 跳过 | 1 | 1 |
+
+**新增失败：0 条。**
+**修复：4 条** ——
+
+```
+L1ShaderProgramDevice.PbrProgramRaisesZeroLayout07991_FIXME_ORDINAL_PREEXISTING   （D12-A 根治后 FIXME 前提消失）
+MsaaPixel.DefaultPath_UiOffscreenIsSmooth                                          （P2 修复）
+MsaaSwapchain.MsaaPagesReleasedOnRebuild                                           （D10，58c42e2）
+MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain                                   （裁定六收纳，af9fc8f + 58c42e2）
+```
+
+**消失：0 条**（无用例被删除导致"假消失"；`VertexLayoutGate` 等新增用例已在总数里体现）。
+
+剩余 12 条红全部为**既有红项**（golden/CLI/同步/稳态），与 D1~D13 修复无关，
+本批未动（golden 按裁定七不重录）。
+
+**必须排除 `SceneRenderer*Pipeline.*`** 否则 `std::abort` 崩溃。
+
+### golden 现状（裁定七：不重录）
+
+当前各 `tests/data/golden_*.png` 是 SwiftShader 时代录制，物理 GPU 上「几乎什么都没画」，
+因此 golden 比对类用例长期红 —— 属**既有红项**。
+
+**裁定七：golden 不需要重新录制，只在验证时按需求再录制。** 也就是说：
+
+- 本轮**不动任何** `tests/data/golden_*.png`；
+- golden 类用例的红项**不纳入本轮修复范围**，也不作为「回归」判据；
+- 验证阶段确实需要出图时，再按当时的实际需求单独录制（并遵守 `docs/t37` 与
+  `tests/data/README.md` 里「差异来源不明时绝不重录」的既有规矩）。
+
+### 真机性能（复测 2026-11-18 00:09，HEAD `6c3cfe9`，真机 `XCD1205AF826201978`）
+
+冷启动后 MB_PERF 每秒一条，取**稳态窗口**（`frames` 累计 >200，前 3 条为暖机已丢弃）：
+
+```
+00:09:39.536  fps=58.06  ms_avg=16.76  ms_max=23.5   cpu=39%  msaa=4  fails=0
+00:09:40.563  fps=58.27  ms_avg=16.66  ms_max=20.1   cpu=64%  msaa=4  fails=0
+00:09:44.575  fps=58.96  ms_avg=16.50  ms_max=21.9   cpu=58%  msaa=4  fails=0
+00:09:45.572  fps=51.73  ms_avg=18.51  ms_max=20.4   cpu=84%  msaa=4  fails=0
+00:09:46.581  fps=56.13  ms_avg=17.20  ms_max=20.2   cpu=49%  msaa=4  fails=0
+00:09:47.592  fps=57.37  ms_avg=16.93  ms_max=19.7   cpu=42%  msaa=4  fails=0
+00:09:48.620  fps=58.48  ms_avg=16.63  ms_max=20.5   cpu=54%  msaa=4  fails=0
+```
+
+稳态：**fps ≈ 51~59 / ms_avg ≈ 16.5~18.5ms / ms_max ≈ 20~24ms / fails=0**，
+`msaa=4`（请求 4x 实际 4x，支持 `[1,4,8]`），`depth=on`，`size=2160x1440`，`surface=ok`。
+
+`ms_max` 无长尾 + CPU 未跑满 ⇒ **CPU/GPU 确实重叠，未被同步卡成串行**。
+
+> 与审计日（fps≈50 / ms_avg 19.4 / ms_max 21ms / cpu=50%）同量级，略有提升。
+> **注意**：`gpu=n/a` 是本机读不到 GPU 计数器（`Can't find service: gfxinfo`），非本次改动引入。
+> 另：本次运行在约 15 秒后被 D13 的 SIGSEGV 杀进程，上述数据取自崩溃前的稳态窗口；
+> 崩溃后无法继续采长时性能曲线。
+
+---
+
+## 八、用户裁定（2026-11-17 20:30）
+
+> 裁定针对的是**缺陷本身**，不是「报告里提出的建议」。本轮的修复范围以本节为准，
+> 与 §二~§六 的 D 编号一一对应；报告原有的「待裁定」建议只作参考，不再具有决定权。
+
+### 8.1 裁定总表
+
+| # | 裁定 | 对应缺陷 | 报告原判定 | 裁定后定性 |
+|---|---|---|---|---|
+| **1** | D1 需要**高优先级** | D1 | 致命，建议立即修 | **成立，最高优先级**，`§二` 结论保留 |
+| **2** | D2 **方向就是错的**：Shader 由 Slang **自动反射**，布局是 **CPU 侧人为手动绑定**的，Material 自然可以拿这套人为绑定的参数作为**可变量**修改。**固定枚举完全是错误的** | D2 | 「Material 参数只有 7 个固定枚举」（缺陷在枚举少了） | **判定被推翻**：缺陷不在「枚举不够用」，而在 **`Material` 根本不该以固定枚举表达参数**。`StandardParams` + `MaterialParamId` 这套固定槽是设计错误 |
+| **3** | D3 **顶点也是通过 slang 反射的**，顶点组装是 **CPU 侧人为用 Lambda 组装**的。**哪来的固定 48B** | D3 | 「顶点格式编译期写死 48B，无 lambda 组装入口」（缺陷在缺入口） | **判定被推翻**：48B 那个 `static_assert` 与 `std::vector<Vertex>` 收敛是**凭空引入的约束**，源头本应是反射 + CPU 侧 lambda 组装 |
+| **4** | D4 RenderGraph 是**三方库**；**它不推导屏障，我们也不推导** | D4 | 「与渲染图联动未实现」列为「用户最在意、也差得最远」 | **判定不成立**：本层不推导屏障是**符合约定的**，不作为缺陷处理；报告里「差得最远」的措辞**过度解读**，予以撤回 |
+| **5** | R3 **只要达成意图即可** | R3 措辞 | 请求裁定是否改写措辞 | **按意图判定**：意图已达成即通过，不再纠缠字面表述。依据：`docs/t49-audit-msaa-depth.md:263` 逐语义核对，①「depth 不需要 resolve」✅ 已满足（depth 无 resolve 附件）、③「深度测试状态不受 MSAA 影响」✅ 已满足；②「depth 附件的 samples 必须是 1」规范不允许，但**不属于必须达成的意图** |
+| **6** | **用例删掉** | `MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain` | 请求裁定去留 | **删除**。`§六` 指出的「验的东西与造出的错误对不上」成立，该用例不保留 |
+| **7** | **golden 不需要重新录制**，只在验证时**按需求再录** | golden 是否重录 | 建议先定位 D9 再重录 | **不重录**。golden 的既有红项不在本轮修复范围；验证确有需要时再按需录制 |
+
+### 8.2 裁定读出的三个方向性结论
+
+**结论一：D2 与 D3 是同一个错误的两面 —— 把「反射 + CPU 侧人为绑定」这条通路，在 L3 入口收窄成了「固定枚举 + 固定结构」。**
+
+用户的设计意图是：
+
+```
+Slang 源码  ──自动反射──▶  反射产物（vertex stream / uniform block 成员名·偏移·类型）
+                                  │
+                                  ▼
+                          CPU 侧人为手动绑定（布局、参数表、组装 lambda）
+                                  │
+                                  ▼
+                        Material / Mesh —— 通过这套人为绑定暴露可变量
+```
+
+而当前实现是：
+
+```
+Slang 源码 ──反射──▶ 反射产物 ──▶ 又被 7 个枚举 / 48B 结构体 收窄回去
+```
+
+**反射出来的自由度，在 L3 入口被人为削掉。** 所以 D2 不是「补槽位」，D3 不是「开入口」——
+两者要做的都是**拆掉那道收窄**，让反射 + CPU 侧手动绑定这条链路原样贯通到 `Material` 与顶点组装。
+
+**结论二：D4 是报告的错误定性，不是代码的缺陷。** 报告把它写成「用户最在意、也差得最远的一条」，
+但用户的裁定是「三方库不推导，我们也不推导」——`render_graph_impl.cpp` 里零 `vkCmdPipelineBarrier`
+是**符合系统设计的**。此项从缺陷降级为**说明**，本轮不产生代码改动。
+
+> **P3-b 追记（2026-11-18）**：本轮又把 §四 的措辞整体修订了一遍 —— 旧稿标题里的「与同步**未联动**」
+> 同样是不成立的表述（本层与同步之间有显式契约，只是契约里不含屏障推导），已改为
+> 「本层的同步契约：不推导屏障，但依赖分析 → 录制序 → 按槽位拆分全是它干的」；
+> 同时逐条核对了 `render_graph.h:41-46` 的声明与 `render_graph_impl.cpp` 的实现，
+> 五项声明全部一致（见 §四 4.3 的对账表）。详见 `docs/t52-P3b-narrative-alignment.md`。
+
+**结论三：报告把「实现选择」当成「缺陷证据」的地方需要回查。** 例如 §三 把「不需要指定 CPU 布局」
+写成 `✅`（因为反射自动认出了 `primitives::Vertex`），但在裁定的模型下，CPU 布局**本来就应该由人手动绑定**，
+「反射替人做了」恰恰说明**人为绑定的位置被反射顶替了**，这本身需要回到设计上核对，不能记为达标。
+
+### 8.3 裁定后的处理边界
+
+| 项 | 本轮是否动手 |
+|---|---|
+| D1 显存泄漏 | **是**，最高优先级 |
+| D2 Material 可变参数（拆固定枚举） | **是**，架构级 |
+| D3 顶点反射 + lambda 组装（拆 48B） | **是**，架构级 |
+| D4 渲染图同步 | **否**（仅更正报告定性，不改代码） |
+| R3 | **否**（按意图已达成，只保留说明） |
+| `MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain` | **是**，删除用例 |
+| golden 重录 | **否**（验证需要时按需录制） |
+| D5 / D6 / D7 / D9 / D10 / D11 / D12 | **否**，维持原判，不在本轮范围 |
+
+> D5/D6 与 D2/D3 同源（都是「反射自动化只到一半」），但用户未裁定其在本轮修复。
+> 落地 D2/D3 时若 D5/D6 的既有形态（`kCpuVertexStructs` 手写表、6 处绕开反射的布局）
+> 与新契约冲突，需**先报冲突再动**，不得借机扩范围。
+
+### 8.4 报告的自我修正
+
+上一版报告把 §八 写成「请用户裁定的五个问题」，并在 §四 用「**这是用户最在意、也差得最远的一条**」
+给 D4 定性——两处都超出了一份缺陷报告应做的判断：前者把裁定权外推，后者替用户表态。
+本节据此更正：
+
+1. §四 中 D4 的「用户最在意、也差得最远」**撤回**，改为「按系统设计，本层不推导屏障」；
+2. §三 中「2 指定 CPU 布局 = ✅ **不需要**」的记法**撤回**，改为「待按裁定二中的『CPU 侧人为手动绑定』重新核对」；
+3. §三 中「L3 材质 = 固定 `StandardParams`」由「卡点」升级为**设计错误**，而非「参数槽位不足」。
+
+---
+
+## 九、证据方法警示
+
+本轮发现的取证坑，均会导致假绿：
+
+1. **`adb exec-out screencap -p > file.png` 在 PowerShell 下产出 UTF-16LE**（首字节 `FF FE`），不是 PNG。必须用 `Process` + `BaseStream` 拿二进制，首字节应为 `89 50 4E 47`
+2. **`grep waitIdle` 命中数不可直接采信**——30 多处命中里只有 2 处是真实调用
+3. **旧的 build 目录会给出完全不同的红项名单**（`.probe-tmp/t7/build-audit` 里仍含已删的 `require_software_rasterizer`），复跑前必须删目录重建
+4. **`check_evidence_area.py` 是 skip 不是 pass**——它 exit 0 但「低于基线」的判定分支一次都没进入
