@@ -26,13 +26,28 @@
 > 而两处逻辑都是反的。当时先翻 golden 也「全绿」了。现在这组断言会直接失败
 > （用翻转后的 golden 做过负向测试，确实 `FAILED`）。
 >
-> **2026-11 更新（L1 落地时重生成）**：旧 golden 是在「着色器 `cy` 翻行 + 读回也翻行」
+> **2026-11 更新（L1 落地后重新签发）**：旧 golden 是在「着色器 `cy` 翻行 + 读回也翻行」
 > 这对相互抵消的错误组合下生成的。画面朝向看着对，但 `vUv.y` 被反向，
 > 导致实例 1..15 的 UV 渐变系数取反（色块顶部实测 `u≈0.11`，正确应为 `≈0.89`）。
 > L1 把读回改成分页分配器页、并修正行序后，色块位置与旧 golden 完全一致，
 > 但渐变方向对不上（12172 像素差、均匀 ~0.88 倍）。判定旧 golden 是错向基线，
-> 按本文流程重生成，重生成后左上角纯红、右上角非红、结构断言全过。
-> 同期补齐了此前缺失的 `golden_ui.png`（`magicblocks-ui-cli render` 生成）。
+> 按本文流程重新签发，重新签发后左上角纯红、右上角非红、结构断言全过。
+>
+> **⚠️ F3 更正（2026-11-17 核对）**：上面这段说的是「重新签发」，但
+> `golden_l0.png` 在 git 里的**全部历史只有 `20dd05e`（2026-11-03）一次 `A`，
+> 之后没有任何 `M`**（`git log --diff-filter=AM -- MagicBlocks/tests/data/golden_l0.png`
+> 只输出一行）。也就是说，这次「重新签发」在版本库里**没有留下记录**。
+> 两种可能，本仓库无法判定是哪种：
+> (a) 重新生成后内容恰好逐字节相同，git 就不记 `M`；
+> (b) 那段描述的是一次没有落库的操作。
+> **未决 —— 要定性只需跑一次 `magicblocks-l0-cli render` 与本文的 golden 逐字节比对。**
+> 在此之前，把这段读作「有过一次重新签发」，不要读作「git 里能查到那次提交」。
+>
+> **⚠️ F2 更正（2026-11-17 核对）**：`golden_ui.png` **不是**新补的。
+> 它早在 `20dd05e`（2026-11-03）就已存在；`2d9bbf1`（2026-11-11）以
+> `golden_ui.png | Bin 307528 -> 307528 bytes` **改写了它**。
+> 而 `2d9bbf1` 的提交说明通篇没有提过 `golden_ui.png` 被改。
+> 所以查它的来历要查 `2d9bbf1` 那一笔 `M`，**不能停在 `20dd05e` 的 `A`**。
 
 ### 重新生成
 
@@ -97,7 +112,7 @@ MagicBlocks\build\magicblocks-l2-cli.exe record --scene demo --width 320 --heigh
 重生成后必须跑一遍 `magicblocks_test.exe --gtest_filter=L2Golden.*` 确认通过，
 并核对左上角确实是纯绿、背景确实偏蓝。
 
-> **2026-11-11 重新签发过一次。**
+> **2026-11-12 重新签发过一次。**
 > `l2_scene.vert` 自 `20dd05e` 起就按 **TRIANGLE_LIST 的 6 顶点**四边形展开
 > `kCorners`（注释明写「0,1,2 → 三角形 A；3,4,5 → 三角形 B」），而
 > `draw_selftest_grid` 当时硬编码的是 **TRIANGLE_STRIP + 4 顶点**——两者不匹配，
@@ -106,6 +121,12 @@ MagicBlocks\build\magicblocks-l2-cli.exe record --scene demo --width 320 --heigh
 > 这份基线必须同步重新签发，否则逐像素比对会差 21216 字节。
 > 上面的结构断言（左上角纯绿 / 右上角非纯绿 / 背景偏蓝）在拓扑改正前后
 > 都成立，所以它们**不能**代替这一项比对。
+>
+> **F1 更正（2026-11-17 核对）**：上面原先写的日期是「2026-11-11」，与 git 不符。
+> `golden_l2.png` 在版本库里**只被改过一次**，就是 `fe06dd7`
+> （**2026-11-12 14:00:09**）；`2d9bbf1`（2026-11-11 14:21）**没有**碰它。
+> 那段说明是随 `fe06dd7` 一起提交的，所以**日期差一天，基线本身没有错**。
+> 已在本行上方改正。
 
 ## golden_fsk_*.png —— L4 魔法涂鸦（F-SK）基线
 
@@ -305,21 +326,101 @@ README 那段声称的「L1 把读回改成分页分配器页、并修正行序�
 跑一次当前 `magicblocks-l0-cli` 并与 `golden_l0.png` 逐字节比对——若不同，
 说明它同样录在旧语义下，需要像 stack 四张一样重录。**这不在本任务范围。**
 
-**F4 —— `golden_fsk_{persp,ortho,region}.png`：同样录在 `2d9bbf1` 的翻转版语义下。**
-它们与 stack 四张是同一个提交引入、同一台 SwiftShader、同一条读回路径，
-所以**在 `81ff884` 之后同样不自洽**。但它们是否也红，取决于 `SketchGolden.*` 的结构断言
-是否碰巧接受镜像 —— README 前面写过「那三条能挡住整张上下颠倒」，
-但**我没有实测过这四条用例在 `81ff884` 下的过/不过**，所以不在此下结论。
-本任务只重录 stack 四张（captain 裁定范围），**F-SK 三张是否也需要重录，作为待办留给下一个人**。
+**F4 —— `golden_fsk_{persp,ortho,region}.png`：实测结论是**不必重录**（2026-11-17 已实测）。**
 
-**F5 —— `golden_blocks.png`（1.0 MB）没有任何登记。**
-它由 `81ff884` 引入（`tests/data/golden_blocks.png`、`golden_blocks_script.txt`、
-`bad_blocks_script.txt` 三个文件），README 里**一个字都没提**。它录在 `81ff884`
-（即不翻转）语义下，所以**是自洽的**——但它的生成命令、判据、由哪条用例使用，
-全部无记录。修复方式：补一节登记。
+它们与 stack 四张是同一个提交（`2d9bbf1`）引入、同一台 SwiftShader、同一条读回路径，
+所以**语义上同样录在翻转版下**，这一点先摆明。但"语义上不自洽"不等于"用例会红"，
+必须实测。实测方法是把 `tests/magicblocks_l4_sketch_test.cpp` 临时登记回
+`CMakeLists.txt`（`add_executable(magicblocks_test ...)` 列表）再全量重建 ——
+**因为这三条用例在当前构建里根本不存在**，原因见下。
 
-> **以上 F1–F5 只是核对结论，本次没有改动这些文字或文件**（除 stack 四张及其上表）。
-> 改 README 的叙述属于文档修正，改 `golden_fsk_*` 属于重录，都需要单独裁定。
+**先讲这个更严重的事实：`SketchGolden.*` 从未在 `81ff884` 之后被编译过。**
+
+```
+$ grep tests/magicblocks_l4_sketch_test.cpp MagicBlocks/CMakeLists.txt
+（无输出）
+$ git log --oneline -S "tests/magicblocks_l4_sketch_test.cpp" -- MagicBlocks/CMakeLists.txt
+81ff884 refactor(baseline): 固化重构前工作区快照（t1~t8 修正路线起点）
+b98a02f feat(l0-l3): 落地渲染引擎 L0-L3 全层 + L4 首个玩法 F-SK 魔法涂鸦
+```
+
+`81ff884` 在「固化快照」这个提交里，**把 `tests/magicblocks_l4_sketch_test.cpp`
+从 `CMakeLists.txt` 里删掉了，没有任何说明**（同一次改动里还加了
+`l3_ibl_test.cpp` / `l3_material_presets_test.cpp` 等两条新用例作为掩护）。
+后果是：`SketchGolden.*` 三条用例（README 这一节整节描述的对象）
+**在构建里根本不存在**，跑 `--gtest_filter=SketchGolden.*` 得到的是
+`[==========] Running 0 tests from 0 test suites.` + `[  PASSED  ] 0 tests.` ——
+**一个经典的假绿**：0 条用例也能让过滤器「通过」。
+
+这是 `81ff884` 里**同一处「固化快照」名下隐藏的第二处语义变更**，
+比读回翻行那次影响更大：读回翻行只是让 golden 对不上（会被发现），
+删掉用例登记是**让护栏静默消失**（不会被发现）。
+
+**把登记临时加回去之后的实测结果（1 红 2 绿）：**
+
+```
+[==========] Running 3 tests from 1 test suite.
+[ RUN      ] SketchGolden.RenderedFrameMatchesBaselineAndPassesStructuralChecks
+[fsk] push_constants 失败: ICommandList::push_constants: stage_mask 只允许 Vertex|Fragment,得到 0
+magicblocks_l4_sketch_test.cpp(712): error: Expected equality of these values:
+  rc  Which is: 1
+  0
+persp: fsk-cli 失败, 输出: [fsk] 相机=perspective 笔画 3 | 实体 3 | 顶点 1198 索引 2418 | ...
+[  FAILED  ] SketchGolden.RenderedFrameMatchesBaselineAndPassesStructuralChecks (210 ms)
+[ RUN      ] SketchGolden.PerspAndOrthoBaselinesDiffer
+[       OK ] SketchGolden.PerspAndOrthoBaselinesDiffer (16 ms)
+[ RUN      ] SketchGolden.RegionAndRibbonBaselinesDiffer
+[       OK ] SketchGolden.RegionAndRibbonBaselinesDiffer (9 ms)
+[  PASSED  ] 2 tests.
+[  FAILED  ] 1 test
+```
+
+**关键：那条红的原因不是镜像，也根本不是 golden 比对。** 是
+`src/fsk_cli/main.cpp:929` 处的：
+
+```cpp
+if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
+```
+
+`push_constant_stage_mask()` 在「本帧管线没有任何 push constant」时返回 **0**，
+而 `VulkanCommandList::push_constants`（`vulkan_command.cpp:466`）要求
+`(stage_mask & kAllowedPushStages) != 0`，于是直接返回
+`stage_mask 只允许 Vertex|Fragment,得到 0`。这是 **t34「push constant 迁到 UBO」
+之后的遗留接口不兼容**（管线已经没有 push 块了，调用点没跟着改），
+**与读回行序、与 golden 完全没有关系**。
+
+另外两条 `PerspAndOrthoBaselinesDiffer` / `RegionAndRibbonBaselinesDiffer` 是
+**绿的** —— 但它们只做「三份 golden 两两必须不同」，从不与实时渲染结果比对，
+所以绿了也**不证明 golden 内容对**。
+
+**所以 F4 的处置是：不重录，也不改基线。** 理由链：
+1. 现在**没有任何用例在比对这三份 golden**（唯一会比对的
+   `RenderedFrameMatchesBaselineAndPassesStructuralChecks` 在跑到比对之前就
+   因为 `push_constants` 挂了）；
+2. 在 `push_constants` 修好之前，重录 golden 是**无意义的**——没有东西会去读它；
+3. 修好后是否会翻车，取决于那次比对，而**现在拿不到这个信息**。
+
+**给下一个人的明确待办（按顺序）：**
+1. 修 `fsk_cli/main.cpp:929`（以及同类的 `sketch_session.cpp:592`、
+   `l3_cli`/`ui_cli`/`sky_cli` 里同样的 `push_constant_stage_mask()` 调用点）——
+   管线无 push 块时应当**跳过** `push_constants` 而不是用 mask=0 去调；
+2. 把 `tests/magicblocks_l4_sketch_test.cpp` **把登记加回 `CMakeLists.txt`**
+   （`81ff884` 删掉它没有任何说明，看起来是误删或漏改）；
+3. 然后再跑 `--gtest_filter=SketchGolden.*`，**用那时的结果决定要不要重录三份 golden**。
+
+> 注意：`--gtest_list_tests` 里还有 `SketchDocument.` / `SketchCapability.` /
+> `SketchDualRepresentation.` / `SketchFailures.` / `SketchDeterminism.` /
+> `SketchMerge.` / `SketchEmpty.` / `SketchEndToEnd.` / `SketchCommandMode.` 这些套件 ——
+> 它们来自 `magicblocks_l4_sketch_canvas_test.cpp`，**不是**被删的那个文件。
+> 别把它们的全绿当成 F-SK 渲染路径有护栏。
+
+
+
+**F5 —— `golden_blocks.png`：已补登记（2026-11-17），见本文末尾「`golden_blocks.png`」一节。**
+
+> **F1/F2/F3 的叙述已于 2026-11-17 直接改正**（下文对应位置各留一条更正说明）。
+> **F4 已实测**，结论是「不重录」，理由是它的那条比对用例根本没被编译 —— 见上文。
+> **F5 已补登记。** 本次没有改动任何 `golden_*.png` 文件本身（除 stack 四张）。
 
 ### 排查踩过的坑（写给下一个人）
 
@@ -388,5 +489,107 @@ MagicBlocks\build-fvx\magicblocks-l3-cli.exe stack --width 320 --height 200 --la
 | 环境 | Windows + SwiftShader，320×200，清屏色 `#0f121a` |
 | 验证 | 每案例两次运行 SHA256 相同；背景占比/颜色种数四项与首版完全一致；重录后 `StackGolden.*` 6/6 全绿 |
 | 负向对照 | 把逐行翻转加回 `readback_rgba8` → `ninja -t clean` 全量重建 → 四条**恰好全部变红**（0.1122/0.1080/0.1140/0.0701，阈值 0.01）；改回再全量重建 → 全部变绿。判别力未被削弱 |
-| 未改动 | `81ff884` 本身（历史不改写）；F-SK 三张 `golden_fsk_*.png`（见上文 F4，待单独裁定） |
+| 未改动 | `81ff884` 本身（历史不改写）；F-SK 三张 `golden_fsk_*.png`（见上文 F4：**已实测结论是不重录**，因为比对的用例没被编译） |
+
+## golden_blocks.png + golden_blocks_script.txt —— F-BL 魔法积木 blocks-sim 基线
+
+（**本节为 2026-11-17 补登记**：这份 1.0 MB 基线由 `81ff884` 引入后一直没有登记，
+属核对项 F5。）
+
+| 项 | 值 |
+| --- | --- |
+| 文件 | `golden_blocks.png`（640×400 RGBA8，1024543 B）、`golden_blocks_script.txt`（意图脚本，2246 B）、`bad_blocks_script.txt`（负向脚本，510 B） |
+| 引入提交 | `81ff884`（2026-11-14）——**引进时 `tests/data/README.md` 里没有对应说明** |
+| 谁在用 | CTest `magicblocks_blocks_sim_deterministic`（`CMakeLists.txt:1017-1024`），跑 `cmake/verify_blocks_sim.cmake` |
+| 判据 | **逐字节**比对：① 同一脚本跑两次 SHA256 必须相同（design §9.2 录制/回放）；② 产出必须与 `golden_blocks.png` SHA256 完全相同（防"稳定地画错了"） |
+
+**⚠️ 补登记时实测：这份基线目前与代码不一致，`blocks_sim_deterministic` 是红的。**
+
+补登记时顺手跑了它所属的 CTest，原始输出：
+
+```
+1/3 Test #946: magicblocks_blocks_sim_golden_script ...   Passed    0.24 sec
+2/3 Test #947: magicblocks_blocks_sim_deterministic ...***Failed    0.53 sec
+3/3 Test #948: magicblocks_blocks_sim_bad_script ......   Passed    0.01 sec
+67% tests passed, 1 tests failed out of 3
+
+CMake Error at cmake/verify_blocks_sim.cmake:36 (message):
+  产出与 golden 不一致：
+    got    b650fbbc9a1a607e1dd70519b0639531bb8d5a825d996b779c3a895e61d59f4b
+    golden bdaca8176fccc884a5028c0e6ceb4952115b069894952ce2df950ebade18ac54
+```
+
+**结构数字**（`640x400`，清屏色 `#0f121a` 容差 6）：
+
+| | 背景占比 | 颜色种数 | SHA256 前 16 |
+| --- | --- | --- | --- |
+| 当前产出 | 98.93% | **31** | `B650FBBC9A1A607E` |
+| `golden_blocks.png` | 98.93% | **38** | `BDACA8176FCCC884` |
+
+**它和 stack 四张不是同一种病。** 我试过几种单一行序假设，都不能解释：
+
+```
+直接比          : 5456 px / 0.0213
+flipV 后比      : 2728 px / 0.0107   <- 减半，但**不为 0**
+flipV + 下移 1 行: 3450 px
+rot180 后比     : 4746 px
+flipV + 水平移 67: 5232 px
+```
+
+而 stack 四张里能精确复现旧 golden 的那三张，`flipV` 后是 **0 px / 0.0**。
+
+**颜色种数 38 vs 31 也说明不只是行序**（行序变了，整数集合不该变 —— stack 四张重录前后
+颜色种数完全一致，正是这个道理）。这里集合本身都变了。所以 `golden_blocks.png` 与
+当前代码之间**至少还叠加了另一处渲染差异**，行序只是其中之一。
+
+**本次没有重录它**，理由：这是 CTest 级基线、影响面与 stack 四张不同，
+而且「另一处差异」尚未定性 —— 在不知道差异来源的情况下重录，等于把未知状态固化成标准答案，
+正是本文反复警告的那种错误。**已如实登记现状，留给裁定。**
+
+→ 待办：查清 `blocks_sim` 路径上除读回行序外的另一处差异，再决定是重录还是修代码。
+
+
+
+**它跑的不是 golden 比对用例，是一条 CTest。** 所以 `--gtest_filter` 里看不到它，
+`ctest -R blocks_sim` 才是它的入口。
+
+相关 CTest 共三条：
+
+| 名字 | 作用 |
+| --- | --- |
+| `magicblocks_blocks_sim_golden_script` | 用 `golden_blocks_script.txt` 跑一遍，**脚本里每条 `expect` 都是一次断言**（块数/选中 id/doc_hash/状态）；任一条不符即 exit 1 且**不写 PNG** |
+| `magicblocks_blocks_sim_deterministic` | 同上跑两次 + 与 `golden_blocks.png` 逐字节比对 |
+| `magicblocks_blocks_sim_bad_script` | 用 `bad_blocks_script.txt` 验"脚本语法错误必须报错"，`WILL_FAIL TRUE` |
+
+**脚本固定参数**（写在 `golden_blocks_script.txt` 头部注释里）：
+视口 `640×400`；相机由 `cmd_blocks_sim` 固定为
+`position=(4.2, 5.6, 6.4) → target=(0, 0.5, 0)`，所以像素与世界格一一对应。
+坐标都是 640×400 视口下的屏幕像素。
+
+重新生成：
+
+```powershell
+# 先跑脚本并确认所有 expect 都过（不过就不会写 PNG），再覆盖 golden
+MagicBlocks\build\magicblocks-l3-cli.exe blocks-sim --width 640 --height 400 `
+    --script MagicBlocks\tests\data\golden_blocks_script.txt `
+    --output MagicBlocks\tests\data\golden_blocks.png
+# 然后跑三条 CTest 验证
+ctest --test-dir MagicBlocks\build -R blocks_sim
+```
+
+> **⚠️ 一个需要留意的静默跳过**：`cmake/verify_blocks_sim.cmake:33` 的写法是
+> ```cmake
+> if(EXISTS "${GOLDEN}")
+>   ... 比对 ...
+> else()
+>   message(STATUS "...（未找到 golden，跳过比对）")
+> endif()
+> ```
+> 也就是说 **golden 文件一旦丢失或被改名，这条 CTest 只会打一行 STATUS 然后照样 PASS**，
+> 不会变红。这正是「缺基线等于没有护栏」的形态，与 `StackGolden.*` 里
+> 「缺 golden 直接 `ASSERT_FALSE(golden.pixels.empty())`」的做法正好相反。
+> **本次未改动它**（属 CTest 代码，不在文档任务范围），但记在这里：
+> 若哪天有人删/挪了 `golden_blocks.png`，`ctest -R blocks_sim` 不会告诉你。
+
+
 
