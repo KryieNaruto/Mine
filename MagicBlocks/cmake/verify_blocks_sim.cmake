@@ -39,5 +39,16 @@ if(EXISTS "${GOLDEN}")
   endif()
   message(STATUS "blocks-sim 确定性与 golden 均一致: ${hA}")
 else()
-  message(STATUS "blocks-sim 确定性一致: ${hA}（未找到 golden，跳过比对）")
+  # ⚠️ 这里以前是 `message(STATUS "...（未找到 golden，跳过比对）")` —— 一个**恒真守卫**：
+  # 守卫真正的守护对象就是 golden，而 golden 一消失它自己就闭嘴，于是测试照样 PASS。
+  # 2026-11-17 实测：`-DGOLDEN=<不存在的路径>` 跑本脚本 → exit 0 / "确定性一致"。
+  # 判据必须是「golden 不存在 = 失败」：这条用例的全部意义是"产出与仓库里的 golden 相同"，
+  # golden 没了就没有判据，没有判据的绿色等于假绿。
+  # 如果 golden 是有意删的，应当连同这条 CTest 一起删 —— 那个动作在 diff 里看得见。
+  message(FATAL_ERROR
+    "golden 不存在，无法完成比对：${GOLDEN}\n"
+    "  · 若是路径写错：修 CMakeLists 里的 -DGOLDEN。\n"
+    "  · 若是 golden 被删/改名：把它补回来；**删掉 golden 不等于测试通过**。\n"
+    "  · 若是有意废弃这条用例：请连同 magicblocks_blocks_sim_deterministic 一起删，"
+    "不要留一条没有判据的绿色。")
 endif()

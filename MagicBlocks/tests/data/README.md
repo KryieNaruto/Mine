@@ -317,12 +317,35 @@ diff(flipV(实际), 旧golden)   =    0 px / 0.0000 / max_delta 0     <- 翻转�
 3. **少的去哪了？** —— 若数字变小，逐条说明：哪一条、为什么删、删掉之后它守护的那件事由谁接管。
    **答不出第三条就不要删。**
 
-落地成命令（在仓库根下跑）：
+**这三个问题现在是闸门，不再靠人自觉。** 2026-11-17 起：
 
 ```powershell
-# 数 magicblocks_test 目标的用例源文件条数
-git show HEAD:MagicBlocks/CMakeLists.txt | Select-String -Pattern '^\s*tests/\S+_test\.cpp' | Measure-Object
-# 查某一条用例登记是哪个提交动的（-S 只看增删行里含该字符串的提交）
+# 判定(CTest 里也叫 magicblocks_gate_test_registry)
+python tools/check_test_registry.py --root MagicBlocks
+# 看当前登记清单(行号 + 路径)
+python tools/check_test_registry.py --root MagicBlocks --list
+# 唯一合法的改基线方式(改完必须重跑上面那条判定)
+python tools/check_test_registry.py --root MagicBlocks --update-baseline
+```
+
+判据以**落盘基线** `tools/test_registry_baseline.json` 为准，不拿磁盘现状当基准 ——
+拿现状当基准等于「删了就等于没约定」，闸门必然假绿。
+
+| 违规形态 | 闸门怎么说 |
+| --- | --- |
+| 目标消失 | `add_executable 'xxx_test' 不见了` |
+| **登记消失** | `消失: tests/xxx.cpp` + `基线记录: 在 CMakeLists.txt:845 登记,最后一次登记它的提交 <sha> (<时间>)` |
+| **块缩水** | `缩水: magicblocks_test  基线 44 份,现在 43 份`（条目集合没变、但确实少了一份） |
+| 幽灵登记 | `幽灵: tests/xxx.cpp (CMakeLists.txt:847,磁盘上没有 ...)` |
+| 基线注水 | `注水: <path> (声称登记于 <sha>)` |
+| 基线过期 | `新增: tests/xxx.cpp (CMakeLists.txt:870)` |
+
+退出码 `0` 通过 / `1` 违规 / `2` 用法或环境错误（**解析不出任何登记也报 2，不报绿**）。
+
+手工查历史仍然有用，但只作为定位手段：
+
+```powershell
+# 查某一条用例登记是哪个提交动的(-S 只看增删行里含该字符串的提交)
 git log --oneline -S "tests/magicblocks_l4_sketch_test.cpp" -- MagicBlocks/CMakeLists.txt
 ```
 
@@ -558,8 +581,17 @@ if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc),
    它守的东西不存在时反而不再报警，**而那恰恰是它最该报警的时刻**。
    正确写法是 `message(FATAL_ERROR)`，让「基线没了」直接变红。
    对照：`StackGolden.*` 缺 golden 时走 `ASSERT_FALSE(golden.pixels.empty())`，直接失败 —— 那才是对的。
-   **本次未改动 `verify_blocks_sim.cmake`**（属 CTest 代码，不在本轮文档任务范围），已登记为待办。
    查同类问题：搜 `if(EXISTS` 后接 `else()`、且 `else()` 里只有 `message(STATUS ...)` 的写法。
+
+   > **已修（2026-11-17）。** 先实测复现：`-DGOLDEN=<不存在的路径>` → `exit 0`。
+   > 改后 → `exit 1`，打印 `golden 不存在，无法完成比对`。
+   > 搜索形态：`git grep -n 'message(STATUS' -- MagicBlocks/cmake/`，
+   > 凡是 `else()` 分支里说「跳过 / 未找到 / 无基线」的都是同一个病。
+   >
+   > 顺带一个真实收获：守卫一改成 FAIL，`magicblocks_blocks_sim_deterministic`
+   > **立刻从假绿变真红** —— 它本来就对不上（`golden_blocks.png` 与当前产出差 5456 px，
+   > 且 `flipV` 后仍差 2728 px，**不是**翻转问题）。它此前能「通过」，
+   > 纯粹是因为守卫在替它放水。
 
 8. **写「同类调用点」只能写查得出来的东西。**
    本次有一处凭印象写下的清单（「同类的 `l3_cli`/`sky_cli` 调用点」），实查这两个目录各 **0 处**。
