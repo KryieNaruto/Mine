@@ -529,6 +529,52 @@ VulkanPipeline: 描述符槽位两张表分叉 —— .slang 反射声明了、l
 `ui_Offscreen.MatchesGolden` / `blocks_sim_deterministic` / `check_deps_tests.py` /
 `test_mirror` / `refs/heads/main` **一个都没动**。
 
+### 4.6.6b 验收第 2 条：8 个已迁移管线的消费者逐个实跑
+
+全量用例覆盖了其中一部分，但 CLI 消费者不在 gtest 里。所以另外逐个跑了一遍真实入口
+（`build-t39`，干净树 `147f042` 的上一级 `67d1066`）：
+
+| 消费者 | 管线 / 块 | 命令 | exit | 守卫触发 | 产物 |
+|---|---|---|---|---|---|
+| `model_cli` | `l3SceneVSpc` b0 128B | `--asset-root assets/res --output-dir … --only cube` | **0** | 否 | `cube.png` (480x360) |
+| `fsk_cli` | `l3SceneVSpc` b0 128B | `render --width 640 --height 400 --strokes 3` | **0** | 否 | `fsk.png` |
+| `ui_cli` | `l3SceneVSpc` b0 128B **×2**（缩略图 + 主场景） | `render --width 640 --height 400` | **0** | 否 | `ui.png` 里面有缩略图列 + bunny |
+| `sky_cli` | `skyFS` b0 Cube + **b1 UBO** | `--output … --asset-root assets/res` | **0** | 否 | `sky.png`，日志 `sky=on` |
+| `l3_cli` | `l3SceneVSpc` b0 128B（`1b0de77` 早迁） | `blocks --blocks 12` | **0** | 否 | `l3.png` |
+
+四张 PNG 的 SHA256 前 16 位互不相同（`9A10A36F…` / `C7E1BD7B…` / `2D9D238B…` /
+`8332B428…`），说明不是同一个字节块的拷贝。
+
+**画面正确性（不是"有颜色就行"）**：
+- `l3.png` —— 若干实例化立方体，每个立方体的可见面明暗不同（绿/红/蓝/黄四色，
+  每色在顶面与侧面上亮度明显不同）。实例矩阵走的就是 `l3SceneVSpc` 那个 UBO，
+  这直接证明 UBO 数据真的到了 GPU。
+- `ui.png` —— 左侧四行缩略图 + 主视图里的 bunny，bunny 表面有明暗过渡。
+  **这一条尤其关键**：`ui_cli` 是"同一文件里两个调用点各建一次 UBO"的那个消费者，
+  t39 第一版正是在这里把 `ubo_owner` 声明进了另一个函数。画面正确说明两处都在工作。
+
+**这 5 条是"跑了"的，不是"看了代码觉得应该行"。**
+
+### 4.6.6c 没跑成 / 跑了但没定论的两条（如实说）
+
+| 消费者 | 状态 |
+|---|---|
+| `cube_demo`（`cubeVSpc` b0 128B） | **跑不了**：`渲染失败: 提交命令列表失败: submit_device_frame: 第 3 条命令(bind_pipeline): 管线带深度附件,但当前 pass 没有深度附件`。这是 §5 记录在案的**既有红**（`81ff884:cube_demo/main.cpp` 里原本就写着 `td.with_depth = false; // 临时验证`），不是守卫引起的，也不在本任务范围。 |
+| `sketch_session.cpp`（`l3SceneTexturedVSpc` b1 128B） | **桌面跑不了**（Android 侧）。它的覆盖来自单测：`magicblocks_l1_descriptor_test.cpp` 的 `UniformBufferReachesGpu` / `DifferentUboDataChangesPixels` 等走同一个 `l3SceneTexturedVS` 槽表，均在 23 条红之外。真机侧覆盖见 §7.1/§7.3。 |
+
+`sky.png` **看着有横向条纹噪点**，我没有把它当作"画面正确"的证据。核对过：
+
+- `sky_cli` 退出码 0、日志 `sky=on`、cubemap 真读到了
+  （`assets/res/cubeMap/qwantani_dusk_2_puresky_1k_*.png` 六面齐）；
+- 守卫那次提交 `67d1066` **只改了两个文件**（`vulkan_pipeline.cpp` +
+  `magicblocks_l1_descriptor_test.cpp`），`67d1066..HEAD` 对 `src/sky_cli`、
+  `src/primitives`、`src/backend` 的改动为**空**；
+- 但它**是不是本来就长这样我没验**（要验得在 `da7dec3` 上重建一份对照，
+  成本不低而与本任务无关）。所以这一条只报"跑了、退出码 0、守卫没拦"，
+  **画面正确性不下结论**。
+
+---
+
 ### 4.6.7 还剩下的债（§4.5.3 更新）
 
 - [x] ~~运行时没有"B 漏了反射声明"的检查~~ —— **本节还掉了**
