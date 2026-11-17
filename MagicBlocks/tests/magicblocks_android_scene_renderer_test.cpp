@@ -52,6 +52,8 @@
 // 注意：`magicblocks_shader_reflection.h` 是**生成头**，只提供数据表；
 // make_descriptor_slots 这类函数在这个私有头里，两个是不同文件，别混。
 #include "magicblocks/resources/shader_reflection.h"
+// 【t34 B】reflect_declared_pipeline_slots 住在 shader_program.h（管线级描述符表）。
+#include "magicblocks/resources/shader_program.h"
 #include "magicblocks/primitives/batch.h"
 #include "magicblocks/primitives/mesh.h"
 #include "magicblocks/primitives/material.h"
@@ -400,9 +402,24 @@ TEST(SceneRendererModelPipeline, CubeAndModelUseDifferentVertexFormats) {
   EXPECT_EQ(cube.depth.depthWrite, model.depth.depthWrite);
   EXPECT_EQ(cube.primitive, model.primitive);
   EXPECT_EQ(sizeof(mba::PushConstants), 128u) << "push constant 是两个 mat4";
-  EXPECT_EQ(cube.push_constant_bytes, 128u);
-  EXPECT_EQ(model.push_constant_bytes, 128u)
-      << "kL3SceneVS 的 push 是 view_proj + normal_matrix，同样是两个 mat4";
+  // 【t34 B】两块从 push constant 迁到了 UBO，所以 push 必须归零。
+  //
+  // 只断言 push==0 是测不出东西的（块被整个删掉也满足），所以成对断言
+  // "set=0 binding=0 上有一条 UniformBuffer 槽、且反射出来的块大小 == 128"。
+  // 这才是迁移后的真契约：数据还在，只是载体从 push range 换成了常量缓冲。
+  EXPECT_EQ(cube.push_constant_bytes, 0u) << "cubeVS 的块已迁到 UBO，不该再声明 push";
+  EXPECT_EQ(model.push_constant_bytes, 0u)
+      << "kL3SceneVS 的块已迁到 UBO（binding 0），不该再声明 push";
+  for (const res::PipelineDesc* d : {&cube, &model}) {
+    const res::DescriptorSlot* s = nullptr;
+    for (const res::DescriptorSlot& c : d->descriptorSlots) {
+      if (c.set == 0 && c.binding == 0) s = &c;
+    }
+    ASSERT_NE(s, nullptr) << "set=0 binding=0 上必须有常量块";
+    EXPECT_EQ(s->kind, res::DescriptorKind::UniformBuffer);
+    EXPECT_EQ(s->uniform_block_bytes, 128u)
+        << "view_proj + normal_matrix 是 128 字节（std140 与 std430 在这一块恰好相同）";
+  }
 }
 
 // 采样数必须原样传到两条管线。
@@ -890,18 +907,36 @@ TEST(SceneRendererPbrPipeline, EveryVertexEntryMatchesItsOwnSpirv) {
 TEST(SceneRendererPbrPipeline, DescriptorSlotsAreTrueCubeAnd2D) {
   const res::PipelineDesc pbr = mba::pbr_pipeline_desc(1, true, false);
 
-  // 三条声明 → 三个槽位（辐照度 + 预滤波数组 + BRDF LUT）。
-  ASSERT_EQ(pbr.descriptorSlots.size(), 3u)
-      << "PBR 管线必须声明 3 个具名槽位（辐照度 + 预滤波数组 + BRDF LUT）";
+  // t34 B 之后是**四条**声明 → 四个槽位：
+  //   binding 0 = VS 的 pbrSceneVSpc UBO（FS 在同一个 binding 上还声明了辐照度立方体，
+  //               layout 里只能有一份 → 折成一条 mutable 槽位，kind 落 UniformBuffer）
+  //   binding 1 = 预滤波数组 / 6 = BRDF LUT / 7 = FS 的 pbrSceneFSpc UBO。
+  ASSERT_EQ(pbr.descriptorSlots.size(), 4u)
+      << "PBR 管线必须声明 4 条 layout 槽位（binding 0 常量块+辐照度合一、预滤波数组、"
+         "BRDF LUT、binding 7 常量块）";
   EXPECT_FALSE(pbr.uses_legacy_texture_slots())
       << "PBR 管线不能用旧的 sampled_texture_slots 数组（槽位类型必须可区分）";
 
-  const res::DescriptorSlot* irr =
+  // binding 0 在 layout 视图里是常量块：后端拿它的 uniform_block_bytes 做
+  // "这次 upload 至少多少字节"的下限校验。辐照度立方体的 Cube 行在
+  // VulkanContext::mutable_slots 里（同号两种类型），不在 descriptorSlots 里。
+  const res::DescriptorSlot* b0 =
       res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrBindingIrradiance);
-  ASSERT_NE(irr, nullptr);
-  EXPECT_EQ(irr->kind, res::DescriptorKind::Cube);
-  EXPECT_EQ(irr->count, 1u) << "辐照度是标量声明";
-  EXPECT_EQ(irr->stage_mask & 0x10u, 0x10u) << "辐照度必须在片元阶段可见";
+  ASSERT_NE(b0, nullptr);
+  EXPECT_EQ(b0->kind, res::DescriptorKind::UniformBuffer)
+      << "binding 0 折成 layout 槽位后必须是常量块（辐照度与 VS UBO 共用号，走 mutable）";
+  EXPECT_EQ(b0->count, 1u) << "常量块是标量声明";
+  EXPECT_EQ(b0->uniform_block_bytes, sizeof(mba::PbrPushConstants))
+      << "binding 0 的块大小必须等于 PbrPushConstants";
+  EXPECT_EQ(b0->stage_mask & 0x10u, 0x10u) << "FS 也在 binding 0 上声明了辐照度，位必须并进来";
+  EXPECT_EQ(b0->stage_mask & 0x01u, 0x01u) << "VS 的常量块在 binding 0";
+
+  const res::DescriptorSlot* fs_ubo =
+      res::find_descriptor_slot_in_set(pbr.descriptorSlots, 0, mba::kPbrFsUboBinding);
+  ASSERT_NE(fs_ubo, nullptr) << "缺少 FS 常量块槽位（binding " << mba::kPbrFsUboBinding << "）";
+  EXPECT_EQ(fs_ubo->kind, res::DescriptorKind::UniformBuffer);
+  EXPECT_EQ(fs_ubo->uniform_block_bytes, sizeof(mba::PbrPushConstants));
+  EXPECT_EQ(fs_ubo->stage_mask & 0x10u, 0x10u) << "FS 常量块只在片元阶段可见";
 
   // 预滤波：一条槽位，count 必须等于粗糙度级数。
   const res::DescriptorSlot* pre = res::find_descriptor_slot_in_set(
@@ -1849,13 +1884,25 @@ TEST(SceneRendererPbrPipeline, DescriptorSlotsComeFromReflectionAndMatchBindingC
   const std::vector<res::DescriptorSlot>& slots = slots_res.value();
 
   // 期望表按 **shader 声明**写：一条辐照度 + 一条预滤波数组(count=5)
-  // + 一条 BRDF LUT = 3 条槽位。
+  // + 一条 BRDF LUT = 3 条采样槽位。
   //
   // ★ 这里曾经期望 7 条（把 `uPrefiltered` 展开成 binding 1..5），那个期望
   //   守的是一个**错误的近似**：shader 声明的是一个 5 元素数组，展开成 5 个
   //   独立 binding 是在改写 shader 的事实；而且展开后每条 descriptorCount
   //   仍是 1，VUID-VkGraphicsPipelineCreateInfo-layout-07991 照样报。
   //   所以现在按声明对账，数组长度用 count 比。
+  //
+  // 【t34 B】这套断言按**单入口单阶段**口径写（make_descriptor_slots 只回答
+  //   "pbrSceneFS 这一个阶段看到了什么"），所以**不含** binding 7 的常量块：
+  //   那个块是 UNIFORM_BUFFER，make_descriptor_slots 只产出采样器/结构化缓冲，
+  //   它走 reflect_declared_pipeline_slots 进 layout。binding 0 在这里仍是
+  //   FS 视角的 Cube —— 与 VS 的 UBO 撞号那件事由管线级表处理。
+  // 【t34 B】make_descriptor_slots 现在也产出 UBO 槽位（t26 起它接受
+  // UNIFORM_BUFFER），所以这一个入口的槽位表是 4 条：binding 0 的辐照度立方体、
+  // binding 1 的预滤波数组、binding 6 的 BRDF LUT，以及 binding 7 的
+  // pbrSceneFSpc 常量块（t34 B 从 push constant 迁过来的）。
+  //
+  // 本用例就按这 4 条写：采样器的三条 + 常量块的一条。
   struct Want {
     const char* what;
     res::u32 binding;
@@ -1867,26 +1914,39 @@ TEST(SceneRendererPbrPipeline, DescriptorSlotsComeFromReflectionAndMatchBindingC
   want.push_back({"prefiltered", mba::kPbrBindingPrefilteredBase, res::DescriptorKind::Cube,
                   mba::kPbrPrefilterLevels});
   want.push_back({"brdf_lut", mba::kPbrBindingBrdfLut, res::DescriptorKind::Texture2D, 1});
+  want.push_back({"fs_ubo", mba::kPbrFsUboBinding, res::DescriptorKind::UniformBuffer, 1});
 
   ASSERT_EQ(slots.size(), want.size())
       << "反射产出的槽位数与绑定侧约定不一致：少一条就是少绑一张图，"
          "多一条就是 layout 里有没人绑的槽位（Vulkan 不报错，但采样结果是废值）";
 
   for (std::size_t i = 0; i < want.size(); ++i) {
-    const res::DescriptorSlot& got = slots[i];
-    EXPECT_EQ(got.set, 0u) << want[i].what << ": PBR 的描述符全在 set 0";
-    EXPECT_EQ(got.binding, want[i].binding)
+    // 反射表按声明顺序出现（常量块往往在最前），**不保证**按 binding 号排序，
+    // 所以按 (set,binding) 查，不按下标比。
+    const res::DescriptorSlot* got =
+        res::find_descriptor_slot_in_set(slots, 0, want[i].binding);
+    ASSERT_NE(got, nullptr) << want[i].what << ": 反射里没有 binding " << want[i].binding;
+    EXPECT_EQ(got->binding, want[i].binding)
         << want[i].what << ": 反射的 binding 与绑定侧常量不一致 —— "
            "绑定代码会把图绑到 shader 不读的槽位上";
-    EXPECT_EQ(static_cast<int>(got.kind), static_cast<int>(want[i].kind))
+    EXPECT_EQ(static_cast<int>(got->kind), static_cast<int>(want[i].kind))
         << want[i].what << ": 槽位类型不一致（Cube 绑成 2D 会让采样器类型不匹配）";
     // ★ count 必须一起比。只比 set/binding/kind 的话，"数组长度被写成 1"
     //   这种错完全查不出来，而它正是 07991 的成因。
-    EXPECT_EQ(got.count, want[i].count)
+    EXPECT_EQ(got->count, want[i].count)
         << want[i].what << ": 数组长度与 shader 声明不一致（descriptorCount 对不上 → 07991）";
-    // stage_mask 必须只含片元：VS 相位声明采样器会让 layout 多一个无效阶段。
-    EXPECT_EQ(got.stage_mask, res::kDescriptorStageFragment)
-        << want[i].what << ": 只有片元阶段使用这张图";
+    // stage_mask 必须只含片元 —— 除了 binding 0：t34 B 之后 VS 的 pbrSceneVSpc
+    // 常量块也住在 binding 0，两个阶段的位必须并在一起（layout 是管线级的，
+    // 少一个位就是另一个阶段读到未声明绑定）。
+    if (want[i].binding == mba::kPbrBindingIrradiance) {
+      EXPECT_EQ(got->stage_mask & res::kDescriptorStageFragment, res::kDescriptorStageFragment)
+          << want[i].what << ": 片元阶段必须能看到 binding 0";
+      EXPECT_EQ(got->stage_mask & res::kDescriptorStageVertex, res::kDescriptorStageVertex)
+          << want[i].what << ": VS 的常量块也在 binding 0，阶段位必须并进来";
+    } else {
+      EXPECT_EQ(got->stage_mask, res::kDescriptorStageFragment)
+          << want[i].what << ": 只有片元阶段使用这张 binding";
+    }
   }
 
   // 反过来钉住"数组不再展开"：预滤波数组覆盖 binding 1..5，其中 2..5
@@ -1906,23 +1966,33 @@ TEST(SceneRendererPbrPipeline, DescriptorSlotsComeFromReflectionAndMatchBindingC
 TEST(SceneRendererPbrPipeline, PipelineDescSlotsEqualReflectionOutput) {
   const res::PipelineDesc desc = mba::pbr_pipeline_desc(1u, /*with_depth=*/true,
                                                         /*transparent=*/false);
-  auto slots_res = res::reflect::make_descriptor_slots(
-      res::reflect::EntryKey{"pbr", "pbrSceneFS", "fragment"});
-  ASSERT_TRUE(slots_res.ok());
+  // 【t34 B】对照物是**管线级**表（reflect_declared_pipeline_slots），不是单入口的
+  // make_descriptor_slots：pbr 的常量块从 push range 变成了 set=0 的 binding，
+  // 而 layout 是管线级的 —— VS 的 binding 0 与 FS 的 binding 0 必须折成一条。
+  auto slots_res = res::reflect_declared_pipeline_slots(
+      "pbr", {res::ShaderEntry{res::ShaderStage::Vertex, "pbrSceneVS"},
+              res::ShaderEntry{res::ShaderStage::Fragment, "pbrSceneFS"}});
+  ASSERT_TRUE(slots_res.ok()) << "管线级反射失败: " << slots_res.status().message;
   // 与上一个用例同口径：Result<T>::value() 返回引用，先取成 vector 引用再用。
   const std::vector<res::DescriptorSlot>& slots = slots_res.value();
 
   ASSERT_EQ(desc.descriptorSlots.size(), slots.size())
-      << "管线描述里的槽位数与反射不一致";
+      << "管线描述里的槽位数与管线级反射不一致";
+  // 反射表**不保证**按 binding 号排序，所以按 (set,binding) 对账，不按下标比。
   for (std::size_t i = 0; i < desc.descriptorSlots.size(); ++i) {
     const res::DescriptorSlot& a = desc.descriptorSlots[i];
-    const res::DescriptorSlot& b = slots[i];    EXPECT_EQ(a.set, b.set) << "槽位 #" << i;
-    EXPECT_EQ(a.binding, b.binding) << "槽位 #" << i;
-    EXPECT_EQ(static_cast<int>(a.kind), static_cast<int>(b.kind)) << "槽位 #" << i;
-    EXPECT_EQ(a.stage_mask, b.stage_mask) << "槽位 #" << i;
+    const res::DescriptorSlot* b = res::find_descriptor_slot_in_set(slots, a.set, a.binding);
+    ASSERT_NE(b, nullptr) << "槽位 #" << i << "（set=" << a.set << " binding=" << a.binding
+                          << "）在反射里找不到";
+    EXPECT_EQ(a.binding, b->binding) << "槽位 #" << i;
+    EXPECT_EQ(static_cast<int>(a.kind), static_cast<int>(b->kind)) << "槽位 #" << i;
+    EXPECT_EQ(a.stage_mask, b->stage_mask) << "槽位 #" << i;
     // count 也必须逐项比：漏掉它时「管线描述把数组长度改成 1」检测不到，
     // 而那正是 07991 的成因。
-    EXPECT_EQ(a.count, b.count) << "槽位 #" << i << " 的数组长度不一致";
+    EXPECT_EQ(a.count, b->count) << "槽位 #" << i << " 的数组长度不一致";
+    // 常量块的大小同样逐项比：它是后端 upload 的下限校验依据。
+    EXPECT_EQ(a.uniform_block_bytes, b->uniform_block_bytes)
+        << "槽位 #" << i << " 的常量块大小不一致";
   }
   // 与 sampled_texture_slots 互斥：同时非空会被 L1 校验拒绝。
   EXPECT_EQ(desc.sampled_texture_slots, 0u);

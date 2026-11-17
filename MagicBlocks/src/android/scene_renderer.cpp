@@ -314,8 +314,13 @@ const res::reflect::EntryKey kL3SceneFSKey{"scene", "l3SceneFS", "fragment"};
 const res::reflect::EntryKey kPbrSceneVSKey{"pbr", "pbrSceneVS", "vertex"};
 // t31 B：pbr 的片元块（binding 7）。VS 的块在 binding 0，两者同名同形但必须
 // 落在**不同** binding 上 —— descriptor set layout 是管线级的。
+//
+// 入口名必须是 "pbrSceneFS" 而不是 "pbrSceneFSpc"：
+// `.slang` 里 `void pbrSceneFS(...)` 是入口，`pbrSceneFSpc` 是块名。
+// 反射表按 OpEntryPoint 名索引，写成 "pbrSceneFSpc" 会**查不到** —— 而这个键
+// 只用于合并槽位表，查不到会 abort，所以不会静默放过。
 const res::reflect::EntryKey kPbrSceneFSKey{"pbr", "pbrSceneFS", "fragment"};
-// t31 B：cubeVS 的 UBO 块（binding 0）。
+// t34 B：cube 的片元块 —— cubeFS 本身没有描述符，这里保留空键只为留痕。
 const res::reflect::EntryKey kCubeFSKey{"debug", "cubeFS", "fragment"};
 
 // ---------------------------------------------------------------- t31 B:UBO 槽位
@@ -335,41 +340,168 @@ const res::reflect::EntryKey kCubeFSKey{"debug", "cubeFS", "fragment"};
 // fail-loud：任何一步拿不到或对不上都 abort。静默丢掉一条槽位的后果是
 // "某个 binding 明明 shader 在用、layout 里却没有"，而那会退化成
 // 静默错色（校验层对"没绑的描述符"不总是报），不是崩溃。
+// t34 B：按**入口**取该入口的原始描述符声明，而不是先走 make_descriptor_slots。
+//
+// 为什么不能用 make_descriptor_slots 再做合并：它把 Cube 和 Texture2D 都压成
+// `DescriptorKind` 的两个值，但 **StorageBuffer 和 UniformBuffer 共用同一个
+// (set,binding) 是合法且常见的**——
+//     pbrSceneVS: set=0 binding=0 = pbrSceneVSpc   (UNIFORM_BUFFER)
+//     pbrSceneFS: set=0 binding=0 = uIrradiance    (COMBINED_IMAGE_SAMPLER)
+// 两条不同**阶段**读的是各自的变量，Vulkan 允许一个 set 里同一 binding 在不同
+// 阶段的 stageFlags 下描述不同类型。所以合并的判据必须是"同一个阶段不能对同一
+// (set,binding) 有两种说法"，而不是"整条管线只能有一种"。
+//
+// 这里改用反射原始表：键是 (set,binding,kind)，kind 取 shader 侧的描述符类型
+// （UNIFORM_BUFFER=6 / STORAGE_BUFFER=7 / COMBINED_IMAGE_SAMPLER=1），
+// stage_mask 取并集。两个阶段真的"抢"同一个槽位（同阶段两种类型）才 abort。
+res::DescriptorKind kind_of_reflected_type(res::u32 descriptor_type, bool is_cube) {
+  switch (descriptor_type) {
+    case res::reflect::kUniformBuffer:
+      return res::DescriptorKind::UniformBuffer;
+    case res::reflect::kDescriptorStorageBuffer:
+      return res::DescriptorKind::StorageBuffer;
+    default:
+      return is_cube ? res::DescriptorKind::Cube : res::DescriptorKind::Texture2D;
+  }
+}
+
+// 一条管线的**布局槽位表**：每个 (set,binding) 只出现一次。
+//
+// ★ 为什么不能按 kind 拆成两条：Vulkan 的 VkDescriptorSetLayout 里一个 binding 号
+//   只能出现一次，而**不同阶段**允许对同一 binding 声明不同类型 —— t34 B 之后
+//   pbr 就是这种形态：
+//       pbrSceneVS: set=0 binding=0 = pbrSceneVSpc  (UNIFORM_BUFFER)
+//       pbrSceneFS: set=0 binding=0 = uIrradiance   (COMBINED_IMAGE_SAMPLER)
+//   所以这张表是 **layout 视图**：一条 binding，kind 取**本阶段里声明它的那个**
+//   最具体类型，stage_mask 取并集。真要按阶段区分类型，那是后端的活
+//   （vulkan_pipeline.cpp 的反射合并按阶段收）。
+//
+// 判据用"同一 (set,binding) 上 count 与块大小必须自洽"：
+//   · 两边都是 UniformBuffer → 块大小必须相同（同一个常量块）；
+//   · 有一边不是 UniformBuffer → 是另一个阶段的另一个描述符，块大小取那一条。
+// 同一 (set,binding) 在同一阶段里出现两次（真·重复）才 abort。
 std::vector<res::DescriptorSlot> reflected_pipeline_slots(
     const std::vector<res::reflect::EntryKey>& keys) {
-  std::vector<res::DescriptorSlot> merged;
+  struct Acc {
+    res::DescriptorSlot slot{};
+    bool has_ubo = false;
+    bool has_non_ubo = false;
+  };
+  std::vector<Acc> accs;
   for (const res::reflect::EntryKey& key : keys) {
-    auto slots = res::reflect::make_descriptor_slots(key);
-    if (!slots.ok()) {
+    auto spec = res::reflect::find_descriptors(key);
+    if (!spec.ok()) {
       __android_log_print(ANDROID_LOG_ERROR, "MB",
-                          "[MB][pipeline_slots] 反射产出描述符槽位失败（入口 %s）: %s",
+                          "[MB][pipeline_slots] 反射取描述符失败（入口 %s）: %s",
                           res::reflect::describe_key(key).c_str(),
-                          slots.status().message.c_str());
+                          spec.status().message.c_str());
       std::abort();
     }
-    for (const res::DescriptorSlot& s : slots.value()) {
-      bool found = false;
-      for (res::DescriptorSlot& have : merged) {
-        if (have.set != s.set || have.binding != s.binding) continue;
-        found = true;
-        // 同一 (set,binding) 的"形状"必须完全一致；只有 stage_mask 允许不同。
-        if (have.kind != s.kind || have.count != s.count ||
-            have.uniform_block_bytes != s.uniform_block_bytes) {
-          __android_log_print(
-              ANDROID_LOG_ERROR, "MB",
-              "[MB][pipeline_slots] set=%u binding=%u 在多个阶段里声明不一致 "
-              "(kind %d/%d, count %u/%u, block %u/%u 字节) —— 入口 %s",
-              s.set, s.binding, static_cast<int>(have.kind), static_cast<int>(s.kind),
-              have.count, s.count, have.uniform_block_bytes, s.uniform_block_bytes,
-              res::reflect::describe_key(key).c_str());
-          std::abort();
-        }
-        have.stage_mask |= s.stage_mask;
+    for (res::u32 i = 0; i < spec.value()->binding_count; ++i) {
+      const res::reflect::DescriptorBinding& d = spec.value()->bindings[i];
+      const res::DescriptorKind kind = kind_of_reflected_type(d.descriptor_type, d.is_cube);
+      const res::u32 count = d.count == 0 ? 1u : d.count;
+      const bool is_ubo = (kind == res::DescriptorKind::UniformBuffer);
+
+      // ---- 先按 (set,binding,kind) 收：同一个描述符被几个阶段看到 ----
+      //
+      // ★ 键里必须带 kind。pbr 在 set=0 binding=0 上有**两个**描述符：
+      //     pbrSceneVS → pbrSceneVSpc（UNIFORM_BUFFER, 112 字节）
+      //     pbrSceneFS → uIrradiance （COMBINED_IMAGE_SAMPLER, 0 字节）
+      //   Vulkan 允许不同阶段读同号 binding 的不同类型。按 (set,binding) 收
+      //   就会把这两条挤进一格，然后把"采样器"和"常量块"当成互相矛盾。
+      bool already = false;
+      for (const Acc& a : accs) {
+        if (a.slot.set != d.set || a.slot.binding != d.binding) continue;
+        if ((is_ubo ? a.has_ubo : a.has_non_ubo) == false) continue;
+        if (a.slot.kind != kind) continue;
+        already = true;
         break;
       }
-      if (!found) merged.push_back(s);
+      if (!already) {
+        for (Acc& a : accs) {
+          if (a.slot.set != d.set || a.slot.binding != d.binding) continue;
+          if (a.slot.kind != kind) continue;
+          if ((is_ubo ? a.has_ubo : a.has_non_ubo)) continue;
+          // 同一描述符的第二次出现：数组长度与块大小必须一致，阶段位取并集。
+          if (a.slot.count != count) {
+            __android_log_print(ANDROID_LOG_ERROR, "MB",
+                                "[MB][pipeline_slots] set=%u binding=%u 的数组长度不一致 "
+                                "(%u/%u) —— 入口 %s",
+                                d.set, d.binding, a.slot.count, count,
+                                res::reflect::describe_key(key).c_str());
+            std::abort();
+          }
+          if (is_ubo && a.slot.uniform_block_bytes != d.block_bytes) {
+            __android_log_print(ANDROID_LOG_ERROR, "MB",
+                                "[MB][pipeline_slots] set=%u binding=%u 的常量块大小不一致 "
+                                "(%u/%u 字节) —— 入口 %s",
+                                d.set, d.binding, a.slot.uniform_block_bytes, d.block_bytes,
+                                res::reflect::describe_key(key).c_str());
+            std::abort();
+          }
+          a.slot.stage_mask |= d.stage_flags;
+          (is_ubo ? a.has_ubo : a.has_non_ubo) = true;
+          already = true;
+          break;
+        }
+      }
+      if (already) continue;
+
+      Acc a;
+      a.slot.set = d.set;
+      a.slot.binding = d.binding;
+      a.slot.kind = kind;
+      a.slot.stage_mask = d.stage_flags;
+      a.slot.count = count;
+      a.slot.uniform_block_bytes = d.block_bytes;
+      a.has_ubo = is_ubo;
+      a.has_non_ubo = !is_ubo;
+      accs.push_back(a);
     }
   }
+
+  // ---- 再折成 layout 视图：每个 (set,binding) 只留一条 ----
+  //
+  // VkDescriptorSetLayout 里一个 binding 号只能出现一次，所以两种类型在这里
+  // 合并成一条：stage_mask 取并集（漏一位就是 07988），kind 优先 UniformBuffer
+  // （后端拿它做 range 下限校验，采样器没有这条约束）。
+  std::vector<res::DescriptorSlot> merged;
+  merged.reserve(accs.size());
+  for (const Acc& a : accs) {
+    res::DescriptorSlot* have = nullptr;
+    for (res::DescriptorSlot& m : merged) {
+      if (m.set == a.slot.set && m.binding == a.slot.binding) {
+        have = &m;
+        break;
+      }
+    }
+    if (have == nullptr) {
+      merged.push_back(a.slot);
+      have = &merged.back();
+      if (have->stage_mask == 0) have->stage_mask = a.slot.stage_mask;
+      continue;
+    }
+    have->stage_mask |= a.slot.stage_mask;
+    if (a.slot.kind == res::DescriptorKind::UniformBuffer) {
+      have->kind = res::DescriptorKind::UniformBuffer;
+      have->uniform_block_bytes = a.slot.uniform_block_bytes;
+      have->count = a.slot.count;
+    }
+  }
+  std::string why;
+  if (!res::validate_descriptor_slots(merged, &why)) {
+    __android_log_print(ANDROID_LOG_ERROR, "MB",
+                        "[MB][pipeline_slots] 合并后的槽位表不合法: %s", why.c_str());
+    std::abort();
+  }
+#ifdef MB_DEBUG_PIPELINE_SLOTS
+  for (const res::DescriptorSlot& m : merged) {
+    std::fprintf(stderr, "[MB][dbg_slots] set=%u binding=%u kind=%d count=%u block=%u stage=0x%x\n",
+                 m.set, m.binding, static_cast<int>(m.kind), m.count, m.uniform_block_bytes,
+                 m.stage_mask);
+  }
+#endif
   return merged;
 }
 
@@ -791,34 +923,56 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
       res::DescriptorKind kind;
       res::u32 count;  // 数组长度：一张表里有几个元素，就是 shader 里 [N] 的 N
     };
-    // 期望表按 **shader 声明**写，一条一个 binding —— 不按「渲染器要绑几次」展开。
-    // 后者是执行细节（每级粗糙度绑一次），前者才是契约。
-    std::vector<Expect> want;
-    want.push_back({kPbrBindingIrradiance, res::DescriptorKind::Cube, 1});
-    want.push_back({kPbrBindingPrefilteredBase, res::DescriptorKind::Cube, kPbrPrefilterLevels});
-    want.push_back({kPbrBindingBrdfLut, res::DescriptorKind::Texture2D, 1});
-    want.push_back({kPbrFsUboBinding, res::DescriptorKind::UniformBuffer, 1});
-    if (want.size() != desc.descriptorSlots.size()) {
-      std::fprintf(stderr,
-                   "[MB][pbr_pipeline_desc] 描述符槽位数量对不上：反射 %zu 个，绑定侧约定 %zu 个\n",
-                   desc.descriptorSlots.size(), want.size());
-      std::abort();
-    }
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      const res::DescriptorSlot& got = desc.descriptorSlots[i];
-      // count 也要比：只看 set/binding/kind 的话，"数组长度被写成 1"这种错
-      // 完全查不出来，而它正是 07991 的成因 —— 那条验证层消息报的是
-      // 「shader 里数组有 5 个元素，layout 里 descriptorCount 只有 1」。
-      if (got.set != 0 || got.binding != want[i].binding || got.kind != want[i].kind ||
-          got.count != want[i].count) {
-        std::fprintf(stderr,
-                     "[MB][pbr_pipeline_desc] 描述符槽位 #%zu 对不上：反射 {set=%u,binding=%u,kind=%d,"
-                     "count=%u}，绑定侧约定 {set=0,binding=%u,kind=%d,count=%u}\n",
-                     i, got.set, got.binding, static_cast<int>(got.kind), got.count,
-                     want[i].binding, static_cast<int>(want[i].kind), want[i].count);
-        std::abort();
+  // 期望表按 **shader 声明**写，一条一个 binding —— 不按「渲染器要绑几次」展开。
+  // 后者是执行细节（每级粗糙度绑一次），前者才是契约。
+  //
+  // t34 B 之后 binding 0 上住着**两个**描述符：VS 的 pbrSceneVSpc
+  // （UNIFORM_BUFFER）与 FS 的 uIrradiance（COMBINED_IMAGE_SAMPLER）。
+  // reflect 折成 layout 视图时按 kind 优先 UniformBuffer，所以这条期望也按
+  // UniformBuffer 写 —— 它是后端做 range 下限校验用的那条。
+  std::vector<Expect> want;
+  // binding 0 是**一条** layout 槽位（虽然它同时被 VS 的 UBO 与 FS 的 irradiance
+  // 立方体占着，layout 里只能有一份）—— 期望表也只写一条，不按阶段展开。
+  static_assert(kPbrVsUboBinding == kPbrBindingIrradiance,
+                "pbr 的 VS UBO 与 FS irradiance 必须共用 binding 0（mutable descriptor 的前提）");
+  want.push_back({kPbrVsUboBinding, res::DescriptorKind::UniformBuffer, 1});
+  want.push_back({kPbrBindingPrefilteredBase, res::DescriptorKind::Cube, kPbrPrefilterLevels});
+  want.push_back({kPbrBindingBrdfLut, res::DescriptorKind::Texture2D, 1});
+  want.push_back({kPbrFsUboBinding, res::DescriptorKind::UniformBuffer, 1});
+  if (want.size() != desc.descriptorSlots.size()) {
+    std::fprintf(stderr,
+                 "[MB][pbr_pipeline_desc] 描述符槽位数量对不上：反射 %zu 个，绑定侧约定 %zu 个\n",
+                 desc.descriptorSlots.size(), want.size());
+    std::abort();
+  }
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    // 反射表**不保证**按 binding 号排序（描述符按声明顺序出现，常量块往往在最前），
+    // 所以按 (set,binding) 查，不按下标比。
+    const res::DescriptorSlot* got = nullptr;
+    for (const res::DescriptorSlot& s : desc.descriptorSlots) {
+      if (s.set == 0 && s.binding == want[i].binding) {
+        got = &s;
+        break;
       }
     }
+    if (got == nullptr) {
+      std::fprintf(stderr,
+                   "[MB][pbr_pipeline_desc] 绑定侧约定 set=0 binding=%u 在反射里找不到\n",
+                   want[i].binding);
+      std::abort();
+    }
+    // count 也要比：只看 set/binding/kind 的话，"数组长度被写成 1"这种错
+    // 完全查不出来，而它正是 07991 的成因 —— 那条验证层消息报的是
+    // 「shader 里数组有 5 个元素，layout 里 descriptorCount 只有 1」。
+    if (got->kind != want[i].kind || got->count != want[i].count) {
+      std::fprintf(stderr,
+                   "[MB][pbr_pipeline_desc] 描述符槽位 binding=%u 对不上：反射 {set=%u,binding=%u,"
+                   "kind=%d,count=%u}，绑定侧约定 {set=0,binding=%u,kind=%d,count=%u}\n",
+                   want[i].binding, got->set, got->binding, static_cast<int>(got->kind),
+                   got->count, want[i].binding, static_cast<int>(want[i].kind), want[i].count);
+      std::abort();
+    }
+  }
   }
   // ---- ③ 混合与深度 ----
   desc.blend.enabled = transparent;
