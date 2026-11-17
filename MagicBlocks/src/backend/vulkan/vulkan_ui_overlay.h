@@ -92,6 +92,18 @@ class UiOverlayPass {
   std::vector<UiInstance> instances_;
   std::uint32_t capacity_ = 0;
 
+  // t35:uiOverlayVSpc 的 UBO(binding 1)。每帧原地覆写一次(memcpy,持久映射)。
+  //
+  // 缓存满整个上限即可 —— 块只有 16 字节,不值得为它做扩容逻辑;
+  // 真正按需的是下面的实例缓冲。
+  VkBuffer overlay_ubo_ = VK_NULL_HANDLE;
+  std::uint8_t* overlay_ubo_mapped_ = nullptr;
+  resources::ResourceId overlay_ubo_chunk_{};
+  // 把 viewport 常数写进第 ring_slot 份描述符集的 b1,并 memcpy 到 UBO。
+  // 与实例缓冲一样的纪律:只写**本帧那一份** set(理由见下面 desc_sets_ 的注释)。
+  device::Status write_overlay_ubo(std::uint32_t ring_slot, const void* data,
+                                   std::uint32_t bytes);
+
   VkBuffer instance_buffer_ = VK_NULL_HANDLE;
   // 实例缓冲的内存来自 L1 分页分配器的**桶内子块**(MemoryKind::Uniform),持久映射:
   // 稳态帧只 memcpy,0 次分配、0 次 map/unmap(G4 + spec §6 G5)。
@@ -160,8 +172,10 @@ class UiOverlayPass {
   // 分成两份维护时，"布局声明 8 / 实际推 8 / shader 读 16"这类错位不会报错，
   // 只会让画面随栈上残留值随机漂移（VUID-vkCmdPushConstants-size-00369 也指不到根因）。
   std::uint32_t push_bytes_ = 0;
-  bool ready_ = false;
-};
+  // t35:uiOverlayVSpc 迁到 UBO 之后的 std140 块大小(反射直出,通常 16)。
+  // 0 = 反射里没有这个槽位(此时不建 UBO binding,也不写它)。
+  std::uint32_t ubo_bytes_ = 0;
+  bool ready_ = false;};
 
 // 离屏 UI 图元渲染器。
 //

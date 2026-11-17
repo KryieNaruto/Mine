@@ -56,6 +56,16 @@ constexpr std::uint32_t kHardInstanceLimit = 2048;
 constexpr std::uint32_t kVec4PerInstance = 2;
 constexpr VkDeviceSize kBytesPerInstance = sizeof(float) * 4 * kVec4PerInstance;
 
+// t35:uiOverlayVS 的两个描述符槽位号。
+//
+// **必须**与 overlay.slang 的声明逐位一致(以反射为准,见 ensure_pipeline 里的
+// make_descriptor_slots —— 这两个常量只用来在反射结果里取那两项,不参与布局构建)。
+//   b0 = uiOverlayVSkInstances(SSBO,实例数组)
+//   b1 = uiOverlayVSpc(UNIFORM_BUFFER,std140 16 字节:float2 viewport + padding)
+// t34-B 之前 uiOverlayVSpc 是 push constant(8 字节),迁到 UBO 后变成 16 字节。
+constexpr std::uint32_t kOverlayInstanceBinding = 0;
+constexpr std::uint32_t kOverlayUboBinding = 1;
+
 // tag 只用于失败时把"是哪个阶段"写进日志。不传就分不清 VS 还是 FS 炸了 ——
 // 一次真实的排查里，校验层只说 "spirv-val: Missing OpFunctionEnd"，两个模块
 // 各自单独反汇编都是完好的，没有 tag 就只能靠猜。
@@ -103,6 +113,14 @@ UiOverlayPass::~UiOverlayPass() {
     instance_chunk_ = resources::ResourceId{};
   }
   instance_mapped_ = nullptr;
+  // t35:viewport UBO（binding 1）—— 与实例缓冲同样的释放顺序：先销毁缓冲，再还子块。
+  if (overlay_ubo_) vkDestroyBuffer(ctx_.device, overlay_ubo_, nullptr);
+  overlay_ubo_ = VK_NULL_HANDLE;
+  if (overlay_ubo_chunk_.valid() && ctx_.allocator != nullptr) {
+    ctx_.allocator->free(overlay_ubo_chunk_);
+    overlay_ubo_chunk_ = resources::ResourceId{};
+  }
+  overlay_ubo_mapped_ = nullptr;
   // 规则 I 的索引载体（见 ensure_index_carrier）。
   if (index_carrier_buffer_) vkDestroyBuffer(ctx_.device, index_carrier_buffer_, nullptr);
   index_carrier_buffer_ = VK_NULL_HANDLE;
@@ -174,22 +192,100 @@ VkDescriptorSet UiOverlayPass::descriptor_set_for_slot(std::uint32_t slot) const
   return slot < desc_sets_.size() ? desc_sets_[slot] : VK_NULL_HANDLE;
 }
 
+Status UiOverlayPass::write_overlay_ubo(std::uint32_t ring_slot, const void* data,
+                                        std::uint32_t bytes) {
+  if (bytes == 0) return Status::Ok_();
+  if (overlay_ubo_ == VK_NULL_HANDLE || overlay_ubo_mapped_ == nullptr) {
+    return Status::Invalid("UiOverlayPass: viewport UBO 尚未创建(ensure_pipeline 未跑? )");
+  }
+  if (bytes > ubo_bytes_) {
+    return Status::Invalid("UiOverlayPass: 要写 " + std::to_string(bytes) +
+                           " 字节到 viewport UBO,但缓冲只有 " + std::to_string(ubo_bytes_) +
+                           " 字节 —— shader 的块变大了,需要同步扩容");
+  }
+  std::memcpy(overlay_ubo_mapped_, data, bytes);
+  // 多出来的字节(若有)保持 0:std140 的 padding 不该带上一帧的残留值。
+  if (bytes < ubo_bytes_) std::memset(overlay_ubo_mapped_ + bytes, 0, ubo_bytes_ - bytes);
+
+  const VkDescriptorSet target_set = descriptor_set_for_slot(ring_slot);
+  if (target_set == VK_NULL_HANDLE) {
+    return Status::Invalid("UiOverlayPass: 第 " + std::to_string(ring_slot) +
+                           " 份描述符集为空(越界?),无法写入 viewport UBO");
+  }
+  VkDescriptorBufferInfo dbi{};
+  dbi.buffer = overlay_ubo_;
+  dbi.offset = 0;
+  dbi.range = ubo_bytes_;
+  VkWriteDescriptorSet w{};
+  w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  w.dstSet = target_set;
+  w.dstBinding = kOverlayUboBinding;
+  w.descriptorCount = 1;
+  w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  w.pBufferInfo = &dbi;
+  vkUpdateDescriptorSets(ctx_.device, 1, &w, 0, nullptr);
+  return Status::Ok_();
+}
+
 Status UiOverlayPass::ensure_pipeline() {
   if (ready_) return Status::Ok_();
 
   const Extent2D ext = target_->extent();
   const VkFormat color_fmt = to_vk_format(target_->color_format());
 
-  // --- 绑定:实例数组走 storage buffer(binding 0)---
-  VkDescriptorSetLayoutBinding binding{};
-  binding.binding = 0;
-  binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  binding.descriptorCount = 1;
-  binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+  // --- 绑定:反射直出(不是手写 b0) ---
+  //
+  // 【t35】原来这里手写"只有 binding 0 = storage buffer(实例数组)",而 t34-B 把
+  // uiOverlayVSpc 从 push constant 迁成了 `[[vk::binding(1,0)]] ConstantBuffer`,
+  // 于是 shader 声明了 b1、layout 里却没有 —— 校验层报
+  //   VUID-VkGraphicsPipelineCreateInfo-layout-07988
+  //   "uses descriptor [Set 0, Binding 1, variable "uiOverlayVSpc"] but the binding
+  //    was not declared in the VkPipelineLayoutCreateInfo"
+  // 而且**不阻断** vkCreateGraphicsPipelines:画面照样出,只是 viewport 常数从没被
+  // 写进去(全 0),UI 挤成一团。这正是"分层跟着 .slang 走"要消灭的重复来源 ——
+  // 所以这里改成从反射表直出槽位,与别处管线同一条规则,不再手写 binding 号。
+  //
+  // 失败即 fail-loud:反射拿不到就没有正确的 layout,继续建只会建出一个
+  // 声明不全的管线。
+  auto ui_slots = resources::reflect::make_descriptor_slots(
+      resources::reflect::EntryKey{"overlay", "uiOverlayVS", "vertex"});
+  if (!ui_slots.ok()) {
+    return Status::InitFailed("UiOverlayPass: 反射产出描述符槽位失败(overlay/uiOverlayVS/vertex): " +
+                              ui_slots.status().message);
+  }
+  const auto ui_ubo_slot = resources::find_descriptor_slot_in_set(
+      ui_slots.value(), 0, kOverlayUboBinding);
+  const auto ui_inst_slot =
+      resources::find_descriptor_slot_in_set(ui_slots.value(), 0, kOverlayInstanceBinding);
+  if (ui_inst_slot == nullptr || ui_inst_slot->kind != resources::DescriptorKind::StorageBuffer) {
+    return Status::InitFailed("UiOverlayPass: 反射里 binding " +
+                              std::to_string(kOverlayInstanceBinding) +
+                              " 不是 storage buffer 槽位(实例数组的契约变了?)");
+  }
+  VkDescriptorSetLayoutBinding bindings[2] = {};
+  bindings[0].binding = kOverlayInstanceBinding;
+  bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  bindings[0].descriptorCount = 1;
+  bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+  std::uint32_t binding_count = 1;
+  // UBO 只在反射真的声明了它的时候才加 —— 不给"反正没人用"的空 binding。
+  if (ui_ubo_slot != nullptr) {
+    if (ui_ubo_slot->kind != resources::DescriptorKind::UniformBuffer) {
+      return Status::InitFailed("UiOverlayPass: 反射里 binding " +
+                                std::to_string(kOverlayUboBinding) +
+                                " 不是 uniform buffer 槽位(uiOverlayVSpc 的契约变了?)");
+    }
+    bindings[1].binding = kOverlayUboBinding;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    binding_count = 2;
+    ubo_bytes_ = ui_ubo_slot->uniform_block_bytes;
+  }
   VkDescriptorSetLayoutCreateInfo dslci{};
   dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  dslci.bindingCount = 1;
-  dslci.pBindings = &binding;
+  dslci.bindingCount = binding_count;
+  dslci.pBindings = bindings;
   VkResult r = vkCreateDescriptorSetLayout(ctx_.device, &dslci, nullptr, &set_layout_);
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateDescriptorSetLayout", r));
 
@@ -198,12 +294,18 @@ Status UiOverlayPass::ensure_pipeline() {
   //   vkAllocateDescriptorSets 会返回 VK_ERROR_OUT_OF_POOL_MEMORY,
   //   而那条错误读起来像"池太小",实际是"集比池多"。
   const std::uint32_t ring = descriptor_ring_slots();
-  VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ring};
+  VkDescriptorPoolSize pool_sizes[2] = {};
+  pool_sizes[0] = VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ring};
+  std::uint32_t pool_size_count = 1;
+  if (binding_count == 2) {
+    pool_sizes[1] = VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, ring};
+    pool_size_count = 2;
+  }
   VkDescriptorPoolCreateInfo dpci{};
   dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   dpci.maxSets = ring;
-  dpci.poolSizeCount = 1;
-  dpci.pPoolSizes = &pool_size;
+  dpci.poolSizeCount = pool_size_count;
+  dpci.pPoolSizes = pool_sizes;
   r = vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &desc_pool_);
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateDescriptorPool", r));
 
@@ -218,6 +320,59 @@ Status UiOverlayPass::ensure_pipeline() {
   if (r != VK_SUCCESS) {
     desc_sets_.clear();
     return Status::InitFailed(fmt_err("vkAllocateDescriptorSets", r));
+  }
+
+  // --- t35:viewport UBO(binding 1,只在反射声明了它时) ---
+  //
+  // 与实例缓冲同一套纪律:走 L1 分页分配器的桶内子块 + 持久映射,稳态帧
+  // 只 memcpy。
+  //
+  // 桶必须选 **Staging**(与实例缓冲同桶):Uniform 桶的策略是设备本地页,
+  // 分配出来 mapped == nullptr(见下面那句"桶选了设备页"的 fail-loud);
+  // 而本 UBO 每帧都要 CPU 原地覆写,必须持久映射。块只有 16 字节,因此
+  // 不另开一页代价 —— 与实例缓冲共用 Staging 页的子块即可。
+  if (binding_count == 2 && overlay_ubo_ == VK_NULL_HANDLE) {
+    constexpr resources::MemoryKind kUboKind = resources::MemoryKind::Staging;
+    if (ctx_.allocator->page_count(kUboKind) == 0) {
+      const Status rsv = ctx_.allocator->reserve_pages(kUboKind, 1);
+      if (!rsv.ok()) return Status::OOM("UiOverlayPass 预留 viewport UBO 页: " + rsv.message);
+    }
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = ubo_bytes_;
+    bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer ub = VK_NULL_HANDLE;
+    r = vkCreateBuffer(ctx_.device, &bci, nullptr, &ub);
+    if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateBuffer(ui viewport ubo)", r));
+    auto umem = ctx_.allocator->allocate(kUboKind, ubo_bytes_, 16);
+    if (!umem.ok()) {
+      vkDestroyBuffer(ctx_.device, ub, nullptr);
+      return Status::OOM("UiOverlayPass viewport UBO: " + umem.message());
+    }
+    const resources::ResourceId ukeep = umem.value().id;
+    std::uintptr_t upage_memory = 0;
+    u64 upage_offset = 0;
+    if (!ctx_.allocator->page_memory_handle(ukeep.page_id, &upage_memory, &upage_offset)) {
+      ctx_.allocator->free(ukeep);
+      vkDestroyBuffer(ctx_.device, ub, nullptr);
+      return Status::InitFailed("UiOverlayPass: viewport UBO 子块所在页没有可取的内存句柄");
+    }
+    r = vkBindBufferMemory(ctx_.device, ub, reinterpret_cast<VkDeviceMemory>(upage_memory),
+                           static_cast<VkDeviceSize>(upage_offset + ukeep.offset));
+    if (r != VK_SUCCESS) {
+      ctx_.allocator->free(ukeep);
+      vkDestroyBuffer(ctx_.device, ub, nullptr);
+      return Status::InitFailed(fmt_err("vkBindBufferMemory(ui viewport ubo)", r));
+    }
+    if (umem.value().mapped == nullptr) {
+      ctx_.allocator->free(ukeep);
+      vkDestroyBuffer(ctx_.device, ub, nullptr);
+      return Status::InitFailed("UiOverlayPass: viewport UBO 未映射(桶选了设备页)");
+    }
+    overlay_ubo_ = ub;
+    overlay_ubo_mapped_ = static_cast<std::uint8_t*>(umem.value().mapped);
+    overlay_ubo_chunk_ = ukeep;
   }
 
   // --- push constant:面板尺寸(viewport_size, float2) ---
@@ -592,7 +747,7 @@ Status UiOverlayPass::set_capacity(std::uint32_t max_instances) {
   VkWriteDescriptorSet w{};
   w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
   w.dstSet = target_set;
-  w.dstBinding = 0;
+  w.dstBinding = kOverlayInstanceBinding;
   w.descriptorCount = 1;
   w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   w.pBufferInfo = &dbi;
@@ -936,20 +1091,26 @@ Status UiOverlayPass::render_offscreen() {
   // 校验层报 VUID-vkCmdPushConstants-size-00369，而错误点在离根因很远的 draw 上。
   //
   // 现在两端都从 push_bytes_ 派生：布局建多大，这里就推多大。
-  std::vector<std::uint8_t> push_raw(push_bytes_, 0u);
-  if (push_bytes_ >= sizeof(float) * 2) {
+  // t35:viewport 常数走 UBO(b1),不再是 push constant。
+  //
+  // t34-B 把 uiOverlayVSpc 从 push constant 迁成了 `[[vk::binding(1,0)]]
+  // ConstantBuffer`。这里若还推 push constant:布局没有 push range(shader 也不声明),
+  // vkCmdPushConstants 会被判 01795/01796;而 UBO 从没被写过 → 08114,
+  // viewport 读到的全是 0,UI 挤成左上角一个点。所以搬的只是载体。
+  //
+  // 写入长度按**反射块大小**(ubo_bytes_,std140 16 字节)来,不写死 8:
+  // 写 8 会把剩下 8 字节留成上一帧的残留值,画面随帧漂移而不报错。
+  if (ubo_bytes_ > 0) {
+    std::vector<std::uint8_t> ubo_raw(ubo_bytes_, 0u);
+    if (ubo_bytes_ < sizeof(float) * 2) {
+      return Status::Invalid("UiOverlayPass: uiOverlayVSpc 的块只有 " +
+                             std::to_string(ubo_bytes_) +
+                             " 字节,容不下 viewport(float2) —— 契约变了,需要同步更新写入代码");
+    }
     const float dims[2] = {static_cast<float>(ext.width), static_cast<float>(ext.height)};
-    std::memcpy(push_raw.data(), dims, sizeof(dims));
-  } else if (push_bytes_ != 0) {
-    // 反射块比 float2 还小 —— 说明 shader 的 push 契约已经变了，而这条通路
-    // 只会填 viewport。fail-loud，而不是把半截数据推上去让画面自己错。
-    return Status::Invalid("UiOverlayPass: uiOverlayVS 的 push 块只有 " +
-                           std::to_string(push_bytes_) +
-                           " 字节，容不下 viewport(float2) —— 契约变了，需要同步 update 推送代码");
-  }
-  if (push_bytes_ > 0) {
-    vkCmdPushConstants(cmd, pipeline_layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, push_bytes_,
-                       push_raw.data());
+    std::memcpy(ubo_raw.data(), dims, sizeof(dims));
+    const Status us = write_overlay_ubo(desc_ring_slot_, ubo_raw.data(), ubo_bytes_);
+    if (!us.ok()) return us;
   }
   // 一次 drawInstanced 画完全部 UI 图元(单 drawcall,合批完成)
   vkCmdDraw(cmd, 4, instance_count(), 0, 0);
