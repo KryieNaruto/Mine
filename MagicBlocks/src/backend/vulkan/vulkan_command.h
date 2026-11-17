@@ -97,6 +97,15 @@ struct RecordedCommand {
   u64 packed_resource = 0;     // pack(resource) 的结果;0 表示不适用/不可打包
   bool packed_ok = false;      // resource.pack() 是否成功
   u64 pipeline_hash = 0;       // BindPipeline 用
+  // 【t35】BindSampled*/BindUniformBuffer 这一条命令**实际写进并绑上**的是第几份
+  // 描述符集(0..N-1,N = 设备在飞帧数)。
+  //
+  // 必须逐条记,不能用命令流级别的单一值:一条管线在一帧里可能要绑好几次
+  // (两条 pass、或同一 pass 里改一次常量再绑),而"当前帧槽位"那一份当时可能
+  // 还被在飞帧持有 —— 那时只能换一份能写的。回放侧如果还按命令流级别的
+  // ring_slot 去绑,就会绑到一份**这一条命令没写过**的 set:校验层不报,
+  // 画面静默用旧贴图/旧常数。所以写入落在哪一份,就在这条命令上记下哪一份。
+  u32 desc_ring_slot = 0;
   u32 a = 0;                   // 通用整数参数(绑定槽位 / stage_mask / offset / vertex_count...)
   u32 b = 0;                   // 通用整数参数(index_count / instance_count / size_bytes...)
   u32 c = 0;                   // 通用整数参数(first_vertex / first_instance / format...)
@@ -311,6 +320,13 @@ class VulkanCommandList final : public ICommandList {
   u32 descriptor_ring_slot() const { return descriptor_ring_slot_; }
   // 本帧**录制期**真的写过描述符集吗(没有的话回放侧不需要任何描述符记账)。
   bool has_descriptor_ring_write() const { return descriptor_ring_written_; }
+  // t35:命令流里**逐条**记下的描述符集槽位(只收 BindSampled*/BindUniformBuffer;
+  // 其余 op 的那一格没有意义,不列进来)。
+  //
+  // 这是"每帧各写各的那一份"的可观测证据:连续 N 帧各自录一次,把每帧这份列表
+  // 取出来,应当看到**帧与帧之间落在不同的份上**(N = 在飞帧数时应当覆盖 0..N-1)。
+  // 若有人把它改回"盲目写当前槽",这份列表就会退化成每帧同一个数。
+  std::vector<u32> recorded_descriptor_slots() const;
 
  private:
   struct Bound {
@@ -335,6 +351,12 @@ class VulkanCommandList final : public ICommandList {
                                         const ResourceId& sampler, u32 binding, BindSide side);
   // t15:本帧录制应使用第几份描述符集(见 vulkan_command.cpp 的实现与说明)。
   u32 descriptor_ring_slot_for_current_frame() const;
+  // t35:在 N 份描述符集里挑一份**本帧可以安全写入**的。
+  //
+  // 优先 `preferred`（设备当前 in-flight 槽位），但必须同时满足"本帧没写过"与
+  // "GPU 没持有"：前者保证同一帧里多次绑定仍是覆盖语义，后者保证不改写 GPU 正在
+  // 读的那一份（t15 的 holds_gpu_data 闸门）。挑不到返回 kNoWritableDescriptorSlot。
+  u32 pick_writable_descriptor_slot(class VulkanPipeline* pipe, u32 preferred) const;
   // 追加一条命令:成功计数 +1(唯一的计数入口,防止漏计/重复计)。
   void append(const RecordedCommand& cmd);
   // 尝试把句柄打包进命令流(M3);失败不阻塞录制,但记录 packed_ok=false。

@@ -315,7 +315,14 @@ Status VulkanSyncCore::wait_slot_fence(std::uint32_t slot_index, const std::stri
                            std::to_string(slots_.size()) + ")");
   }
   const VkFence f = slots_[slot_index].in_flight;
-  if (f == VK_NULL_HANDLE) return Status::Ok_();  // 该槽没有 fence:没有可等的工作
+  // 【t35】fence 为空的槽同样**没有在飞的 GPU 工作**，所以它不持有任何描述符集。
+  // 这条不能省：调用方（VulkanCommandList::pick_writable_descriptor_slot）会先
+  // 用 wait_slot_fence 探一次"这一槽是否还占着"，再决定能不能往它写。
+  // 不在这里清，没有 fence 的槽会被误判成"永远被持有"。
+  if (f == VK_NULL_HANDLE) {
+    slots_[slot_index].holds_gpu_data = false;
+    return Status::Ok_();  // 该槽没有 fence:没有可等的工作
+  }
   // 超时取默认有界值,kDefaultFrameTimeoutNs(1s 语义)。
   // 【不可以传 UINT64_MAX】无限等待会把"GPU 卡死"变成"进程永久挂死",
   // 在回归里表现为 ctest 超时而不是断言失败 —— 比红更难查。

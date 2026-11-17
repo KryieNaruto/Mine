@@ -678,21 +678,24 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         // **命名槽位表(bind_sampled_texture_at)走的也是这条 op** —— 两种语义只有
         // 录制期的"binding 号 vs array 下标"校验不同,回放动作完全一样:
         // 描述符已在录制期写进该管线的 set,这里只需把整个 set 绑上。
-        // t15:绑**本帧那一份**,不是 0 号。录制期写入的也是这一份
-        // (vulkan_command.cpp 用同一条规则算槽位),两边必须逐位相同。
-        const VkDescriptorSet ds = pipe->descriptor_set_for_slot(ring_slot);
+        // t15:绑**本帧那一份**,不是 0 号。
+        // t35:绑**这一条命令**当时写入的那一份,不是命令流级别的 ring_slot。
+        // 原因见 RecordedCommand::desc_ring_slot 上的说明:一条管线一帧可能绑多次,
+        // 而"当前帧槽位"那一份当时可能还被在飞帧持有,写入只能换一份能写的那一份。
+        const std::uint32_t texture_slot = c.desc_ring_slot;
+        const VkDescriptorSet ds = pipe->descriptor_set_for_slot(texture_slot);
         if (ds == VK_NULL_HANDLE) {
           s = fail_cmd(idx, "bind_sampled_texture",
-                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                       ": 本帧槽位 " + std::to_string(texture_slot) +
                            " 对应的描述符集为空(管线只建了 " +
                            std::to_string(pipe->descriptor_ring_slots()) + " 份)");
           break;
         }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
                                 1, &ds, 0, nullptr);
-        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), texture_slot) ==
             desc_slots_bound.end()) {
-          desc_slots_bound.push_back(ring_slot);
+          desc_slots_bound.push_back(texture_slot);
         }
         break;
       }
@@ -719,19 +722,23 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
                        ": 该管线没有描述符集(descriptorSlots 为空?),无法重放绑定");
           break;
         }
-        const VkDescriptorSet cds = pipe->descriptor_set_for_slot(ring_slot);
+        // t35:绑**这一条命令**当时写入的那一份,不是命令流级别的 ring_slot。
+        // 原因见 RecordedCommand::desc_ring_slot 上的说明:一条管线一帧可能绑多次,
+        // 而"当前帧槽位"那一份当时可能还被在飞帧持有,写入只能换一份能写的那一份。
+        const std::uint32_t cube_slot = c.desc_ring_slot;
+        const VkDescriptorSet cds = pipe->descriptor_set_for_slot(cube_slot);
         if (cds == VK_NULL_HANDLE) {
           s = fail_cmd(idx, "bind_sampled_cube",
-                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                       ": 本帧槽位 " + std::to_string(cube_slot) +
                            " 对应的描述符集为空(管线只建了 " +
                            std::to_string(pipe->descriptor_ring_slots()) + " 份)");
           break;
         }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
                                 1, &cds, 0, nullptr);
-        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), cube_slot) ==
             desc_slots_bound.end()) {
-          desc_slots_bound.push_back(ring_slot);
+          desc_slots_bound.push_back(cube_slot);
         }
         break;
       }
@@ -759,20 +766,23 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
                        ": 该管线没有描述符集(descriptorSlots 为空?),无法重放绑定");
           break;
         }
-        // t15:绑**本帧那一份** —— 录制期写入的也是这一份(两边同源规则)。
-        const VkDescriptorSet uds = pipe->descriptor_set_for_slot(ring_slot);
+        // t35:绑**这一条命令**当时写入的那一份,不是命令流级别的 ring_slot。
+        // 原因见 RecordedCommand::desc_ring_slot 上的说明:一条管线一帧可能绑多次,
+        // 而"当前帧槽位"那一份当时可能还被在飞帧持有,写入只能换一份能写的那一份。
+        const std::uint32_t ubo_slot = c.desc_ring_slot;
+        const VkDescriptorSet uds = pipe->descriptor_set_for_slot(ubo_slot);
         if (uds == VK_NULL_HANDLE) {
           s = fail_cmd(idx, "bind_uniform_buffer",
-                       ": 本帧槽位 " + std::to_string(ring_slot) +
+                       ": 本帧槽位 " + std::to_string(ubo_slot) +
                            " 对应的描述符集为空(管线只建了 " +
                            std::to_string(pipe->descriptor_ring_slots()) + " 份)");
           break;
         }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->vk_pipeline_layout(), 0,
                                 1, &uds, 0, nullptr);
-        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ring_slot) ==
+        if (std::find(desc_slots_bound.begin(), desc_slots_bound.end(), ubo_slot) ==
             desc_slots_bound.end()) {
-          desc_slots_bound.push_back(ring_slot);
+          desc_slots_bound.push_back(ubo_slot);
         }
         break;
       }

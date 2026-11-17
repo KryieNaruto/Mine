@@ -836,6 +836,33 @@ bool VulkanPipeline::descriptor_slot_held(u32 slot) const {
   return core->slot(slot).holds_gpu_data;
 }
 
+// t35:探一次"这一槽是否已经不持有 GPU 数据",并把陈腐标记就地清掉。
+//
+// 只有三种情况返回 true,而且都不做长等待:
+//   - 没有同步核心(纯软件态):本就没有异步提交,谈不上持有;
+//   - 该槽没有 fence:它从没提交过,自然没东西在读它;
+//   - vkGetFenceStatus 已经 signaled:上一轮提交在 GPU 侧早就跑完了。
+// VK_NOT_READY 一律返回 false —— 那是"真的还在跑",调用方必须换一份写。
+bool VulkanPipeline::try_confirm_slot_released(u32 slot) {
+  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return true;
+  VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
+  if (core == nullptr || !core->ready()) return true;
+  if (slot >= core->slot_count()) return false;
+  FrameSlot& s = core->slot(slot);
+  if (s.in_flight == VK_NULL_HANDLE) {
+    s.holds_gpu_data = false;
+    return true;
+  }
+  const VkResult r = vkGetFenceStatus(ctx_.device, s.in_flight);
+  if (r == VK_SUCCESS) {
+    // 与 wait_slot_fence 同一条规则:该槽的 fence 已信号 ⇒ 它不再持有任何
+    // GPU 侧数据(见 vulkan_sync_core.cpp 里"漏清一处"的那段说明)。
+    s.holds_gpu_data = false;
+    return true;
+  }
+  return false;
+}
+
 // 描述符环的槽位数 N —— **取自设备的真源**,不新起常量。
 //
 // 为什么要在这里解析而不是让调用方传进来:管线的构造点有两处(公共
@@ -1109,7 +1136,8 @@ Status VulkanPipeline::write_uniform_buffer(u32 slot, VkBuffer buffer, std::uint
   return Status::Ok_();
 }
 
-void VulkanPipeline::mark_descriptor_slot_submitted(u32 slot) {  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return;
+void VulkanPipeline::mark_descriptor_slot_submitted(u32 slot) {
+  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) return;
   VulkanSyncCore* core = VulkanSyncRegistry::find(ctx_.device);
   if (core == nullptr || !core->ready()) return;
   if (slot >= core->slot_count()) return;

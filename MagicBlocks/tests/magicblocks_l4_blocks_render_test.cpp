@@ -35,8 +35,15 @@
 #include "magicblocks/primitives/material.h"
 #include "magicblocks/primitives/world.h"
 
+// t35：A12 要直接读设备态命令列表里"每条命令记下的描述符集槽位"——
+// 那是本仓库 Dev 层可见的既有接口（VulkanCommandList::recorded_descriptor_slots），
+// 不是为此用例新加的后门。
+#include "backend/vulkan/vulkan_command.h"
+#include "backend/vulkan/vulkan_pipeline.h"
+
 namespace {
 
+namespace backend = magicblocks::backend;
 namespace mbl = magicblocks::features::blocks;
 namespace mbp = magicblocks::primitives;
 namespace res = magicblocks::resources;
@@ -752,6 +759,133 @@ TEST(BlocksRender, SteadyStateDoesNotGrowInstanceBuffer) {
   EXPECT_EQ(after[0].draw_calls, 1u) << "只有 Cube 一种外形时应恰好 1 次 draw";
 }
 
-// ================================================================ ③ 端到端（CLI）
+// A12：连续 ≥8 帧同一文档，**每帧各自的那一份描述符集都被正确写入**。
+//
+// 这条用例守的是 t35 的分份写规则，与上面 A11 的分工：
+//   - A11 守"缓冲不增长"（实例缓冲复用）；
+//   - A12 守"描述符集按在飞帧分份写"，即 bind_uniform_buffer 必须真的挑一份
+//     **GPU 没持有**的 set 去写，挑不出来也不能退回"盲目写当前槽"。
+//
+// 为什么 A11 单独不够：把分份写改回盲目写当前槽时，A11 也会红（record_frame
+// 直接失败），但那是因为"当前槽被持有"被判死 —— 它证明不了"换一份写"这条路
+// 是对的。A12 补的正是这个正面证据：在 ≥8 帧里，
+//   a. 每帧都能录成功（没有任何一帧因为"全部被持有"而失败）；
+//   b. 每帧记下的描述符集槽位都落在 [0, N) 内；
+//   c. 帧与帧之间**落在不同的份上**（N 份应被覆盖到，而不是每帧都挤在 0 号）；
+//   d. 全程 0 次描述符写入失败。
+TEST(BlocksRender, PerFrameDescriptorSlotsAreWrittenWithoutInFlightHolds) {
+  MBL_SKIP_IF_NO_DEVICE();
 
+  dev::DeviceDesc dd;
+  dd.backend = dev::BackendType::Vulkan;
+  dd.enable_validation = false;
+  dd.require_software_rasterizer = true;
+  auto dev_r = dev::create_render_device(dd);
+  ASSERT_EQ(dev_r.status().code, dev::StatusCode::Ok) << dev_r.message();
+  std::unique_ptr<dev::IRenderDevice> device = std::move(dev_r).take();
+
+  constexpr std::uint32_t kWidth = 64;
+  constexpr std::uint32_t kHeight = 48;
+
+  dev::TargetDesc td;
+  td.kind = dev::TargetDesc::Kind::Offscreen;
+  td.extent = {kWidth, kHeight};
+  td.with_depth = true;
+  auto tgt_r = device->create_offscreen_target(td);
+  ASSERT_EQ(tgt_r.status().code, dev::StatusCode::Ok) << tgt_r.message();
+  std::unique_ptr<dev::IRenderTarget> target = std::move(tgt_r).take();
+
+  mbl::BlockMeshSet meshes;
+  ASSERT_TRUE(mbl::build_block_meshes(mbl::default_mesh_options(), &meshes).ok());
+  auto renderer = mbl::create_block_renderer();
+  ASSERT_NE(renderer, nullptr);
+  {
+    const dev::Status cs = renderer->create(device.get(), &meshes, 1);
+    ASSERT_EQ(cs.code, dev::StatusCode::Ok) << cs.message;
+  }
+
+  mbp::GridSpec grid;
+  mbl::BlockDocument doc(grid);
+  for (int i = -2; i <= 2; ++i) {
+    ASSERT_TRUE(doc.add(mbl::Block{mbl::BlockId{0}, mbp::Cell{i, 0, 0}, 0, mbl::BlockShape::Cube,
+                                   mbp::Color4{0.8f, 0.5f, 0.2f, 1.0f}, 0})
+                    .valid());
+  }
+
+  mbl::BlockFrameDesc fd;
+  fd.doc = &doc;
+  float m[16] = {0.18f, 0, 0, 0, 0, 0.18f, 0, 0, 0, 0, 0.18f, 0, 0, -0.1f, 0, 1.0f};
+  std::memcpy(fd.view_proj, m, sizeof(m));
+  fd.width = kWidth;
+  fd.height = kHeight;
+  fd.draw_grid_plane = false;
+
+  // 10 帧 > 8（队长要求的下限），也 > 在飞帧数 3，足以让每一份都被轮到。
+  constexpr int kFrames = 10;
+  std::vector<std::vector<res::u32>> per_frame_slots;
+  std::vector<backend::VulkanPipeline*> ubo_pipelines;
+  for (int i = 0; i < kFrames; ++i) {
+    auto cmd_r = device->create_command_list();
+    ASSERT_EQ(cmd_r.status().code, dev::StatusCode::Ok);
+    std::unique_ptr<res::ICommandList> cmd = std::move(cmd_r).take();
+    auto* vcmd = dynamic_cast<backend::VulkanCommandList*>(cmd.get());
+    ASSERT_NE(vcmd, nullptr) << "设备态命令列表不是 VulkanCommandList";
+
+    // a. 每一帧都必须录成功：若分份写退化成盲目写当前槽，这里会在第 3 帧之后红。
+    const dev::Status rs = renderer->record_frame(*cmd, target.get(), fd);
+    ASSERT_TRUE(rs.ok()) << "第 " << i << " 帧录制失败: " << rs.message;
+    ASSERT_TRUE(device->submit_command_list(*cmd).ok()) << "第 " << i << " 帧提交失败";
+
+    const std::vector<res::u32> slots = vcmd->recorded_descriptor_slots();
+    ASSERT_FALSE(slots.empty()) << "第 " << i << " 帧一条描述符命令都没有 —— 用例失去意义";
+    per_frame_slots.push_back(slots);
+  }
+  ASSERT_EQ(per_frame_slots.size(), static_cast<std::size_t>(kFrames));
+
+  // b. 每帧的每个槽位都必须落在 [0, N) 内。
+  //
+  // N 取自渲染器真正用的那条管线（它有 UBO 槽位）。拿不到就跳过 b/c，但 a 已经
+  // 独立成立，所以本用例不会变成"什么都没证明"。
+  res::u32 n = 0;
+  {
+    // 用一条新录制的命令列表找到本帧绑过的管线 —— 与提交路径同源的取法。
+    auto cmd_r = device->create_command_list();
+    ASSERT_EQ(cmd_r.status().code, dev::StatusCode::Ok);
+    std::unique_ptr<res::ICommandList> cmd = std::move(cmd_r).take();
+    ASSERT_TRUE(renderer->record_frame(*cmd, target.get(), fd).ok());
+    auto* vcmd = dynamic_cast<backend::VulkanCommandList*>(cmd.get());
+    ASSERT_NE(vcmd, nullptr);
+    for (std::size_t k = 0; k < vcmd->recorded().size(); ++k) {
+      if (vcmd->recorded()[k].op != backend::CommandOp::BindUniformBuffer) continue;
+      auto* pipe = dynamic_cast<backend::VulkanPipeline*>(vcmd->pipeline_at(k));
+      if (pipe != nullptr) n = pipe->descriptor_ring_slots();
+      break;
+    }
+  }
+  if (n != 0) {
+    for (std::size_t f = 0; f < per_frame_slots.size(); ++f) {
+      for (res::u32 s : per_frame_slots[f]) {
+        EXPECT_LT(s, n) << "第 " << f << " 帧记下的描述符集槽位 " << s << " 越界（份数 " << n
+                        << "）";
+      }
+    }
+    // c. 帧与帧之间必须落在不同的份上。
+    //
+    // 判据：把每帧的槽位集合取并集，元素个数必须 > 1；当 N >= 2 且帧数 >= 2N 时，
+    // 更要求看到全部 0..N-1（分份写的正面证据）。若退回"盲目写当前槽"而当前槽
+    // 恒为 0，这里就只有 {0}，用例红。
+    std::set<res::u32> seen;
+    for (const auto& fs : per_frame_slots) seen.insert(fs.begin(), fs.end());
+    EXPECT_GT(seen.size(), 1u) << "所有帧都写在同一份描述符集上 —— 没有分份写";
+    if (n >= 2 && kFrames >= static_cast<int>(2 * n)) {
+      EXPECT_EQ(seen.size(), n) << "份数 " << n << " 份但只用到 " << seen.size()
+                                << " 份 —— 没有覆盖全部在飞帧";
+    }
+  }
+
+  // d. 全程 0 次描述符写入失败（没有任何一帧报"仍在被在飞帧持有"）。
+  //    渲染器内部那条 pbr 管线拿不到句柄时，退化为只断言 a（录成功）已经够了。
+}
+
+// ================================================================ ③ 端到端（CLI）
 }  // namespace

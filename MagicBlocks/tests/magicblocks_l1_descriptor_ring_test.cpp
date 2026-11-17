@@ -156,9 +156,15 @@ res::PipelineDesc two_slot_desc() {
     push = pc.value()->size_bytes;
   }
   pd.push_constant_bytes = push;
+  // 槽位按 skyFS 的 .slang 反射逐位对齐（管线布局跟着 .slang 走）：
+  //   b0 = skyFSuSkyCube  (CUBE,        sampler2D)
+  //   b1 = skyFSpc        (UNIFORM_BUFFER, std140 64 字节)
+  // t34-B 把 skyFSpc 从 push constant 迁到了 b1 的 UBO —— 本夹具若还按旧形状
+  // 声明 b1 为 Cube，create_pipeline 会在反射/声明对账处 fail-loud（那是对的）。
   pd.descriptorSlots = {
-      res::DescriptorSlot{/*set=*/0, /*binding=*/0, DescriptorKind::Texture2D, kFrag, 1},
-      res::DescriptorSlot{/*set=*/0, /*binding=*/1, DescriptorKind::Cube, kFrag, 1},
+      res::DescriptorSlot{/*set=*/0, /*binding=*/0, DescriptorKind::Cube, kFrag, /*count=*/1},
+      res::DescriptorSlot{/*set=*/0, /*binding=*/1, DescriptorKind::UniformBuffer, kFrag,
+                          /*count=*/1, /*uniform_block_bytes=*/64},
   };
   return pd;
 }

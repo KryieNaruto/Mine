@@ -252,6 +252,21 @@ class VulkanPipeline final : public IPipeline {
   // 之前调等于谎报(那一份 set 当时还没有任何 GPU 工作在用)。
   void mark_descriptor_slot_submitted(u32 slot);
 
+  // 【t35】把"这一槽被 GPU 持有"的陈腐标记就地清掉,并把结论回报给调用方。
+  //
+  // 背景:holds_gpu_data 只在 submit 时置位,只在**该槽**的 fence 被确认时清除
+  // (begin_frame / wait_slot_fence / drain)。而设备帧提交路径
+  // (submit_command_list → submit_device_frame)自己不复位、不逐帧等待,
+  // 于是"上一帧提交完、这一帧还没轮到该槽"的窗口里标记会一直为 true。
+  //
+  // 这里做的是**探一次**而不是"无条件放行":判据只有一个 —— 该槽的 fence 是否
+  // 已经 signaled(vkGetFenceStatus)或压根没有 fence。真还在跑的槽一律返回
+  // false,调用方必须换一份写。绝不在这里 vkWaitForFences 长等:那会把
+  // CPU/GPU 重叠吃掉,等于退回每帧 waitIdle(R1 禁止)。
+  //
+  // 返回 true 表示"该槽当前不持有 GPU 数据,可以安全改写"。
+  bool try_confirm_slot_released(u32 slot);
+
   // 该 binding 声明的资源种类。
   //
   // 两种模型都有答案，不是"旧模型一律 nullptr"：

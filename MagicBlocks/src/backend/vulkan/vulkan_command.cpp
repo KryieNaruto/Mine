@@ -871,6 +871,10 @@ Status VulkanCommandList::record_sampled_binding(CommandOp op, const char* what,
     return Status::Invalid(std::string("ICommandList::") + what + ": sampler 句柄无效");
   }
 
+  // t35:本帧要写的描述符集槽位。声明在设备态分支**之外** —— 分支之后构造的
+  // RecordedCommand::desc_ring_slot 要用它,回放绑的必须是录制期实际写进的那一份。
+  u32 ring_slot = 0;
+
   if (vk_recording_ && has_ctx_) {
     // 设备态:此刻就把描述符写进去并绑定。描述符写入按 binding 覆盖,
     // 同一帧内后写生效(与 Vulkan 的 descriptor 语义一致)。
@@ -954,7 +958,9 @@ Status VulkanCommandList::record_sampled_binding(CommandOp op, const char* what,
     // submit_device_frame 认领槽位用的是同一个真源,不另起常量。
     // 录制期算出的这个槽位还会记进 descriptor_ring_slot_,回放侧直接取用、
     // 不再自己重算一遍(见 vulkan_device_frame.cpp 的说明)。
-    const u32 ring_slot = descriptor_ring_slot_for_current_frame();
+    //
+    // 声明放在分支之外(上面的 ring_slot):下面构造 RecordedCommand 时要用它填
+    // desc_ring_slot,而那段代码在这个 if 之外。
     const Status ws =
         vk_pipeline->write_sampled_texture(binding, view, sample_obj, cube_compatible, ring_slot);
     if (!ws.ok()) return ws;
@@ -984,6 +990,7 @@ Status VulkanCommandList::record_sampled_binding(CommandOp op, const char* what,
   // 采样器身份 = id(槽位号)。page_id/offset 对所有采样器都相同,所以设备帧提交
   // 需要它来做精确反查;记在 i 里(命令流格式不变,只是复用了未使用的字段)。
   cmd.i = static_cast<std::int32_t>(sampler.id & 0x7FFFFFFFu);
+  cmd.desc_ring_slot = ring_slot;  // t35:回放绑**这一条命令实际写进的那一份**
   append(cmd);
   return Status::Ok_();
 }
@@ -1001,6 +1008,91 @@ Status VulkanCommandList::bind_sampled_texture_at(const ResourceId& texture,
 }
 
 // ---------------------------------------------------------------- t26:uniform buffer
+
+// t35:挑一份"本帧可以安全写入"的描述符集。
+//
+// 规则按优先级：
+//   1) `preferred`（设备当前 in-flight 槽位）**且**本帧还没写过**且** GPU 没持有
+//      → 直接用它。这是稳态路径，绝大多数帧都走这一分支。
+//   2) 否则在全部 N 份里找第一份"本帧没写过 且 GPU 没持有" 的。
+//   3) 一份都没有 → 返回 kNoWritableDescriptorSlot，调用方 fail-loud。
+//
+// 为什么"本帧没写过"这一条不能省：同一帧里同一条管线可能被绑多次（两条 pass、
+// 或同一 pass 里改一次常量再绑），后写的必须覆盖前写的 —— 那才符合
+// vkCmdBindDescriptorSets 的语义。只有**跨帧**才必须换份。
+static constexpr u32 kNoWritableDescriptorSlot = 0xFFFFFFFFu;
+
+u32 VulkanCommandList::pick_writable_descriptor_slot(VulkanPipeline* pipe,
+                                                     u32 preferred) const {
+  if (pipe == nullptr) return kNoWritableDescriptorSlot;
+  const u32 n = pipe->descriptor_ring_slots();
+  if (n == 0) return kNoWritableDescriptorSlot;
+  // "本帧这条管线已经选过哪一份"必须**按管线**判,不能读全局的 descriptor_ring_slot_。
+  //
+  // 那个成员只记"最近一次绑定"落在哪一份 —— 一帧里若先后绑了两条不同管线
+  // (blocks 渲染器就是:先 overlay 管线写 overlay UBO,再场景管线写场景 UBO),
+  // 它记下的仍是**另一条管线**的槽位。
+  //
+  // 【为什么是"每条管线一份",不是"每条命令一份"】同一条管线的所有槽位
+  // (比如 skyFS 的 b0 立方体 + b1 UBO)必须落在**同一份** set 上:回放时
+  // vkCmdBindDescriptorSets 绑的是整个 set,只绑其中一份就只能看到写进那一份的
+  // 槽位,另一份的槽位在 GPU 眼里"从未被更新" → 08114,采样到垃圾。
+  // 同帧同管线后写覆盖前写正是 Vulkan 的 descriptor 语义,所以一帧一条管线
+  // 只该分到一份。
+  //
+  // 所以回到命令流里查:从末尾往前找**这条管线**最近一次被绑的位置,再看它之后
+  // 有没有本帧对它写过的描述符命令。有 ⇒ 那一份可以继续用(同份覆盖)。
+  int last_written = -1;
+  {
+    std::size_t bound_at = recorded_.size();
+    for (std::size_t k = recorded_.size(); k-- > 0;) {
+      if (recorded_[k].op != CommandOp::BindPipeline) continue;
+      if (pipeline_at(k) == pipe) {
+        bound_at = k;
+        break;
+      }
+    }
+    if (bound_at < recorded_.size()) {
+      for (std::size_t k = bound_at + 1; k < recorded_.size(); ++k) {
+        const CommandOp op = recorded_[k].op;
+        if (op == CommandOp::BindPipeline) break;  // 已经换到别的管线了
+        if (op == CommandOp::BindUniformBuffer || op == CommandOp::BindSampledTexture ||
+            op == CommandOp::BindSampledCube) {
+          last_written = static_cast<int>(recorded_[k].desc_ring_slot);
+        }
+      }
+    }
+  }
+  const auto free_for_us = [pipe, last_written](u32 s) {
+    if (last_written == static_cast<int>(s)) {
+      return true;  // 本帧这条管线已经用过这一份 —— 再写是覆盖,语义正确
+    }
+    if (!pipe->descriptor_slot_held(s)) return true;
+    // 被标记为"GPU 持有",但它的 fence 若已经确认、或它根本就是空(本槽从没提交过),
+    // 那这个标记就是陈腐的 —— 探一次把它清掉(判据见 try_confirm_slot_released)。
+    // 这里**不做长等待**:空 fence 与已确认的 fence 都立即返回,只有真的还在跑的
+    // 槽才会被判 false,那种情况下调用方去换下一份,而不是把整帧录制拖成同步。
+    return pipe->try_confirm_slot_released(s);
+  };
+  // 【先认"本帧这条管线已经用过的那一份"】同一条管线的所有槽位必须落在**同一份**
+  // set 上:回放时 vkCmdBindDescriptorSets 绑的是整个 set,若 b0 写进第 0 份、
+  // b1 写进第 1 份,回放只会绑上后写的那一份,b0 在 GPU 眼里"从未被更新"
+  // (VUID-vkCmdDraw-None-08114),采样到垃圾 —— skyFS 的 cube(b0)+UBO(b1)
+  // 正好踩这个形状。
+  //
+  // 这一条必须排在 preferred 之前:稳态下 preferred 是"当前帧槽位",但当它被
+  // 在飞帧持有时,本条管线本帧已经换到别的份上,再让后一个绑定去挑 preferred
+  // 之外的"第一个空闲份"就会分叉成两份。顺带这也是覆盖语义本身要的:
+  // 同帧同管线的多次绑定,后写盖前写。
+  if (last_written >= 0 && static_cast<u32>(last_written) < n) {
+    return static_cast<u32>(last_written);
+  }
+  if (preferred < n && free_for_us(preferred)) return preferred;
+  for (u32 s = 0; s < n; ++s) {
+    if (free_for_us(s)) return s;
+  }
+  return kNoWritableDescriptorSlot;
+}
 
 Status VulkanCommandList::bind_uniform_buffer(const ResourceId& buffer, u32 binding) {
   const char* what = "bind_uniform_buffer";
@@ -1049,6 +1141,12 @@ Status VulkanCommandList::bind_uniform_buffer(const ResourceId& buffer, u32 bind
     return Status::Invalid(std::string("ICommandList::") + what + ": buffer 句柄无效");
   }
 
+  // t35:本帧要写的描述符集槽位。两个都在设备态分支**之外**声明 ——
+  // 分支之后构造的 RecordedCommand::desc_ring_slot 要用 write_slot:
+  // 回放绑的必须是录制期实际写进的那一份,不能让回放期再按规则算一遍。
+  u32 ring_slot = 0;
+  u32 write_slot = kNoWritableDescriptorSlot;
+
   // ---- 设备态:此刻就把描述符写进去并绑定 ----
   IBuffer* buf = nullptr;
   if (vk_recording_ && has_ctx_) {
@@ -1084,21 +1182,37 @@ Status VulkanCommandList::bind_uniform_buffer(const ResourceId& buffer, u32 bind
 
     // t15:写入与绑定都按**当前 in-flight 槽位**选那一份描述符集。
     // 与 record_sampled_binding 用的是同一条规则(同一个真源),不是各算一遍。
-    const u32 ring_slot = descriptor_ring_slot_for_current_frame();
+    ring_slot = descriptor_ring_slot_for_current_frame();
+    // t35:本帧这一份 set 若还被在飞帧的 GPU 读着,就不能改写它 —— 那正是 t15
+    // 建 holds_gpu_data 闸门要拦的东西。但"被占"是有界的(槽数 N),所以这里换一份
+    // **GPU 不持有**(或标记已陈腐)的 set 来写,而不是把整帧录制判死。
+    // 挑不出来(真的 N 份全被在飞帧持有)= 硬失败,绝不退回"盲目写当前槽"。
+    //
+    // 【为什么不是"写之前先等 fence"】等 fence 是同步点,会把 CPU/GPU 重叠
+    // 直接吃掉,等于退回每帧 waitIdle —— R1 禁止。
+    //
+    // 【为什么不会写坏前几帧已提交的内容】每条回放命令各自记着自己那一份
+    // (RecordedCommand::desc_ring_slot),已提交帧绑的仍是它们各自那份。
+    write_slot = pick_writable_descriptor_slot(vk_pipeline, ring_slot);
+    if (write_slot == kNoWritableDescriptorSlot) {
+      return Status::Invalid(std::string("ICommandList::") + what + ": 管线只建了 " +
+                             std::to_string(vk_pipeline->descriptor_ring_slots()) +
+                             " 份描述符集，且全部被在飞帧持有 —— 无法写入本帧的 uniform buffer");
+    }
     // 整块缓冲作为一个 UBO:offset=0,range=buffer 实际分配大小。
     // 块的**下限**由 write_uniform_buffer 按反射出的块大小校验 —— 这里不重复判。
     const Status ws = vk_pipeline->write_uniform_buffer(binding, vk_buf->vk_buffer(),
                                                        /*data_offset=*/0,
-                                                       /*bytes_used=*/buf->size(), ring_slot);
+                                                       /*bytes_used=*/buf->size(), write_slot);
     if (!ws.ok()) return ws;
-    descriptor_ring_slot_ = ring_slot;
+    descriptor_ring_slot_ = write_slot;
     descriptor_ring_written_ = true;
     // 绑**同一份**:写入落在哪一份就绑哪一份,理由同 record_sampled_binding
     // (写对了绑错了 = 一次静默的画错图,校验层不报)。
-    const VkDescriptorSet ds = vk_pipeline->descriptor_set_for_slot(ring_slot);
+    const VkDescriptorSet ds = vk_pipeline->descriptor_set_for_slot(write_slot);
     if (ds == VK_NULL_HANDLE) {
       return Status::Invalid(std::string("ICommandList::") + what + ": 第 " +
-                             std::to_string(ring_slot) + " 份描述符集为空(管线没建出 N 份?)");
+                             std::to_string(write_slot) + " 份描述符集为空(管线没建出 N 份?)");
     }
     vkCmdBindDescriptorSets(vk_cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             vk_pipeline->vk_pipeline_layout(), 0, 1, &ds, 0, nullptr);
@@ -1108,6 +1222,7 @@ Status VulkanCommandList::bind_uniform_buffer(const ResourceId& buffer, u32 bind
   cmd.op = CommandOp::BindUniformBuffer;
   set_resource(&cmd, buffer);  // resource = 缓冲句柄(M3:命令流只记偏移)
   cmd.a = binding;             // binding 号
+  cmd.desc_ring_slot = write_slot;  // t35:回放绑**这一条命令实际写进的那一份**
   append(cmd);
   // 回放侧(vulkan_device_frame.cpp)要按句柄反查到 IBuffer* 才能重放写入,
   // 所以这里把句柄 → 指针登记进旁路表(与 bind_vertex_buffer 同一套机制)。
@@ -1134,6 +1249,17 @@ bool VulkanCommandList::descriptor_slot_kind(u32 binding, DescriptorKind* kind_o
 }
 
 // ---------------------------------------------------------------- t15 描述符环槽位
+
+std::vector<u32> VulkanCommandList::recorded_descriptor_slots() const {
+  std::vector<u32> out;
+  for (const RecordedCommand& c : recorded_) {
+    if (c.op == CommandOp::BindSampledTexture || c.op == CommandOp::BindSampledCube ||
+        c.op == CommandOp::BindUniformBuffer) {
+      out.push_back(c.desc_ring_slot);
+    }
+  }
+  return out;
+}
 
 // 本帧录制应使用第几份描述符集。
 //
