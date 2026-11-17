@@ -282,6 +282,57 @@ diff(flipV(实际), 旧golden)   =    0 px / 0.0000 / max_delta 0     <- 翻转�
 
 也就是说它们**真的在钉读回行序**，重录没有削弱判别力。
 
+## 删掉测试登记 = 让护栏静默消失（比测试变红危险一个量级）
+
+这一节独立于下面那张对照表，因为它是**一类故障形态**，不是某一个 golden 的问题。
+
+`81ff884` 以「refactor(baseline): 固化重构前工作区快照」的说明提交，在同一次改动里做了两件事：
+
+```
+81ff884  refactor(baseline): 固化重构前工作区快照
+  ├─ 改了 readback_rgba8 的翻行     → golden 对不上    → 会被发现
+  └─ 删了 SketchGolden 的用例登记   → 护栏静默消失     → 永远没人发现
+```
+
+第一件在测试里制造了**可见的**红色（`StackGolden.*` 四条恒红）；
+第二件什么都没制造 —— 它把 `tests/magicblocks_l4_sketch_test.cpp` 从 `CMakeLists.txt` 的
+`magicblocks_test` 源文件列表里拿掉了，于是那三条用例**在构建里根本不存在**。跑过滤器得到的是：
+
+```
+[==========] Running 0 tests from 0 test suites.
+[  PASSED  ] 0 tests.
+```
+
+**这是一个完整的绿色。** 没有警告、没有跳过标记、退出码 0。
+`SketchGolden.*` 自 `81ff884` 起从未被编译过一次，而本文有一整节在描述它们。
+
+> **判据：`Running 0 tests` 加 `PASSED 0 tests` 不是「通过」，是「什么都没跑」。**
+> 任何 `--gtest_filter` 的结果都必须先看 `[==========] N tests from M test suites ran`
+> 里的 **N 是否大于 0**，再看红绿。只数 `[  PASSED  ]` 的个数，会把「一条都没跑」读成「全过」。
+
+### 任何动 `CMakeLists.txt` 测试登记的人，必须能回答三个问题
+
+1. **原来有几条？** —— 动手前数一遍 `magicblocks_test` 目标的用例源文件条目数。
+2. **现在有几条？** —— 改完再数一遍。
+3. **少的去哪了？** —— 若数字变小，逐条说明：哪一条、为什么删、删掉之后它守护的那件事由谁接管。
+   **答不出第三条就不要删。**
+
+落地成命令（在仓库根下跑）：
+
+```powershell
+# 数 magicblocks_test 目标的用例源文件条数
+git show HEAD:MagicBlocks/CMakeLists.txt | Select-String -Pattern '^\s*tests/\S+_test\.cpp' | Measure-Object
+# 查某一条用例登记是哪个提交动的（-S 只看增删行里含该字符串的提交）
+git log --oneline -S "tests/magicblocks_l4_sketch_test.cpp" -- MagicBlocks/CMakeLists.txt
+```
+
+第二条命令就是本次查出 `81ff884` 删掉登记的方法，它之所以有效是因为**文件路径名唯一**。
+同一次改动里还顺手加了 `l3_ibl_test.cpp` / `l3_material_presets_test.cpp` 两条新用例，
+把删除那一行掩在「加了两条用例」的 diff 里，只扫 diff 很容易看漏。
+
+> **教训**：一次提交里「加了几条、删了几条」要**分别数**，不能只看文件数变化。
+> `+2 -1` 看起来是净增，实际是**加了功能、同时撤了护栏**。
+
 ## 全部 golden 的「录制提交 × 读回行序语义」对照表
 
 **怀疑某个 golden 对不上时，先查这张表。** 逐条核对过 `git log --diff-filter=AM -- <file>`：
@@ -300,7 +351,7 @@ diff(flipV(实际), 旧golden)   =    0 px / 0.0000 / max_delta 0     <- 翻转�
 | `golden_l4_stack_by_layer.png` | 同上 | 同上 | 同上 | ✅ 已对齐 |
 | `golden_blocks.png` | **README 里没有登记** | `81ff884`（2026-11-14，`A`） | 不翻转 | ⚠️ **F5** |
 
-### 这张表核对出来的不一致（F1–F5，均已实测，**未擅自修复**）
+### 这张表核对出来的不一致（F1/F2 已核对、F3 未决、F4 已实测、F5 已登记，**未擅自修复**）
 
 **F1 —— `golden_l2.png`：日期与提交不符。**
 README 写「**2026-11-11** 重新签发过一次 … 否则逐像素比对会差 21216 字节」，
@@ -376,7 +427,7 @@ persp: fsk-cli 失败, 输出: [fsk] 相机=perspective 笔画 3 | 实体 3 | �
 ```
 
 **关键：那条红的原因不是镜像，也根本不是 golden 比对。** 是
-`src/fsk_cli/main.cpp:929` 处的：
+`src/fsk_cli/main.cpp:928` 处的：
 
 ```cpp
 if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc), &pc); !s.ok()) {
@@ -401,12 +452,45 @@ if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc),
 3. 修好后是否会翻车，取决于那次比对，而**现在拿不到这个信息**。
 
 **给下一个人的明确待办（按顺序）：**
-1. 修 `fsk_cli/main.cpp:929`（以及同类的 `sketch_session.cpp:592`、
-   `l3_cli`/`ui_cli`/`sky_cli` 里同样的 `push_constant_stage_mask()` 调用点）——
-   管线无 push 块时应当**跳过** `push_constants` 而不是用 mask=0 去调；
+1. 修 `fsk_cli/main.cpp:928` —— 管线无 push 块时应当**跳过** `push_constants`，
+   而不是用 mask=0 去调。同类调用点见下方清单；
+   > **更正（2026-11-17 追加）**：本条原先写作「以及 `l3_cli`/`ui_cli`/`sky_cli` 里同样的调用点」，
+   > 其中 **`l3_cli`、`sky_cli` 根本没有这个调用**（`push_constant_stage_mask` 在这两个目录下各 0 处命中）——
+   > 那是凭印象写下的，不是在代码里查出来的。**写「同类调用点」只能写查得出来的东西**，
+   > 编造的清单会让人去改本来正确的文件。实际清单见下。
 2. 把 `tests/magicblocks_l4_sketch_test.cpp` **把登记加回 `CMakeLists.txt`**
    （`81ff884` 删掉它没有任何说明，看起来是误删或漏改）；
 3. 然后再跑 `--gtest_filter=SketchGolden.*`，**用那时的结果决定要不要重录三份 golden**。
+
+#### `push_constants(... push_constant_stage_mask() ...)` 调用点全量清单
+
+判据：在 `src/` + `tests/` 下用文本搜索取**同一行里同时出现** `push_constants(` 与
+`push_constant_stage_mask()` 的行（`git grep` 同理；2026-11-17 实查，共 **11 处**）。
+**区分「已实测」与「未实测」两栏，未实测的一律不做推断。**
+
+| 调用点 | 状态 |
+| --- | --- |
+| `src/fsk_cli/main.cpp:928` | **已实测会挂**（F4 那次运行，报 `stage_mask 只允许 Vertex\|Fragment,得到 0`） |
+| `src/android/sketch_session.cpp:592` | **已实测会挂** |
+| `src/cube_demo/main.cpp:445` | 未实测 —— 是否出错取决于该管线当时有没有 push 块 |
+| `src/model_cli/main.cpp:311` | 未实测 —— 同上 |
+| `src/ui_cli/render_backend.cpp:318` | 未实测 —— 同上 |
+| `src/ui_cli/render_backend.cpp:576` | 未实测 —— 同上 |
+| `tests/magicblocks_l1_descriptor_test.cpp:936` | 未实测 —— 同上 |
+| `tests/magicblocks_l1_test.cpp:809` | 未实测 —— 同上 |
+| `tests/magicblocks_msaa_pixel_test.cpp:474` | 未实测 —— 同上 |
+| `tests/magicblocks_msaa_pixel_test.cpp:485` | 未实测 —— 同上 |
+| `tests/magicblocks_msaa_pixel_test.cpp:494` | 未实测 —— 同上 |
+
+**为什么有的会挂、有的不会（唯一依据）**：`push_constant_stage_mask()` 在
+**管线有 push 块时返回非 0 掩码**，调用正常；在**管线没有任何 push 块时返回 0**，
+会被 `VulkanCommandList::push_constants`（`vulkan_command.cpp:466` 的
+`(stage_mask & kAllowedPushStages) == 0` 分支）拒掉。
+所以「会不会挂」取决于**那一条管线当时有没有 push 块**，不取决于这几行代码本身。
+
+以下**不是**调用点，别去改：`vulkan_command.cpp:240/242`、`vulkan_program.cpp:261/840`、
+`vulkan_command.h:161`、`vulkan_pipeline.h:138` 是定义/内联实现；
+`scene/recorder.cpp:483`、`tests/ui_test.cpp:117` 是测试桩（`return 0`）。
 
 > 注意：`--gtest_list_tests` 里还有 `SketchDocument.` / `SketchCapability.` /
 > `SketchDualRepresentation.` / `SketchFailures.` / `SketchDeterminism.` /
@@ -443,6 +527,44 @@ if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc),
    （疑似 `--inner-pass` 参数在录制时的形态与现在不同）。
    重录后的 `inner_off` 与当前代码自洽，此问题随之消失；但**若有人回头考古
    `2d9bbf1` 的 `inner_off`，别指望能用「翻转」解释它**。
+
+6. **差异来源不明时，绝不重录 golden。** 重录 = 把未知状态固化成标准答案。
+   判「差异是不是翻转」只有一个判据：`diff(flipV(actual), golden)`。
+   本次两侧的实测结果正好把这条原则演示了一遍：
+
+   | | 直接比 | `flipV` 后比 | 结论 |
+   | --- | --- | --- | --- |
+   | `golden_l4_stack_*` 能复现旧基线的那三张 | 7000+ px | **0 px** | 差异**就是**翻转 → 只差行序，可以重录 |
+   | `golden_blocks.png` | 5456 px | **2728 px（不为 0）** | 差异**不是**翻转，来源未知 → **不重录** |
+
+   旁证：`golden_blocks` 当前产出 **31** 色、旧 golden **38** 色 —— 行序变了整数集合不该变，
+   集合本身都变了说明还叠着别的渲染差异。
+   **这和「不许为了让测试变绿而改 golden」是同一条原则**：基线只能记录「我们已经认可的正确状态」，
+   不能记录「当前恰好跑出来的东西」。
+
+7. **恒真守卫：golden 缺失时应当 FAIL，不是 PASS。**
+   `cmake/verify_blocks_sim.cmake:33` 写的是
+
+   ```cmake
+   if(EXISTS "${GOLDEN}")
+     ... 比对 ...
+   else()
+     message(STATUS "...（未找到 golden，跳过比对）")
+   endif()
+   ```
+
+   于是 `golden_blocks.png` 一旦丢失或被改名，`magicblocks_blocks_sim_deterministic`
+   只打一行 `STATUS` 然后**照样 PASS**。这类结构叫「恒真守卫」：
+   它守的东西不存在时反而不再报警，**而那恰恰是它最该报警的时刻**。
+   正确写法是 `message(FATAL_ERROR)`，让「基线没了」直接变红。
+   对照：`StackGolden.*` 缺 golden 时走 `ASSERT_FALSE(golden.pixels.empty())`，直接失败 —— 那才是对的。
+   **本次未改动 `verify_blocks_sim.cmake`**（属 CTest 代码，不在本轮文档任务范围），已登记为待办。
+   查同类问题：搜 `if(EXISTS` 后接 `else()`、且 `else()` 里只有 `message(STATUS ...)` 的写法。
+
+8. **写「同类调用点」只能写查得出来的东西。**
+   本次有一处凭印象写下的清单（「同类的 `l3_cli`/`sky_cli` 调用点」），实查这两个目录各 **0 处**。
+   抄错行号会让人定位失败，**编造的清单会让人去改本来正确的文件**。
+   规则：要么给出搜索输出与行号，要么明写「未实测」。
 
 被 `StackGolden.*`（`tests/magicblocks_l4_stack_golden_test.cpp`）使用，判据四层：
 ① 四角必须是背景；② 画面中心 17×17 有非背景像素；③ 前景占比在区间内、颜色种数下限；
