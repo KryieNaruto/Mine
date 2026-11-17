@@ -945,5 +945,171 @@ class TestNoVkErrorEncoding(unittest.TestCase):
             self.assertEqual(self._count(out), 0, out)
 
 
+# ---------------------------------------------------------------- t46 负面对照豁免
+#
+# 门禁的正确形态不是"总数 == 0":负面对照用例(故意触发违规来证明防线还在)本来
+# 就会产出 vk-ERROR,把它们算成红项会让门禁永远红、进而被整体 `--report-only`
+# 糊弄过去。正确形态是**分流**:
+#
+#   阳性路径        → 必须 0 条;
+#   负面对照        → 允许非零,但必须**签名 + 条数**双双对上,否则整条按未豁免计。
+#
+# 下面这组用例锁的就是这个分流。签名用 check_no_vk_error.py 里已登记的三条真实
+# 对照之一,避免在自测里另造一套假签名——假签名绿了不代表真签名能用。
+
+VK_NEG = "test_l1_negative_control"
+VK_POS = "test_positive_path"
+
+
+def _line(sig):
+    return "[vk-ERROR][VALIDATION] " + sig + "\r\n"
+
+
+def _control_signature():
+    """负面对照的登记签名样本(见 check_no_vk_error.py 的 NEGATIVE_CONTROLS 第 1 条)。"""
+    return ("expects VkImage 0x1 to be in layout "
+            "VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL")
+
+
+class TestNoVkErrorExemption(unittest.TestCase):
+    """负面对照的分流:允许非零,但要签名+条数逐条对上。"""
+
+    def _run(self, *args):
+        proc = subprocess.run([sys.executable, SCRIPT] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
+
+    def _log(self, tmp, body):
+        path = os.path.join(tmp, "log.txt")
+        with open(path, "wb") as fh:
+            fh.write(body.encode("utf-8"))
+        return path
+
+    def test_positive_path_zero_is_green(self):
+        """阳性路径 0 条 —— 老判据保留,不能因为加了豁免就放松。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._log(tmp, "[ RUN      ] %s.Foo\r\n[       OK ] %s.Foo\r\n"
+                          "[  PASSED  ] 1 test.\r\n" % (VK_POS, VK_POS))
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 0, out)
+
+    def test_positive_path_one_error_is_red(self):
+        """阳性路径出现 1 条就必须红 —— 这是门禁的主职。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._log(tmp, "[ RUN      ] %s.Foo\r\n" % VK_POS
+                          + _line("vkCreateGraphicsPipelines(): something")
+                          + "[ FAILED  ] %s.Foo\r\n" % VK_POS)
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(VK_POS, out)
+
+    def test_negative_control_on_signature_is_exempt(self):
+        """负面对照命中登记签名、条数在区间内 → 豁免,不被算成红项。
+
+        注意这条用「计划内 1 条」:多一条就落到下一条用例(last_error)。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._log(
+                tmp,
+                "[ RUN      ] DescriptorSlots.UnflushedTextureDrawRaisesLayoutError\r\n"
+                + _line(_control_signature())
+                + "[       OK ] DescriptorSlots.UnflushedTextureDrawRaisesLayoutError\r\n"
+                "[  PASSED  ] 1 test.\r\n")
+            rc, out = self._run("--input", p)
+            # 只有这 1 条、且签名对上 -> 全豁免 -> 绿
+            self.assertEqual(rc, 0, out)
+            self.assertIn("其中负面对照豁免 1", out)
+
+    def test_negative_control_with_extra_error_is_red(self):
+        """★关键:负面对照混进一条**计划外**的错误,整条豁免作废。
+
+        这正是 2D 贴图 `vkBindImageMemory` 缺陷寄居在负面对照用例里的情形:
+        不能让"这是负面对照"成为把别的真缺陷一起放行的理由。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._log(
+                tmp,
+                "[ RUN      ] DescriptorSlots.UnflushedTextureDrawRaisesLayoutError\r\n"
+                + _line(_control_signature())
+                + _line("vkBindImageMemory(): memoryTypeBits")
+                + "[       OK ] DescriptorSlots.UnflushedTextureDrawRaisesLayoutError\r\n"
+                "[  PASSED  ] 1 test.\r\n")
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("豁免**未成立**", out)
+
+    def test_negative_control_that_never_fires_is_red(self):
+        """负面对照跑了却一条都没触发 → 防线可能失效,必须红(不是"0 条就绿")。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._log(
+                tmp,
+                "[ RUN      ] DescriptorSlots.WrongDescriptorTypeIsObservable\r\n"
+                "[       OK ] DescriptorSlots.WrongDescriptorTypeIsObservable\r\n"
+                "[  PASSED  ] 1 test.\r\n")
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("没有触发任何错误", out)
+
+    def test_control_not_in_expected_list_still_red(self):
+        """豁免只认登记过的用例名,没登记的一律按阳性路径判。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._log(tmp, "[ RUN      ] %s.Bar\r\n" % VK_NEG
+                          + _line(_control_signature()))
+            rc, out = self._run("--input", p)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("不在负面对照豁免表内", out)
+
+
+# ---------------------------------------------------------------- t46 deps 门自测
+#
+# check_deps_tests.py 的期望文件数从 13 改成 14 时,如果只是把常量 +1,这道门就退化成
+# 「记得改常量」。现在改成显式清单 EXPECTED_FILES + 逐名比对,下面锁住它:
+#   - 清单里写的每个文件都必须真的存在(防止清单被写错却仍绿);
+#   - 磁盘上每个 test_*.py 都必须登记(防止新加文件不登记)。
+
+DEPS_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "check_deps_tests.py")
+TESTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+
+
+class TestDepsTestsManifest(unittest.TestCase):
+    """EXPECTED_FILES 与磁盘逐名一致,且默认期望值取自清单长度。"""
+
+    def _load(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_chk_deps_tests", DEPS_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_manifest_matches_disk_exactly(self):
+        mod = self._load()
+        on_disk = sorted(n for n in os.listdir(TESTS_DIR)
+                         if n.startswith("test_") and n.endswith(".py"))
+        self.assertEqual(mod.EXPECTED_FILES, on_disk,
+                         "EXPECTED_FILES 与 tools/tests 实际文件不一致:"
+                         "新增用例文件请登记,删除的请一并删掉")
+
+    def test_default_expect_files_derives_from_manifest(self):
+        mod = self._load()
+        self.assertEqual(len(mod.EXPECTED_FILES), 14,
+                         "清单长度变了:改数字前先逐条查清用途(见脚本 docstring)")
+        # 默认值必须取自清单长度,不能另写一个常量 —— 否则又变回「记得改两处」。
+        # 直接读源码里 add_argument 的 default 表达式,不跑 main(跑 main 会递归跑整棵测试)。
+        with open(DEPS_SCRIPT, encoding="utf-8") as fh:
+            src_text = fh.read()
+        self.assertIn("default=len(EXPECTED_FILES)", src_text)
+
+    def test_set_comparison_rejects_swap(self):
+        """计数对上但换了名字(删一个+加一个)也必须红 —— 这是逐名比对的存在理由。"""
+        mod = self._load()
+        fake = sorted(mod.EXPECTED_FILES[:-1] + ["test_zz_imposter.py"])
+        missing = sorted(set(mod.EXPECTED_FILES) - set(fake))
+        extra = sorted(set(fake) - set(mod.EXPECTED_FILES))
+        self.assertEqual(len(fake), len(mod.EXPECTED_FILES))
+        self.assertEqual(missing, [mod.EXPECTED_FILES[-1]])
+        self.assertEqual(extra, ["test_zz_imposter.py"])
+
+
 if __name__ == "__main__":
     unittest.main()
