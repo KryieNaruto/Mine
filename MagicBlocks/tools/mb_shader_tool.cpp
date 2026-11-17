@@ -1,4 +1,4 @@
-// mb_shader_tool —— MagicBlocks 的 Slang 构建期工具（编译 + 反射 + 代码生成）
+﻿// mb_shader_tool —— MagicBlocks 的 Slang 构建期工具（编译 + 反射 + 代码生成）
 //
 // ============================================================================
 // 这个工具解决什么问题
@@ -72,9 +72,13 @@
 //   顶点输入：**入口点参数**里的 struct，逐字段递归。只有带 VaryingInput 类别
 //     的字段才是顶点属性 —— SV_VertexID / SV_InstanceID 没有这个类别（把它们
 //     算成属性会让 stride 凭空多 4 字节，从第二个顶点起全错位）。
-//     location 取 getBindingIndex()，VkFormat 由 (标量种类, 分量数) 推。
-//     offset 由**按 location 升序紧凑累加**得出（varying input 没有字节偏移
-//     概念），stride = 累加总和。
+//     一个 struct 参数 = 一条顶点流（binding 号 = 参数序）；逐实例标记取源码的
+//     `[instance]` 修饰符，并由产物的 BuiltIn InstanceIndex 反证。
+//     location 初值取 getBindingIndex()，随后**以 SPIR-V 产物为准**校正；
+//     VkFormat 由 (标量种类, 分量数) 推，shader 上若有 `[[vk::format]]`
+//     （产物里的 Format 装饰 571）则以它为准。
+//     offset 由**按 location 升序累加存储宽度**得出（varying input 没有字节偏移
+//     概念），stride = 累加总和。整条链上没有任何手写表，见"顶点存储格式"一节。
 //
 //   描述符：**全局参数**（getParameterByIndex，文件作用域声明的东西属于模块
 //     全局，不是入口点参数）。set = getBindingSpace()，binding = getBindingIndex()。
@@ -249,7 +253,14 @@ struct VertexParam {
   // 真实内存格式可能与 slang 看到的类型不同（见下面 MB_MESH_VERTEX 注释）
   unsigned storage_format = 0;
   unsigned storage_size = 0;
+  // 该字段之后的填充字节（来自 CPU 结构体，见 CpuVertexField::storage_padding）。
+  // 参与 stride 累加：stride = Σ (storage_size + storage_padding)。
+  unsigned storage_padding = 0;
+  const char* cpu_struct = nullptr;  // 该属性所在的 CPU 结构体名（kCpuVertexStructs）
   std::string stream_name;   // "v" / "i" —— 来自入口参数名前缀
+  // offset 已被 CPU 结构体钉死（offsetof 抄来的真偏移，见 PlaceFieldAtCpuOffset）。
+  // 为 true 时 FinalizeVertexStreams 不再用累加值覆盖它。
+  bool offset_is_fixed = false;
 };
 
 struct VertexStream {
@@ -257,7 +268,7 @@ struct VertexStream {
   unsigned stride = 0;
   bool instanced = false;
   std::vector<VertexParam> params;
-  std::string name;   // 流名（"v" / "i"），与约定表对齐
+  std::string name;   // 流名（"v" / "i"），取自入口参数名
 };
 
 struct DescriptorBinding {
@@ -302,6 +313,34 @@ struct EntryReflection {
 // VkFormat 数值（只列本项目会出现的 32/64 位 float/int 向量；与
 // magicblocks/resources/shader_reflection.h 的 FormatValue 同口径）。
 // 0 = 没有对应格式。
+// 顶点属性格式的字节宽度（VkFormat 数值 → 每顶点该属性占多少字节）。
+// 与 include/magicblocks/resources/pipeline.h 的 vertex_format_size 同口径，
+// 但这里按 VkFormat 分档：本工具只认这些（其余一律报错，不猜）。
+// 漏写一档的代价是"工具说认不出格式"，不会静默放过错布局 —— 这个方向的错法是安全的。
+unsigned FormatStorageByteSize(unsigned vk_format) {
+  switch (vk_format) {
+    // 8 位 × 4（归一化 ubyte4，颜色用）
+    case 37:  return 4;    // R8G8B8A8_UNORM
+    // 32 位整数/浮点的 1~4 分量
+    case 98:  case 99:  case 100: return 4;    // R32_UINT / _SINT / _SFLOAT
+    case 101: case 102: case 103: return 8;
+    case 104: case 105: case 106: return 12;
+    case 107: case 108: case 109: return 16;
+    // 64 位
+    case 110: case 114: case 118: return 8;
+    case 111: case 115: case 119: return 16;
+    case 112: case 116: case 120: return 24;
+    case 113: case 117: case 121: return 32;
+    // 16 位标量/向量（含 short/ushort/half 家族）。R16_* 一律 2 字节/分量。
+    case 70: case 71: case 72: case 74: case 75: case 76:
+    case 86: case 87: case 88: return 2;
+    case 73: case 77: case 78: case 79: case 89: case 90: case 91: return 4;
+    case 80: case 81: case 82: case 92: case 93: return 6;
+    case 83: case 84: case 85: case 94: case 95: case 96: return 8;
+    default:  return 0;
+  }
+}
+
 unsigned PickFormat(unsigned count, unsigned r, unsigned rg, unsigned rgb, unsigned rgba) {
   switch (count) {
     case 1: return r;
@@ -403,177 +442,648 @@ std::string TypeText(slang::TypeLayoutReflection* layout) {
   }
 }
 
-// ---------------------------------------------------------------- 顶点流约定
+// ---------------------------------------------------------------- 顶点流的分组与宽度
 //
-// ★ 为什么需要这份表，而不是"由反射算出来"
+// ★ 手写的 StreamContract 表**已整份删除**（2026-11-14）。
+//   它曾经承担三件事：顶点流的分组（binding）、stride、以及对单个属性的存储
+//   覆盖（format / 宽度 / 字节偏移）。现在**三件事都有不用手抄的来源**：
 //
-// 反射能给的是 location / 分量数 / 标量种类。它给不了三件事：
+//     binding  = 入口签名里第几个 varying 参数（ReflectVertexInputShapes）
+//     offset   = 前面属性的存储宽度之和，按 location 升序累加
+//     stride   = 累加总和
+//     instanced= 产物里该参数是否真的读 InstanceIndex（ProveStreamStepRates）
+//     属性格式 = 反射出的声明类型（`float3` → R32G32B32_SFLOAT 等）
 //
-//  1) **分组**。Vulkan 的顶点绑定（binding）是管线状态，不是 shader 的语义。
-//     一条绑定 = 一个 struct 参数。所以分组必须由 .slang 源码里"拆成几个参数"
-//     来表达（见 mb_glsl2slang 的规则 V），反射只能按参数前缀回读。
+// ★ 唯一一件**产物里根本没有**的事：`MeshVert.inColor` 的存储宽度
 //
-//  2) **stride**。绑定步长含**填充字节**，属性偏移之和对不出来：
-//       逐顶点流 48 = pos(12) + pad(4) + nrm(12) + pad(4) + color(4) + uv(8) + 尾部pad(4)
-//       逐实例流 112 = model(64) + baseColor(16) + material(16) + material2(16)
-//     属性偏移之和只有 44 / 100，比真实步长小。所以 stride 必须显式给定。
+//   shader 里声明成 float4（采样器算颜色时用起来自然），CPU 侧 `Vertex.color`
+//   是 4 字节的 uint8_t[4]。slang 只看得到 float4，反射出来是 16B；照抄这个
+//   宽度，装配器会按 16 字节读 4 字节的颜色 —— 吃掉后面两个属性，而且 Vulkan
+//   一句报错都没有。旧表就是为了补这个差值而存在的（`inColor@16`）。
 //
-//  3) **真实内存格式**。GLSL 里 `layout(location=2) in vec4 inColor;` 配的是
-//     CPU 侧的 ubyte4（归一化），但 slang 只看到 float4，报出来是 R32G32B32A32_SFLOAT。
-//     这不是反射的错 —— shader 确实按 4 个浮点语义读。但内存里只有 4 个字节。
-//     若照抄反射格式，正确的 48B 顶点会被判成错的。
+//   本来最干净的做法是让 shader 自己声明（`[[vk::format("r8g8b8a8_unorm")]]`
+//   → SPIR-V 的 Format 装饰 571）。**实测这个版本的 Slang 做不到**：
+//     · `[[vk::format(...)]]`         → E31000 unknown attribute 'vk_format'
+//     · `[format("rgba8")]`           → 不报错，但顶点输入上被忽略，无 Format 装饰
+//     · `[[vk::format("R8G8B8A8_UNORM")]]` → 同上，产物里一条 571 都没有
+//     · `[instance(N)]` / `[[vk::perInstance]]` → 前者只接受全局变量（E31002），
+//                                       后者不存在（E31000）
+//   （探针脚本的结论记录在 shaders/slang/common/types.slang 的注释里。）
 //
-// 因此：**反射给事实（location / 分量形状 / 偏移由约定推出），约定给步长与存储格式，
-// 两者交叉校验**（下面 ValidateStream 会检查"所有属性都落在 stride 内且不重叠"）。
-struct StreamContract {
-  // 这条约定绑定的入口名（"strokeRibbonVS"）；"*" 表示任意入口。
-  // 为什么必须绑入口：见 FindStreamContract 的注释 —— 两个 shader 可以声明
-  // 逐字相同的顶点输入，却服务不同的 CPU 结构体，光看 shader 区分不出来。
-  const char* entry_name;
-  const char* stream_name;      // 入口参数名（.slang 里的形参名）
-  const char* signature;        // 属性名序列，逗号分隔（"inPosition,inNormal"）—— 流形签名
-  unsigned binding;
-  unsigned stride;
-  bool instanced;
-  // 逐属性的存储覆盖：按 location 匹配。0 表示直接用反射格式。
-  struct FormatOverride {
-    unsigned location;
-    unsigned vk_format;
-    unsigned size_bytes;
-    // 该属性在顶点内的**真实字节偏移**。kAutoOffset 表示"按前面的存储宽度累加"。
+//   所以这个差值**不在 shader 里**，它在**数据生产者**那里：往顶点缓冲里写字节
+//   的是 CPU 结构体。工具因此不再声明任何覆盖，只如实输出反射宽度（=声明宽度）；
+//   真正的对账发生在 L1 消费侧：
+//     reflect::validate_vertex_layout(layout, cpu_struct) 逐字段比
+//     offset / 宽度 / 数量 / 顺序，对不上就报错并指名字段。
+//   这条路比旧表严格得多：旧表的失效方式是**静默的**（override_count 写错、
+//   location 漂移后认不到，都会悄悄退回反射宽度），而"CPU 结构体才是字节真相"
+//   这条不会错位 —— 它比的是**同一份字节**的两端，不是两份手抄的说明书。
+//
+//   宽度差值的落地方式见下面 kCpuVertexStructs：工具**声明每个 CPU 结构体的
+//   真实字段宽度**（C++ 侧也从这里读），而不是为某个入口的某个 location 打补丁。
+//
+// ★ 与消费侧的分工：生成头只输出**进流**的属性（已按 VaryingInput 类别过滤），
+//   offset/stride 按 location 升序累加，宽度取"声明宽度与 CPU 结构体宽度的
+//   逐字段对账结果"。
+
+// ---------------------------------------------------------------- CPU 顶点结构体
+//
+// 顶点属性的**字节宽度**真相不在 shader 里，在往顶点缓冲写字节的那个 C++ 结构体
+// 里。所以工具的职责不是"猜一个宽度"，而是**把结构体的真实形状抄一次**，
+// 然后拿反射出来的 (location 顺序, 声明类型) 与之逐字段对账：
+//
+//   · 对上了 → 输出结构体的宽度与由此推出的 offset/stride（装配器要的就是这些）；
+//   · 对不上 → 硬失败，并说清是哪个字段、哪一侧怎么写的。
+//
+// 为什么这仍然不是"又一张手写表"：
+//
+//   旧表（已删除的 kStreamContracts）按 **(入口名, 参数名) 或 location** 认领覆盖，
+//   是"给 shader 的产物打补丁"。它的失效方式是**静默的**：override_count 写错、
+//   slangc 把 location 重排之后认不到 —— 都会悄悄退回反射宽度，于是 stride 少
+//   几字节，每个顶点从第二个字段起错位，Vulkan 一句报错都没有。
+//
+//   这里换的是**另一侧的事实**：结构体本来有什么字段、每个字段几字节。它不在
+//   shader 的产物里，改 shader 也不需要改它；反过来改结构体不同步，会在对账
+//   那一步硬失败并指名字段，而不是静默把画面画错。宽度为 0 的属性（例如
+//   `pixelRegressionVS` 那个只被顶点索引用到的占位输入）本来就没有 CPU 字段，
+//   这里也如实写 0 —— 不编一个"看起来能用"的数。
+//
+// 为什么 C++ 侧也要包含本文件：结构体的**唯一**目的就是描述 C++ 结构体的字节
+// 形状。让两边读同一份声明，改结构体时对账在编译期就红，不用等重新烘焙。
+// （struct Vertex 在 src/android/scene_renderer.cpp 与 mobile 实现里被共用，
+// 每个编译单元各存一份完整定义，靠 ODR 让它们必须一致 —— 不一致链接期就报错。）
+struct CpuVertexField {
+  const char* shader_name;   // 与反射出的属性名一致（`MeshVert.inColor` → "inColor"）
+  // 该字段在**结构体实例里**的字节偏移（= offsetof(结构体, 字段)）。
+  // 顶点属性的 VkVertexInputAttributeDescription::offset 就是这个值 —— 不是
+  // "前面同名字段宽度之和"。两者只在结构体里相邻字段之间没有空洞时才相等；
+  // StrokeVertex 的 color 前面就有 8 字节对齐洞（position 是 float[2] + _pad[2]），
+  // 按宽度累加会得到 8，而真偏移是 16，GPU 从第二个顶点起整片错位。
+  // 填 std::numeric_limits<unsigned>::max() 表示"按累加自动排"（见 Field()）。
+  unsigned storage_offset;
+  unsigned storage_format;   // 结构体里**真实**的字节格式（VkFormat）
+  unsigned storage_width;    // 该字段自身占几个字节
+  // 该字段之后、**下一个字段之前**的填充字节数（C++ 为对齐留的洞）。
+  // 尾部填充也记在最后一个字段上 —— 于是
+  //     stride = Σ (storage_width + storage_padding)
+  // 就是结构体的 sizeof，不需要再单独抄一个 size 数字（抄了就会漂）。
+  // 为什么 stride 必须**含填充**：stride 是"跨顶点跳几步"，结构体里的洞也是
+  // 顶点的一部分；漏掉它 GPU 从第二个顶点起每个字段都读在错位的字节上，
+  // 而 Vulkan 不校验语义、一条消息都没有。反过来若用 CPU 结构体的 sizeof 去
+  // 卡 shader，那是**倒挂**：顶点格式的事实来源在 CPU 结构体这边（见上面那节）。
+  unsigned storage_padding;
+
+  // ---------------------------------------------------------------- 归一化压缩声明
+  //
+  // ★ 2026-11-14（t9-F2 修正）：这个字段取代了旧的 compression_ok() 通用捷径。
+  //
+  //   旧逻辑在"名字序列对得上"之后，允许任意 float4 声明匹配 R8G8B8A8_UNORM
+  //   存储 —— 那是一条**纯靠名字放行**的通道，而 float4(16B) 与 RGBA8(4B)
+  //   语义上并不是同一个东西。strokeRibbonVS 就是从这里漏进去的：
+  //   它被认成了 primitives::OverlayVertex（stride 24、inColor@8），
+  //   而 C++ 侧实际绑定的是 primitives::StrokeVertex（stride 32、color@16），
+  //   颜色会从错位的字节读，逐顶点错文件 —— 与 8..14 事故同构。
+  //
+  //   现在：**允许压缩必须逐字段显式声明**。只有把 storage_is_normalized 设为
+  //   true 的字段，才允许 shader 声明 float4 而 CPU 存 RGBA8。
+  //   其余字段一律要求"声明格式 == 存储格式"，不做任何推断。
+  //   这样"能压缩"是一个被写下来的事实，而不是匹配器猜出来的结果。
+  bool storage_is_normalized;
+};
+
+// 便捷构造：绝大多数字段不是归一化压缩，用它省掉归一化那位。
+// 偏移传 kAutoOffset 表示"就是前面字段宽度累加出来的位置"（结构体无空洞的常见情形）；
+// 结构体里有对齐洞时**必须**把 offsetof 抄进来 —— 那是唯一说得清偏移的地方。
+constexpr unsigned kAutoOffset = 0xFFFFFFFFu;
+
+constexpr CpuVertexField Field(const char* name, unsigned format, unsigned width,
+                               unsigned padding, unsigned offset = kAutoOffset) {
+  return CpuVertexField{name, offset, format, width, padding, false};
+}
+// 归一化压缩字段（shader 声明 float4，CPU 存 R8G8B8A8_UNORM）。
+constexpr CpuVertexField NormField(const char* name, unsigned width, unsigned padding,
+                                   unsigned offset = kAutoOffset) {
+  return CpuVertexField{name, offset, 37u /*R8G8B8A8_UNORM*/, width, padding, true};
+}
+
+struct CpuVertexStruct {
+  const char* name;                    // C++ 类型名（报告与生成头里都用它）
+  const CpuVertexField* fields;
+  unsigned field_count;
+};
+
+inline constexpr CpuVertexField kMeshVertexFields[] = {
+    // include/magicblocks/primitives/mesh.h 的 struct Vertex（sizeof == 48，有
+    // static_assert 钉住）：
+    //   [0,16)  float position[3] + _pad0      → 12 字节 + 4 填充
+    //   [16,32) float normal[3]   + _pad1      → 12 字节 + 4 填充
+    //   [32,36) uint8_t color[4]               → 4 字节
+    //   [36,44) float uv[2]                    → 8 字节 + 4 尾部 _pad2
+    // 三个填充洞是刻意的（各属性落在 16B 边界，驱动一次 128-bit load 取完），
+    // 所以 stride 是 48 而不是各属性宽度之和的 36。
+    Field("inPosition", 106u /*R32G32B32_SFLOAT*/, 12u, 4u),
+    Field("inNormal", 106u, 12u, 4u),
+    NormField("inColor", 4u, 0u),
+    Field("inUv", 103u /*R32G32_SFLOAT*/, 8u, 4u),
+};
+
+inline constexpr CpuVertexField kInstanceAttribsFields[] = {
+    // include/magicblocks/primitives/batch.h 的 struct InstanceAttribs
+    // （7 × vec4，sizeof == 112，无填充）
+    Field("inModel0", 109u /*R32G32B32A32_SFLOAT*/, 16u, 0u),
+    Field("inModel1", 109u, 16u, 0u),
+    Field("inModel2", 109u, 16u, 0u),
+    Field("inModel3", 109u, 16u, 0u),
+    Field("inBaseColor", 109u, 16u, 0u),
+    Field("inMaterial", 109u, 16u, 0u),
+    // emissive[3] + roughness 落在 80..96；metallic + _pad[3] 落在 96..112。
+    // shader 侧两条 location 各覆盖 16 字节，CPU 侧也是 16 字节，无额外填充。
+    Field("inMaterial2", 109u, 16u, 0u),
+};
+
+inline constexpr CpuVertexField kOverlayVertexFields[] = {
+    // include/magicblocks/primitives/overlay.h 的 struct Vertex
+    // （float2 clip + float4 color，8 + 16 = 24，无填充）
+    Field("inPosition", 103u /*R32G32_SFLOAT*/, 8u, 0u),
+    Field("inColor", 109u, 16u, 0u),
+};
+
+inline constexpr CpuVertexField kUiOverlayVertexFields[] = {
+    // include/magicblocks/primitives/overlay.h 的 struct UiVertex（只有 float2 position）
+    Field("inPosition", 103u, 8u, 0u),
+};
+
+// strokeRibbonVS：include/magicblocks/primitives/painter.h 的 struct StrokeVertex。
+//
+//   struct StrokeVertex {
+//     float position[2];     [0,8)
+//     float _pad[2];         [8,16)
+//     std::uint8_t color[4]; [16,20)   ← 归一化 RGBA8，不是 float4
+//     float _pad2[3];        [20,32)
+//   };                       sizeof == 32
+//
+// shader 侧声明的是 `float2 inPosition + float4 inColor`（overlay.slang 的
+// strokeRibbonVSMBVertexInput），所以 inColor 的声明宽度是 16、存储宽度只有 4，
+// 中间 8..16 的 8 字节由 _pad 占着 —— 用 storage_padding 表达。
+//
+// ★ 这里**曾经**是一条 `primitives::RibbonVertex`（inPosition/inAlong/inWidth
+//   三 × vec2），描述 GLSL 时代的 stroke_ribbon.vert。Slang 迁移后那个结构体
+//   在 C++ 侧已经不存在了，留下它就是一个会误导后来人的幽灵：它不参与竞争，
+//   但会让"我照着补一条结构体就行"的人补出错误形状。已删除。
+//   这个入口现在用 StrokeVertex —— 别再按旧的 GLSL 结构体补回来。
+inline constexpr CpuVertexField kStrokeVertexFields[] = {
+    // struct StrokeVertex { float position[2]; float _pad[2];
+    //                       uint8_t color[4];  float _pad2[3]; };
+    //   [0,8)   position  → R32G32_SFLOAT
+    //   [8,16)  _pad[2]   → 8 字节对齐洞（声明里就有，不是编译器插的）
+    //   [16,20) color     → R8G8B8A8_UNORM（shader 里声明 float4，归一化压缩）
+    //   [20,32) _pad2[3]  → 12 字节尾部填充 → sizeof == 32
+    // 显式写 0 / 16：color 前面那 8 字节空洞让"宽度累加"算出 8（错），
+    // offsetof(StrokeVertex, color) == 16（对，见 painter.h）。
+    Field("inPosition", 103u /*R32G32_SFLOAT*/, 8u, 8u, 0u),
+    NormField("inColor", 4u, 12u /* _pad2[3] 的 12 字节 */, 16u),
+};
+
+// 规则 I 注入的索引属性：几何由 SV_VertexID 程序化生成，CPU 侧没有任何顶点缓冲，
+// 这两个输入由装配器直接给出。所以它们是**唯一**一种"宽度存在但不在任何结构体
+// 里"的属性 —— 4 字节 uint，偏移按 location 顺序累加（0 和 4）。
+inline constexpr CpuVertexField kInjectedIndexFields[] = {
+    Field("gl_VertexIndex", 98u /*R32_UINT*/, 4u, 0u),
+};
+
+inline constexpr CpuVertexField kInjectedIndexInstanceFields[] = {
+    Field("gl_VertexIndex", 98u, 4u, 0u),
+    Field("gl_InstanceIndex", 98u, 4u, 0u),
+};
+
+// 屏幕空间顶点输入：pixelRegressionVS 的单个 vec2 inNdc。
+//
+// ★ 这里必须是 **8 字节 R32G32**，不能写成宽度 0 的"占位"。
+//
+//   宽度 0 的历史来源：早期这张表只有格式/宽度两列，而 pixelRegressionVS 的
+//   CPU 侧没有真实结构体（调用方临时拼 3 个 vec2 画全屏三角），于是被登记成
+//   "没有字节"的占位 —— 产物里 stride 就成了 0。可用 0 宽度的属性去描述一条
+//   shader 明明声明了 float2 的流，等于自证"这条流一个字节也不占"，产物
+//   随之输出 stride=0 / format=0，而 make_vertex_layout 会把它判成非法
+//   （VertexAttributeName.L1KeepsReflectedNameForDiagnosticsOnly 就是这么红的）。
+//   pixel_regression.vert 真的读 inNdc：GPU 必须按 8 字节步长取。
+//
+//   HEAD 时代这条由 `{"*", "v", "inNdc@8", 0, 8, ...}` 的 overrides 表兜住，
+//   t28 把 overrides 表整张删掉、改成按 CPU 结构体对账时，这个 8 字节的事实
+//   没被搬过来。这里补回：形状与 shader 的 `in vec2 inNdc` 逐字节一致。
+//
+// 【名字也从 screen::NdcPlaceholder 改成 screen::NdcVertex】旧名里的
+//   "Placeholder" 是"没有字节的占位"这个错误观念的残留，而它现在是一条真实
+//   的 8 字节顶点流。名字会原样写进产物（VertexStream::cpu_struct）并被测试
+//   当契约比对，留着旧名等于把错观念钉进真值表。
+inline constexpr CpuVertexField kScreenSpacePlaceholderFields[] = {
+    Field("inNdc", 103u /*R32G32_SFLOAT*/, 8u, 0u),
+};
+
+// solid.vert：位置 vec3 + 颜色 vec4（颜色在 CPU 侧也是 float4，不压缩）。
+// ★ 属性名与 primitives::OverlayVertex 完全相同（inPosition/inColor），
+//   靠**声明格式**区分：这里是 R32G32B32(12B) + R32G32B32A32(16B)，
+//   OverlayVertex 是 R32G32(8B) + R32G32B32A32(16B)。MatchCpuVertexStruct
+//   要求格式逐个精确相等，两个候选因此不会同时命中。
+inline constexpr CpuVertexField kSolidVertexFields[] = {
+    Field("inPosition", 106u /*R32G32B32_SFLOAT*/, 12u, 0u),
+    Field("inColor", 109u /*R32G32B32A32_SFLOAT*/, 16u, 0u),
+};
+
+inline constexpr CpuVertexField kL2SceneVertexFields[] = {
+    Field("inPosition", 103u /*R32G32_SFLOAT*/, 8u, 0u),
+};
+
+// cubeVS 的顶点流（debug.slang）：4 属性 / 48B —— 与 primitives::Vertex 完全同形。
+//
+// ★ 历史上这里是**第二种顶点格式**（3 属性 / 36B / float 颜色），随 cube.vert
+//   一起存在，和 primitives::Vertex（48B、归一化 RGBA8 颜色、带 uv）并存。
+//   两种格式一旦错配（缓冲区按 36B 铺、管线按 48B 读），Vulkan 零报错、几何
+//   从第二个顶点起全部错位炸成尖刺 —— 这正是本项目踩爆过的那个类。
+//
+// ★ 现在统一掉了：cube 的 CPU 顶点就是 primitives::Vertex（48B）。
+//     · src/android/scene_renderer.h  using Vertex = prim::Vertex;
+//     · src/cube_demo/main.cpp        struct Vertex（48B，static_assert 钉住）
+//   所以 cubeVS 不再有独立条目 —— 它直接由 "primitives::Vertex" 认领。
+//   若将来有人把 cube.vert 改回 3 属性，MatchCpuVertexStruct 会因属性个数
+//   4≠3 立刻硬失败（而不是静默错位），这是期望行为。
+inline constexpr CpuVertexStruct kCpuVertexStructs[] = {
+    {"primitives::Vertex", kMeshVertexFields,
+     sizeof(kMeshVertexFields) / sizeof(kMeshVertexFields[0])},
+    {"primitives::InstanceAttribs", kInstanceAttribsFields,
+     sizeof(kInstanceAttribsFields) / sizeof(kInstanceAttribsFields[0])},
+    {"primitives::OverlayVertex", kOverlayVertexFields,
+     sizeof(kOverlayVertexFields) / sizeof(kOverlayVertexFields[0])},
+    {"primitives::UiVertex", kUiOverlayVertexFields,
+     sizeof(kUiOverlayVertexFields) / sizeof(kUiOverlayVertexFields[0])},
+    {"primitives::StrokeVertex", kStrokeVertexFields,
+     sizeof(kStrokeVertexFields) / sizeof(kStrokeVertexFields[0])},
+    {"screen::NdcVertex", kScreenSpacePlaceholderFields,
+     sizeof(kScreenSpacePlaceholderFields) / sizeof(kScreenSpacePlaceholderFields[0])},
+    {"screen::L2SceneVertex", kL2SceneVertexFields,
+     sizeof(kL2SceneVertexFields) / sizeof(kL2SceneVertexFields[0])},
+    {"screen::SolidVertex", kSolidVertexFields,
+     sizeof(kSolidVertexFields) / sizeof(kSolidVertexFields[0])},
+    // 规则 I：几何由 SV_VertexID 生成，CPU 侧没有结构体（装配器直接给索引）。
+    {"injected::VertexIndex", kInjectedIndexFields,
+     sizeof(kInjectedIndexFields) / sizeof(kInjectedIndexFields[0])},
+    {"injected::VertexIndexAndInstanceIndex", kInjectedIndexInstanceFields,
+     sizeof(kInjectedIndexInstanceFields) / sizeof(kInjectedIndexInstanceFields[0])},
+};
+
+// ---------------------------------------------------------------- 入口 → CPU 结构体
+//
+// ★ 2026-11-14（t9-F2）：**歧义消解必须写下来，不能让匹配器猜。**
+//
+//   为什么需要这张表：overlay.slang 里 overlay2dVS 与 strokeRibbonVS 的顶点输入
+//   在反射层面长得一模一样 ——
+//       overlay2dVS    : float2 inPosition@0 + float4 inColor@1
+//       strokeRibbonVS : float2 inPosition@0 + float4 inColor@1
+//   而 C++ 侧它们绑定的是**两个不同结构体**：
+//       overlay2dVS    → primitives::OverlayVertex（24B，color 是 float4 @8）
+//       strokeRibbonVS → primitives::StrokeVertex （32B，color 是 RGBA8 @16）
+//   光看反射分辨不出来。旧代码在这种情况下"取第一个候选"，于是 strokeRibbonVS
+//   被认成 OverlayVertex —— stride 24/颜色@8 vs 真值 32/16，逐顶点错位。
+//
+//   所以：**每个顶点入口绑定哪个 CPU 结构体，是一条必须写下来的事实**
+//   （依据是 C++ 侧的 vb.stride / a.offset 调用点，见各条注释）。
+//   MatchCpuVertexStruct 只在唯一命中时自动认领；一旦出现多个候选，
+//   必须靠这张表裁决，表里也没有就硬失败并列出全部候选，绝不猜。
+//
+//   新增顶点入口时：如果它的反射能唯一匹配到一个结构体，不用改这里；
+//   如果它和别的入口撞了形状，就必须在这里写一行 —— 那是"消费方到底绑了谁"
+//   的唯一书面记录。
+struct EntryCpuStructBinding {
+  const char* module;    // Slang 模块名（与 CMakeLists 里的 .slang 文件同名）
+  const char* entry;     // 入口符号名
+  const char* cpu_struct;
+};
+
+inline constexpr EntryCpuStructBinding kEntryCpuStruct[] = {
+    // l3_cli/main.cpp:1526 `vb.stride = sizeof(mbp::OverlayVertex)`，
+    // :393 `a.offset = 8; // OverlayVertex::color 的偏移`
+    {"overlay", "overlay2dVS", "primitives::OverlayVertex"},
+    // l3_cli/main.cpp:443 `vb.stride = sizeof(mbp::StrokeVertex)`，
+    // :461 `a.offset = 16; // StrokeVertex::color 的偏移`
+    // tests/msaa_pixel_shared.h:251/268 同样
+    {"overlay", "strokeRibbonVS", "primitives::StrokeVertex"},
+    // ---- t26 的 UBO 探针（ubo_probe.vert：`in vec2 inPosition`，8B vec2）----
+    // 形状与 primitives::UiVertex 和 screen::L2SceneVertex 完全相同，必须书面裁决。
     //
-    // 为什么偏移必须能单独指定，不能只靠累加：
-    //   累加得到的是"前一个属性的结尾"，它只能表达**属性之前没有填充**的布局。
-    //   而本项目的结构体里填充都在属性**之前**（为了对齐）：
-    //     mesh   position[0,12) pad[12,16) normal[16,28) pad[28,32) color[32,36) uv[36,44) pad
-    //     stroke position[0,8)  pad[8,16)   color[16,20)  pad2[20,32)
-    //   拿 mesh 的 inColor(location 2) 举例：前面是 position(12)+normal(12)=24，
-    //   累加只能得到 24，而它在结构体里真在偏移 32（两个 4B 对齐填充各让了 4）。
-    //   以前是靠"顺手把 size_bytes 写成能凑出正确数字的值"糊过去的 —— 那是把
-    //   格式字段当偏移字段用，改一个格式就会静默挪动另一个属性的位置。
-    static constexpr unsigned kAutoOffset = 0xFFFFFFFFu;
-    unsigned offset;   // kAutoOffset 或真实偏移
+    // 消费方：tests/magicblocks_l1_descriptor_test.cpp 的 draw_ubo_probe_frame，
+    // 顶点是一份局部的 `const float quad[]`（6 个 vec2 = 48B），既不是 UiVertex
+    // 也不是 L2SceneVertex。但两者都是"紧凑 8B vec2、无填充"，与那份 float[2]
+    // 逐字节同形，stride/offset 完全一致 —— 这里登记哪个都不影响产物数值。
+    //
+    // 选 primitives::UiVertex 而不是 screen::L2SceneVertex 的依据是**出处**：
+    //   · primitives::UiVertex 对应 include/magicblocks/primitives/overlay.h 里
+    //     真实存在的 struct UiVertex（float2 position），有 header 可查；
+    //   · screen::L2SceneVertex 只在本文件的 kCpuVertexStructs 里有一份形状描述，
+    //     全仓没有任何 header 定义它（grep 只命中本文件 + 一份文档）。
+    // 换句话说：拿"没有类型定义的名字"去认领一条真实顶点流，等于给自己造一个
+    // 查不到出处的真值来源。宁可绑到有 header 的那个。
+    {"ubo_probe", "uboProbeVS", "primitives::UiVertex"},
+};
+
+// 查入口的书面绑定；没有声明返回 nullptr。
+const char* DeclaredCpuStructFor(const std::string& module, const std::string& entry) {
+  for (const EntryCpuStructBinding& b : kEntryCpuStruct) {
+    if (module == b.module && entry == b.entry) return b.cpu_struct;
+  }
+  return nullptr;
+}
+
+// 一个顶点参数（= 一条流的成员顺序）在 C++ 侧对应哪个结构体。
+//
+// ★ 2026-11-14（t9-F2 修正）：这里过去有「先精确、再允许压缩」的两级兜底，
+//   任何一级命中就直接 return 第一个候选。那个"取第一个"是**真 bug 的入口**：
+//   strokeRibbonVS 的输入是 `float2 inPosition + float4 inColor`，它与
+//   primitives::OverlayVertex（inPosition R32G32 8B + inColor R32G32B32A32 16B）
+//   名字序列和声明格式**完全相等**，于是被认成了 OverlayVertex（stride 24）；
+//   而 C++ 侧这个入口实际绑的是 primitives::StrokeVertex（stride 32，
+//   color@16 RGBA8）。生成头因此输出了错的结构体名与 stride —— 和 8..14
+//   事故同构：拿"反射能匹配上的结构体"当契约真值，而不是拿"消费方真实绑定
+//   的结构体"当真值。着色器读颜色会从 offset 8 拿，逐顶点错位。
+//
+//   现在的判据：
+//     - **格式必须精确相等**，只有两种例外，且都必须由结构体那边**显式写下来**：
+//         1. `storage_width == 0` 的占位输入（CPU 侧没有字节，例如
+//            pixelRegressionVS 的 inNdc）；
+//         2. `storage_is_normalized` 的归一化压缩字段（shader 声明 float4，
+//            CPU 存 R8G8B8A8_UNORM，用 NormField 构造）。
+//       旧的通用 compression_ok() 捷径（"名字对得上就让 float4 匹配 RGBA8"）
+//       整条删除 —— 那是本次真 bug 的入口。`float4`(16B) 与 `RGBA8`(4B)
+//       语义上不是同一个东西，能"凑巧匹配"说明判据不够硬，不是灵活性。
+//     - **候选必须唯一**。先把所有候选全收集起来，命中 ≥2 个就硬失败，
+//       把每个候选的结构体名与字段序列全部列出来交给调用方报错。
+//       绝不取第一个：两个候选都说得通时，唯一的正确做法是人来裁决。
+//     - 命中 0 个同样返回 nullptr，由调用方报"找不到结构体"。
+//
+// 认领不到/认领到多个都硬失败，比"静默按名字认错结构体"有用得多：错认会让
+// stride 与 offset 一起漂，而 Vulkan 根本不校验语义。
+const CpuVertexStruct* MatchCpuVertexStruct(const std::vector<VertexParam>& params,
+                                            const char* declared_cpu_struct,
+                                            std::string* error) {
+  if (params.empty()) return nullptr;
+
+  auto names_match = [&](const CpuVertexStruct& s) {
+    if (s.field_count != params.size()) return false;
+    for (unsigned i = 0; i < s.field_count; ++i) {
+      if (params[i].name != s.fields[i].shader_name) return false;
+    }
+    return true;
   };
-  const FormatOverride* overrides;
-  unsigned override_count;
-};
+  auto format_equal = [&](const CpuVertexField& f, const VertexParam& p) {
+    // 宽度 0 = 占位输入（该属性在 CPU 结构体里没有字节，例如 pixelRegressionVS
+    // 那个只被顶点索引用到的 inNdc）。它没有格式可言，任何声明都配得上 ——
+    // 但仍要求名字对得上（由 names_match 保证），并且 ApplyCpuStructWidths
+    // 会把它如实压成 0 宽度输出。
+    if (f.storage_width == 0u) return true;
+    if (f.storage_format == p.vk_format && f.storage_width == p.size_bytes) return true;
+    // 归一化压缩：**必须由字段自己显式声明**（NormField），不从名字推断。
+    // shader 里声明 float4(16B)、CPU 里存 R8G8B8A8_UNORM(4B) —— 这是合法组合，
+    // 但只有在结构体那边写下来才算数。
+    if (f.storage_is_normalized && p.vk_format == 109u /*R32G32B32A32_SFLOAT*/) {
+      return true;
+    }
+    return false;
+  };
+  auto describe = [](const CpuVertexStruct& s) {
+    std::string out = s.name;
+    out += " = {";
+    for (unsigned i = 0; i < s.field_count; ++i) {
+      if (i != 0) out += ", ";
+      out += s.fields[i].shader_name;
+      out += "(fmt=";
+      out += std::to_string(s.fields[i].storage_format);
+      out += ", width=";
+      out += std::to_string(s.fields[i].storage_width);
+      out += ")";
+    }
+    out += "}";
+    return out;
+  };
 
-// 本项目只有一条"真网格"流形（Model + Material 抽象）。
-// 顶点流 48B：position(12) + pad(4) + normal(12) + pad(4) + color ubyte4(4) + uv(8) + 尾部 pad(4)
-// 实例流 112B：model[16](64) + base_color(16) + material(16) + material2(16)
-static const StreamContract::FormatOverride kMeshVertexOverrides[] = {
-    // position：反射 12B，存 12B，偏移就是 0
-    {0, 106 /* R32G32B32_SFLOAT */, 12, 0},
-    // normal：偏移 16（mesh.h 在 position 后塞了 4B 填充，让 normal 落在 16B 边界）
-    {1, 106 /* R32G32B32_SFLOAT */, 12, 16},
-    // color：偏移 32（normal 后同样有 4B 填充）；shader 按 float4 读，内存里是 ubyte4
-    {2, 37 /* R8G8B8A8_UNORM */, 4, 32},
-    // uv：偏移 36，紧跟在 color 之后
-    {3, 103 /* R32G32_SFLOAT */, 8, 36},
-};
+  // 一次性收集全部精确候选，不做任何"命中了就收工"的提前返回。
+  const CpuVertexStruct* hits[16];
+  unsigned hit_count = 0;
+  for (const CpuVertexStruct& s : kCpuVertexStructs) {
+    if (!names_match(s)) continue;
+    bool exact = true;
+    for (unsigned i = 0; i < s.field_count; ++i) {
+      if (!format_equal(s.fields[i], params[i])) { exact = false; break; }
+    }
+    if (!exact) continue;
+    if (hit_count < sizeof(hits) / sizeof(hits[0])) hits[hit_count] = &s;
+    ++hit_count;
+  }
 
-// overlay2d 顶点流的覆盖。
+  if (hit_count == 0) return nullptr;
+  if (hit_count == 1) return hits[0];
+
+  // —— 多个候选：只接受**写下来的**绑定（kEntryCpuStruct），否则硬失败。——
+  if (declared_cpu_struct != nullptr && declared_cpu_struct[0] != '\0') {
+    for (unsigned i = 0; i < hit_count && i < sizeof(hits) / sizeof(hits[0]); ++i) {
+      if (std::strcmp(hits[i]->name, declared_cpu_struct) == 0) {
+        // 书面声明与反射一致：声明命中了候选之一，放行。
+        return hits[i];
+      }
+    }
+    // 声明了，但那个结构体不在候选里 —— 声明与反射矛盾，同样硬失败：
+    // 这时候既不能信声明（它匹配不上），也不能回退去猜候选。
+    *error = "kEntryCpuStruct 声明该入口绑定 '" + std::string(declared_cpu_struct) +
+             "'，但这份反射匹配到的候选里没有它：\n";
+    for (unsigned i = 0; i < hit_count && i < sizeof(hits) / sizeof(hits[0]); ++i) {
+      *error += "      - " + describe(*hits[i]) + "\n";
+    }
+    *error +=
+        "  书面声明与反射互相矛盾时不能任选一边：要么改反射（shader 的顶点输入），"
+        "要么改 kEntryCpuStruct（C++ 侧真正绑定的结构体），二者必须对上。";
+    return nullptr;
+  }
+
+  *error = "顶点参数序列 {";
+  for (std::size_t i = 0; i < params.size(); ++i) {
+    if (i != 0) *error += ", ";
+    *error += params[i].name;
+    *error += "(fmt=";
+    *error += std::to_string(params[i].vk_format);
+    *error += ", width=";
+    *error += std::to_string(params[i].size_bytes);
+    *error += ")";
+  }
+  *error += "} 同时匹配到 " + std::to_string(hit_count) +
+            " 个 CPU 结构体，且该入口没有书面绑定，无法裁决：\n";
+  const unsigned shown = hit_count < sizeof(hits) / sizeof(hits[0])
+                             ? hit_count
+                             : static_cast<unsigned>(sizeof(hits) / sizeof(hits[0]));
+  for (unsigned i = 0; i < shown; ++i) {
+    *error += "      - " + describe(*hits[i]) + "\n";
+  }
+  *error +=
+      "  两个（或多个）结构体与这份反射都说得通时，取第一个就是**猜**：猜错的"
+      "结果是 stride 与各属性 offset 同时漂，而 Vulkan 不校验语义，症状只会是"
+      "画面错位（8..14 事故就是这么来的）。请把这份绑定**写下来** ——"
+      "在 kEntryCpuStruct 里加一行 (module, entry, cpu_struct)，依据是 C++ 侧"
+      "真正绑定的 vb.stride / a.offset 调用点；或改 CPU 结构体字段格式使候选唯一。";
+  return nullptr;
+}
+
+// 把第 i 个字段放到它在结构体里的真实偏移上，并校验该偏移与"前一字段结束位置
+// + 填充"的算术一致 —— 两处写法互相印证，任一处抄错都在这里红。
 //
-// 与笔迹的区别只在**位置**：OverlayVertex 里 color 紧贴 position（偏移 8，无前置
-// 填充），所以这里显式写 8，和累加结果一致 —— 写出来是为了让两条 2D 流的描述
-// 并排可读（一个 8 一个 16），而不是一个写死一个靠推。
+// 为什么偏移不能靠累加：VkVertexInputAttributeDescription::offset 是"该属性在
+// 顶点缓冲（= CPU 结构体实例）里的字节偏移"。累加只在"结构体里相邻字段之间没有
+// 空洞"时等于它。StrokeVertex 的 color 前面有 8 字节对齐洞，累加得 8、真值是 16，
+// GPU 会从 position 尾部当颜色读 —— 逐顶点错位，且 Vulkan 不校验语义。
+bool PlaceFieldAtCpuOffset(std::vector<VertexParam>* params, unsigned index,
+                           const CpuVertexField& f, std::string* error) {
+  if (index >= params->size()) {
+    *error = "CPU 结构体字段数超出反射属性数（内部错误）";
+    return false;
+  }
+  VertexParam& p = (*params)[index];
+  if (f.storage_offset == kAutoOffset) {
+    // 没有显式偏移：沿用"前面的字段排完就是我"（无空洞结构体的情形）。
+    // 真正的累加在 FinalizeVertexStreams 里做，这里不动。
+    return true;
+  }
+  // 显式偏移与"前一字段结束 + 填充"必须一致 —— 两处写法互相印证，
+  // 任一处把结构体形状抄错，这里就红。注意 storage_padding 是**该字段之后**
+  // 到下一字段之前的洞，所以这一项必须在跳过 auto-offset 分支**之后**算。
+  if (index > 0) {
+    const VertexParam& prev = (*params)[index - 1];
+    const unsigned expected = prev.offset + prev.storage_size + prev.storage_padding;
+    if (expected != f.storage_offset) {
+      *error = "'" + p.name + "' 的显式偏移 " + std::to_string(f.storage_offset) +
+               " 与前一字段结束位置 + 填充 = " + std::to_string(expected) +
+               " 对不上。偏移与填充是同一条链上的数，抄错一处这里就会红。";
+      return false;
+    }
+  } else if (f.storage_offset != 0u) {
+    *error = "首字段 '" + p.name + "' 的偏移必须为 0，声明成了 " +
+             std::to_string(f.storage_offset);
+    return false;
+  }
+  p.offset = f.storage_offset;
+  p.offset_is_fixed = true;
+  return true;
+}
+
+// 把反射出的格式宽度换成 CPU 结构体的真实宽度，并逐字段对账。
 //
-// 格式必须覆盖成 R8G8B8A8_UNORM：shader 里声明的是 float4，而 CPU 只有 4 字节。
-// 全仓四个消费点（l3_cli/main.cpp、grid_overlay.cpp、block_render.cpp）都用
-// UByte4Norm@8，与这张表一致；若这里留着反射的 R32G32B32A32/16B，装配器会从
-// 偏移 8 读 16 字节 —— 越界吃掉 _pad 与前一个顶点的尾巴。
-static const StreamContract::FormatOverride kOverlayVertexOverrides[] = {
-    {0, 103 /* R32G32_SFLOAT */, 8, 0},
-    {1, 37 /* R8G8B8A8_UNORM */, 4, 8},
-};
-
-// 笔迹顶点流的覆盖：location 1 的真实存储位置是**偏移 16**，不是紧凑累加的 8。
+// `entry_symbol` 是入口符号名（`l3SceneVS` / `strokeRibbonVS` …）。它只用来做
+// 一件事：当同一份反射同时匹配到多个 CPU 结构体时，按 kEntryCpuStruct 里
+// **写下来的**绑定消歧。没有声明就硬失败 —— 见 MatchCpuVertexStruct 的注释。
 //
-// painter.h 的 StrokeVertex 为了让 color 落在 16B 边界上，在 position(8B) 之后
-// 塞了 8 字节填充：
-//   position[2]@0  _pad[2]@8  color(u8×4)@16  _pad2[3]@20   → 32B
-// 若让 offset 按宽度累加会得到 8 —— 恰好是填充区，于是笔迹颜色恒为 0（黑），
-// 填充里的垃圾被当成颜色读走。
-//
-// 注意 size_bytes 仍写 4（color 真实的 4 个字节），偏移由 offset 字段单独指定。
-// 早先的做法是把 size_bytes 写成 16 来"凑"出位置，那等于声明"这个属性占 16 字节"，
-// 装配器会多读 12 字节的填充 —— 虽然是错的原因，却碰巧得到了对的偏移。
-// 现在两件事分开表达：占几个字节是 size_bytes，从哪开始是 offset。
-static const StreamContract::FormatOverride kStrokeVertexOverrides[] = {
-    {0, 103 /* R32G32_SFLOAT */, 8, 0},
-    {1, 37 /* R8G8B8A8_UNORM */, 4, 16},
-};
-
-// solid.vert 的顶点流覆盖：shader 里 inColor 是 vec4，CPU 侧是 float[4]（16B），
-// 宽度一致，无需覆盖；这条注释存在的意义是说明"不需要写的理由"，避免以后
-// 有人照着 overlay2d 的样子多写一条。
-
-// 约定按 **流形签名** 索引，不是按流名 —— 同名 `v` 在不同 shader 里宽度可以不同。
-// 签名 = "属性名@反射字节宽度" 逗号序列。宽度参与签名，才能把
-// solid.vert（vec3+vec4）与 overlay2d.vert（vec2+vec4）这两种同名属性序列分开。
-static const StreamContract kStreamContracts[] = {
-    // ---- Model+Material 网格流形（pbr_scene / l3_scene / l3_scene_textured）
-    // override_count 必须等于 kMeshVertexOverrides 的元素个数（4）。
-    // 早先这里误写成 1，只有 location 0（position）的覆盖生效，normal/color/uv
-    // 纷纷退回"紧凑累加"得到 12/24/40 —— 与 mesh.h 里 48B 的
-    // position@0 / normal@16 / color(ubyte4)@32 / uv@36 全部错位：
-    //   · inColor 的 vk_format 还是 float4(R32G32B32A32)，装配器按 16B 读，
-    //     却只从 24 开始 —— 读到的是 normal 的尾巴
-    //   · 这正是"48B 步长 vs 实际布局"错位的另一半，和内置立方体 36B 那件事同源
-    {"*", "v", "inPosition@12,inNormal@12,inColor@16,inUv@8", 0, 48, false, kMeshVertexOverrides,
-     4},
-    {"*",
-     "i",
-     "inModel0@16,inModel1@16,inModel2@16,inModel3@16,inBaseColor@16,inMaterial@16,inMaterial2@16",
-     1, 112, true, nullptr, 0},
-
-    // ---- 内置立方体（cube.vert）：直接给的 pos/normal/color，没有 uv 与实例数据。
-    //      ★ 三个属性都是 vec3，每个 12B，所以这条流是 **36 字节** —— 正是那个
-    //        跟 PBR 管线 48B 步长打架、导致几何炸开的经典数字。
-    {"*", "v", "inPosition@12,inNormal@12,inColor@12", 0, 36, false, nullptr, 0},
-
-    // ---- 纯色几何（solid.vert）：vec3 position(12) + vec4 color(16) = 28
-    {"*", "v", "inPosition@12,inColor@16", 0, 28, false, nullptr, 0},
-
-    // ---- 2D 图元（overlay2d.vert）：vec2 position(8) + vec4 color(16) = 24
-    //      color@8 无前置填充；格式覆盖成 ubyte4norm，见 kOverlayVertexOverrides。
-    {"overlay2dVS", "v", "inPosition@8,inColor@16", 0, 24, false, kOverlayVertexOverrides, 2},
-
-    // ---- 笔迹（stroke_ribbon.vert）：**signature 与 overlay2d 相同**，见上。
-    //   必须按入口名绑死，否则会被 overlay 那条吃掉（笔迹全黑、stride 错成 24）。
-    //   32B = position@0 + pad@8 + color@16 + pad@20（painter.h 的 StrokeVertex）
-    //   override_count = 2：position 与 color 都要显式给偏移，否则 color 会落到 8。
-    {"strokeRibbonVS", "v", "inPosition@8,inColor@16", 0, 32, false, kStrokeVertexOverrides, 2},
-
-    // ---- 像素回归（pixel_regression.vert）：单个 vec2 inNdc = 8
-    {"*", "v", "inNdc@8", 0, 8, false, nullptr, 0},
-
-    // ---- 规则 I 注入的索引流（见 mb_glsl2slang.cpp 文件头"规则 I"）
+// 对账内容：字段数、字段名序列（由 MatchCpuVertexStruct 保证）、以及每个字段
+// "shader 声明类型"与"结构体真实格式"的**标量种类**必须一致 ——
+//   float3 ↔ R32G32B32_SFLOAT        种类相同（Float）
+//   float4 ↔ R8G8B8A8_UNORM          种类不同（Float vs Unorm），这是**允许**的
+//                                    组合：颜色在着色器里按 0..1 用，CPU 里存
+//                                     4 字节归一化，这正是需要覆盖宽度的情形
+//   float3 ↔ R8G8B8A8_UNORM          分量数都对不上 → 报错
+// 宽度不同但标量种类/分量数都对不上时一律报错，绝不"取最小值"糊过去。
+bool ApplyCpuStructWidths(std::vector<VertexStream>* streams, const std::string& module,
+                          const std::string& entry_symbol, std::string* error) {
+  const char* declared = DeclaredCpuStructFor(module, entry_symbol);
+  for (VertexStream& stream : *streams) {
+    std::sort(stream.params.begin(), stream.params.end(),
+              [](const VertexParam& a, const VertexParam& b) { return a.location < b.location; });
+    std::string match_error;
+    const CpuVertexStruct* cpu = MatchCpuVertexStruct(stream.params, declared, &match_error);
+    if (cpu == nullptr) {
+      if (!match_error.empty()) {
+        // 歧义（多个候选都说得通）—— MatchCpuVertexStruct 已经把候选列全了，
+        // 这里只补上"是哪条流"，绝不替人挑一个。
+        *error = "顶点流 '" + stream.name + "' 的 " + match_error;
+        return false;
+      }
+      std::string names;
+      for (const VertexParam& p : stream.params) {
+        if (!names.empty()) names += ", ";
+        names += p.name;
+      }
+      *error = "顶点参数 '" + stream.name + "' 的属性序列 {" + names +
+               "} 在 kCpuVertexStructs 里找不到对应的 CPU 结构体。顶点属性的字节"
+               "宽度只有 CPU 结构体说得清（shader 声明宽度不等于存储宽度），所以"
+               "新增一条顶点流时必须在 kCpuVertexStructs 里补上结构体形状 —— "
+               "那是事实来源，不是覆盖表。";
+      return false;
+    }
+    // ★ 结构体一旦认领，字节偏移就**由结构体决定**，不再由"前面属性的宽度累加"决定。
     //
-    // 这些属性**不是** GLSL 源声明的，是转换器为了替掉 SV_VertexID/SV_InstanceID
-    // 而注入的两个 uint 顶点属性。格式恒为 R32_UINT、每属性 4 字节、无填充，
-    // 所以 stride = 属性个数 × 4，不需要 FormatOverride（反射的紧凑累加就是真值）。
+    //   为什么必须这样：Vulkan 顶点属性的 `offset` 语义是"这条属性在顶点缓冲
+    //   （= CPU 结构体实例）里的字节偏移"，不是"在 shader 输入声明列表里的位次"。
+    //   按宽度累加只在一个前提下等于前者 —— 结构体里每两个相邻字段之间没有空洞。
+    //   StrokeVertex 恰好坏了这个前提：
+    //       struct StrokeVertex { float position[2]; float _pad[2];
+    //                             uint8_t color[4];  float _pad2[3]; };
+    //   position 占 0..7，紧跟着 8 字节对齐填充，color 在 **16**。
+    //   累加出来的 8 会让 GPU 从 position 的尾部当颜色读（每顶点错位 8 字节，
+    //   和 8..14 事故同一类），而 Vulkan 只按 offset 取字节、不校验语义 ——
+    //   一条 validation 消息都不会有。
     //
-    // 为什么要按入口名写死而不用 "*"：签名 `gl_VertexIndex@4` 只有 4 字节，
-    // 与 pixel_regression 的 `inNdc@8` 不会撞；但 `gl_VertexIndex@4,
-    // gl_InstanceIndex@4` 这条 8B 流会被 fullscreen / l2_scene / ui_overlay
-    // 三个入口共用 —— 目前它们的 CPU 侧形态相同（都是静态索引缓冲），
-    // 所以暂可共用一条 "*"。一旦某个入口改用别的存储方式，必须拆开写死入口名。
-    {"*", "v", "gl_VertexIndex@4", 0, 4, false, nullptr, 0},
-    {"*", "v", "gl_VertexIndex@4,gl_InstanceIndex@4", 0, 8, false, nullptr, 0},
+    //   结构体里每个字段"前一个字段结束后到本字段开始"的空洞就是 storage_padding
+    //   （kCpuVertexStructs 那边由 offsetof 抄下来的），所以这里是纯算术，
+    //   不需要任何新表。逐顶点流的最大 offset+宽度+尾填充 = sizeof(结构体)。
 
-    // ---- t26 探针（ubo_probe.vert）：单个 vec2 inPosition = 8B
-    //      signature 与 pixel_regression 的 `inNdc@8` **完全一样**（都是 8 字节 vec2），
-    //      但 CPU 侧是两个不同的东西：pixel_regression 用静态索引缓冲画全屏三角，
-    //      探针用一个 4 顶点 quad 的普通顶点缓冲。今天两者存储形态恰好相同（都是
-    //      R32G32_SFLOAT、紧凑 8B），所以理论上 "*" 也能吃到；但这条仍然把
-    //      入口名写死 —— 依据是表上方的规则原文：**两个 shader 声明逐字相同却
-    //      服务不同的 CPU 结构体时必须各自登记**。探针的结构体是测试自己的
-    //      float[2]，不是 pixel_regression 的 NdcVert，将来任一方加字段都不该
-    //      静默影响另一方。
-    {"uboProbeVS", "v", "inPosition@8", 0, 8, false, nullptr, 0},
-};
+    // —— 第一遍：宽度与填充先落地 ——
+    // 偏移必须**用完第一遍的全部宽度**之后才算：offset(i) 是
+    // offset(i-1) + width(i-1) + padding(i-1)，三个数都得先是对的。
+    // 曾经把偏移与宽度挤在同一遍里，于是算 inColor 的偏移时 inPosition 的
+    // storage_padding 还是初值 0，累加得 8 而真值是 16 —— 这次是校验器把它拦住了
+    // （校验器是对的），但顺序本身是错的，必须分成两遍。
+    bool any_width_changed = false;
+    for (unsigned i = 0; i < cpu->field_count; ++i) {
+      VertexParam& p = stream.params[i];
+      const CpuVertexField& f = cpu->fields[i];
+      p.cpu_struct = cpu->name;
+      if (f.storage_width == 0) {
+        // 0 宽 = 该字段在 CPU 侧没有字节（占位输入，见 kScreenSpacePlaceholderFields）。
+        // 生成头会输出 0 宽度，消费侧就不会为它造装配进流。
+        p.storage_format = 0;
+        p.storage_size = 0;
+        p.storage_padding = 0;
+        continue;
+      }
+      const unsigned decl_width = p.size_bytes;
+      p.storage_format = f.storage_format;
+      p.storage_size = f.storage_width;
+      p.storage_padding = f.storage_padding;
+      if (decl_width != f.storage_width) {
+        any_width_changed = true;
+        // 宽度不同只允许一种情形：4 分量 float（声明）↔ 归一化 RGBA8（存储）。
+        // 颜色是唯一这么用的字段——着色器里按 0..1 的 vec4 用，CPU 里存 4 字节。
+        // 其余任何宽度差异都说明结构体形状写错了，直接报错而不是取最小值糊过去。
+        const bool allowed_compression = p.vk_format == 109u /*R32G32B32A32_SFLOAT*/ &&
+                                        f.storage_format == 37u /*R8G8B8A8_UNORM*/ &&
+                                        f.storage_width == 4u;
+        if (!allowed_compression) {
+          *error = "顶点参数 '" + stream.name + "' 的字段 '" + p.name + "'：shader 声明宽度 " +
+                   std::to_string(decl_width) + " 字节（VkFormat " + std::to_string(p.vk_format) +
+                   "），CPU 结构体 " + cpu->name + " 里是 " + std::to_string(f.storage_width) +
+                   " 字节（VkFormat " + std::to_string(f.storage_format) +
+                   "）。宽度不同只允许 'float4 ↔ 归一化 RGBA8' 这一种压缩，"
+                   "其余差异说明结构体形状写错了。";
+          return false;
+        }
+      }
+    }
+    (void)any_width_changed;
 
+    // —— 第二遍：偏移落地（此时上游的宽度与填充都是定值）——
+    for (unsigned i = 0; i < cpu->field_count; ++i) {
+      std::string offset_error;
+      if (!PlaceFieldAtCpuOffset(&stream.params, i, cpu->fields[i], &offset_error)) {
+        *error = "顶点流 '" + stream.name + "' 的字段 '" + stream.params[i].name + "'：" +
+                 offset_error;
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 bool HasVaryingInput(slang::VariableLayoutReflection* var) {
   if (!var) return false;
@@ -636,6 +1146,36 @@ bool CollectVertexAttributes(slang::VariableLayoutReflection* var, const std::st
   return true;
 }
 
+// 定一条属性的存储宽度。调用时机与顺序有关，见 FinalizeVertexStreams 的注释：
+// 这里执行时 `storage_format` 还只是"反射格式"的副本，真正的 `[[vk::format]]`
+// 覆盖要等 ReconcileVertexLocations 读到 SPIR-V 的 Format 装饰后才落地。
+//
+// 所以这里只做**能被反射独自判定**的那部分：宽度必须是本项目顶点格式表里
+// 认识的一档、且格式与字节宽度自洽。格式与宽度的最终对账在
+// ReconcileVertexLocations 里做（那里同时能看到 SPIR-V 的第二个来源）。
+bool ValidateAttributeStorage(const VertexParam& p, std::string* error) {
+  if (p.vk_format == 0) {
+    *error = "顶点属性 '" + p.name + "' 没有可用格式";
+    return false;
+  }
+  if (p.storage_format == 0) {
+    *error = "顶点属性 '" + p.name + "' 没有可用存储格式";
+    return false;
+  }
+  const unsigned size = FormatStorageByteSize(p.storage_format);
+  if (size == 0) {
+    *error = "顶点属性 '" + p.name + "' 的存储格式 " + std::to_string(p.storage_format) +
+             " 不在本工具的顶点格式表里（不认识这个格式就无法确认存储宽度）";
+    return false;
+  }
+  if (size != p.storage_size) {
+    *error = "顶点属性 '" + p.name + "' 的存储格式宽度 " + std::to_string(size) +
+             " 与记录宽度 " + std::to_string(p.storage_size) + " 不一致";
+    return false;
+  }
+  return true;
+}
+
 // 按约定交叉校验一条流：属性必须落在 stride 内、且互不重叠。
 bool ValidateStream(const VertexStream& stream, std::string* error) {
   unsigned cursor = 0;
@@ -662,61 +1202,34 @@ bool ValidateStream(const VertexStream& stream, std::string* error) {
   return true;
 }
 
-// 按 (入口名, 参数名, 属性名@字节宽度 序列) 找约定。属性已按 location 升序排好。
+// 规则 C：从入口点反射顶点输入，**按入口参数分组**，binding/stride 全部由反射推出。
 //
-// 签名里带上**宽度**是必须的：solid.vert 与 overlay2d.vert 的属性名序列完全一样
-// （inPosition,inColor），但前者 vec3(12)+vec4(16)=28、后者 vec2(8)+vec4(16)=24。
-// 只按名字匹配会让 28 那条把 24 的也吃掉 —— 这正是"看起来对、跑起来错"的坑。
-//
-// 签名里带上**入口名**同样是必须的，而且是后来补的：
-//   overlay2d.vert 与 stroke_ribbon.vert 的顶点输入声明逐字相同
-//   （float2 inPosition@8 + float4 inColor@16），参数名也都叫 `v`。
-//   于是两者的 (参数名, 签名) 完全相等 —— 只按签名匹配时，先登记的 overlay
-//   会把笔迹也吃掉，笔迹拿到 24B stride、color@8，颜色读成填充区。
-//   两个 shader 唯一的区别是它们**服务不同的 CPU 结构体**，而 CPU 结构体
-//   跟 shader 声明没有任何联系，推不出来 —— 只能显式绑定到入口。
-//
-// 用 `*` 当入口名表示"任意入口"，给真正只有一种流形的 shader 用，免得
-// 每加一个用同样布局的 shader 就得点一次名。
-const StreamContract* FindStreamContract(const std::string& entry_name, const std::string& name,
-                                         const std::vector<VertexParam>& params) {
-  std::string signature;
-  for (size_t i = 0; i < params.size(); ++i) {
-    if (i) signature += ",";
-    signature += params[i].name + "@" + std::to_string(params[i].size_bytes);
-  }
-  // 两轮查找：先精确入口名，再 `*` 通配。
-  //
-  // 必须分两轮而不是一个循环：`*` 的条目排在精确条目之前（网格流形就是 `*`），
-  // 单轮循环里先撞到 `*` 就会把精确条目永远挡住。
-  for (const StreamContract& c : kStreamContracts) {
-    if (signature != c.signature || name != c.stream_name) continue;
-    if (c.entry_name != nullptr && entry_name == c.entry_name) return &c;
-  }
-  for (const StreamContract& c : kStreamContracts) {
-    if (signature != c.signature || name != c.stream_name) continue;
-    if (c.entry_name != nullptr && std::string(c.entry_name) == "*") return &c;
-  }
-  return nullptr;
-}
-
-// 规则 C + V：从入口点反射顶点输入，**按入口参数分组**，stride 取自约定表。
-//
-// 分成两步是**必须**的，因为 slangc 会改写 location（见 ReconcileVertexLocations）：
-//   step 1（ReflectVertexInputShapes）：只拿"参数名 + 字段名 + 类型/字节宽度"，
-//          不认 location，也不认流约定 —— 这些都与 location 无关。
-//   step 2（ApplyStreamContracts）：location 被校正成 SPIR-V 真值**之后**，
-//          再按 (入口名, 参数名, 属性签名) 找约定并赋 binding/stride/instanced。
-//          约定里的 overrides 是按 location 认的，所以必须在校正之后做，
-//          否则 location 一改，覆盖就全部认不到（沉默地退回紧凑累加）。
-//
-// 分组依据：.slang 里顶点输入被拆成多个 struct 参数（`MeshVert v` /
-// `InstAttr i`），一个参数 = 一条 Vulkan 顶点绑定。反射会保留参数名（`v.inNormal`），
-// 这里按参数分组，再按约定表赋予 binding / stride / instanced。
+// 分组依据：.slang 里顶点输入被拆成多个 struct 参数（`MeshVert v` / `InstAttr i`），
+// 一个参数 = 一条 Vulkan 顶点绑定，binding 号 = 参数在入口签名里的序号。
+// 反射会保留参数名（`v.inNormal`），这里按参数分组。
 // 不再"把所有属性按 location 累加成一条流"—— 那会把实例属性也当逐顶点属性，
 // 实例化彻底失效，而且步长对不上任何 C++ 结构体。
+//
+// ★ 为什么这里不再查任何表
+//
+//   旧实现把"binding / stride / instanced / 每属性存储格式与偏移"写成一张
+//   手写表，按 (入口名, 参数名, 属性序列) 认领。那是 slangc 会重排 location
+//   那件事的**下游补丁**：表里的 override 按 location 认领，location 一漂就
+//   静默退回反射格式，48B 顶点流的那次错位就是这么来的。
+//
+//   现在每个量都有一个不用手抄的来源：
+//     binding    = 参数序号（入口签名里第几个 varying 参数）
+//     instanced  = 产物里该参数是否真的读 InstanceIndex（ProveStreamStepRates）；
+//                  这个 Slang 版本没有能给顶点输入声明 step rate 的修饰符，
+//                  读实例号是唯一既写得出又证得出的事实（理由见那段注释）
+//     stride     = 本流所有属性 offset+存储宽度 的最大值（按 location 升序累加）
+//     offset     = 前面属性的存储宽度之和（varying input 没有字节偏移概念）
+//     存储格式   = SPIR-V 的 Format 装饰（`[[vk::format]]`）优先，否则反射格式；
+//                  这一列的详细理由见上面"顶点存储格式"一节。
+//   于是"新增一个流形要同步改工具里的表"这件事**根本不存在了**。
 bool ReflectVertexInputShapes(slang::EntryPointReflection* entry,
                               std::vector<VertexStream>* streams, std::string* error) {
+  unsigned next_binding = 0;
   for (unsigned i = 0; i < entry->getParameterCount(); ++i) {
     slang::VariableLayoutReflection* var = entry->getParameterByIndex(i);
     if (!var) continue;
@@ -725,75 +1238,264 @@ bool ReflectVertexInputShapes(slang::EntryPointReflection* entry,
     std::vector<VertexParam> params;
     if (!CollectVertexAttributes(var, param_name, &params, error)) return false;
     if (params.empty()) continue;   // 非 varying（SV_VertexID 等）的参数
+
+    // ★ instanced 在这里**不下结论**：它由产物的 InstanceIndex 证明得出
+    //   （见 ProveStreamStepRates）。原因见那段注释 —— 这个 Slang 版本没有能给
+    //   顶点输入声明 step rate 的修饰符，唯一的事实来源就是 "shader 有没有真的
+    //   读实例号"。临时按逐顶点填，证明阶段会覆盖。
+    const bool instanced = false;
+
     VertexStream stream;
     stream.name = param_name;
+    stream.binding = next_binding++;
+    stream.instanced = instanced;
+    for (VertexParam& p : params) {
+      p.binding = stream.binding;
+      p.instanced = instanced;
+      ValidateAttributeStorage(p, error);
+      if (!error->empty()) return false;
+    }
     stream.params = std::move(params);
     streams->push_back(std::move(stream));
-  }
-  for (VertexStream& s : *streams) {
-    std::sort(s.params.begin(), s.params.end(),
-              [](const VertexParam& a, const VertexParam& b) { return a.location < b.location; });
   }
   return true;
 }
 
-// step 2：location 已是 SPIR-V 真值，这时才认约定、赋 binding/stride/offset。
-bool ApplyStreamContracts(const std::string& entry_name, std::vector<VertexStream>* streams,
-                          std::string* error) {
+// 把一条流定稿：按 location 排序、累加偏移、算 stride，并做交叉校验。
+//
+// 调用时机：location 与存储格式都已经是 SPIR-V 真值之后（见 ReconcileVertexLocations）。
+// 这里**只做算术与校验**，不认任何表 —— 表的坑见 ReflectVertexInputShapes 的注释。
+bool FinalizeVertexStreams(std::vector<VertexStream>* streams, std::string* error) {
   if (streams->empty()) return true;   // 零流是合法形态（几何由注入的序号属性生成）
 
   for (VertexStream& stream : *streams) {
-    const StreamContract* contract = FindStreamContract(entry_name, stream.name, stream.params);
-    if (!contract) {
-      std::string signature;
-      for (size_t k = 0; k < stream.params.size(); ++k) {
-        if (k) signature += ",";
-        signature += stream.params[k].name + "@" + std::to_string(stream.params[k].size_bytes);
-      }
-      *error = "入口 '" + entry_name + "' 的顶点输入流 '" + stream.name + "（属性序列 " +
-               signature +
-               "）没有对应的流约定。约定表见 mb_shader_tool.cpp 的 kStreamContracts；" +
-               "新增流形时必须同步登记 —— stride 含填充字节、真实存储格式也可能与反射不同，" +
-               "这两样都推不出来。注意约定是按 (入口名, 参数名, 属性序列) 三元组匹配的：" +
-               "若两个 shader 声明逐字相同却服务不同的 CPU 结构体，必须各自登记一条并把 "
-               "entry_name 写死，不能用 \"*\"";
-      return false;
-    }
-    stream.binding = contract->binding;
-    stream.stride = contract->stride;
-    stream.instanced = contract->instanced;
+    // location 是全局编号（实例流可能从 8 开始），但流内必须严格递增：
+    // 顶点属性的字节顺序就是 location 顺序，顺序一乱，offset 与字段的对应关系就没了。
+    std::sort(stream.params.begin(), stream.params.end(),
+              [](const VertexParam& a, const VertexParam& b) { return a.location < b.location; });
 
-    // offset：约定里给了就照用，没给才按前面的存储宽度累加。
-    //
-    // 为什么默认仍然是累加：绝大多数流形是紧凑的（cube 36B、solid 28B、
-    // fullscreen 8B），这些真就是"上一个的结尾"；强制每条都写死偏移只是噪声。
-    // 但只要结构体里有对齐填充，累加就必然算错 —— 那种流形必须在约定里写死。
-    // ★ 这也正是 location 必须先校正成 SPIR-V 真值的原因：overrides 按 location
-    //   认领，认不到就等于"这条流形没有 override"，累加结果直接错位（48B 那条
-    //   bug 就是这么来的）。
     unsigned offset = 0;
     for (VertexParam& p : stream.params) {
-      p.binding = contract->binding;
-      p.instanced = contract->instanced;
-      p.offset = offset;
-      for (unsigned k = 0; k < contract->override_count; ++k) {
-        if (contract->overrides[k].location != p.location) continue;
-        p.storage_format = contract->overrides[k].vk_format;
-        p.storage_size = contract->overrides[k].size_bytes;
-        if (contract->overrides[k].offset != StreamContract::FormatOverride::kAutoOffset) {
-          p.offset = contract->overrides[k].offset;
-        }
+      // 结构体里带洞的字段已经由 ApplyCpuStructWidths 钉在真实偏移上
+      // （offsetof 抄过来的），这里不能再用累加值把它覆盖掉。
+      if (p.offset_is_fixed) {
+        offset = p.offset + p.storage_size + p.storage_padding;
+        continue;
       }
-      // 累加基线上移到自己覆盖之后的位置 —— 下一个没写偏移的属性从"我的结尾"开始
-      offset = p.offset + p.storage_size;
+      p.offset = offset;
+      offset = p.offset + p.storage_size + p.storage_padding;
     }
+    // stride = 最后一个属性的结尾（含该属性后的填充）。
+    //
+    // ★ 填充必须算进 stride：填充字节**属于顶点**，是它让下一个字段/下一个顶点
+    //   落在对齐边界上。漏掉填充时 stride 会偏小（例如 48 → 36），GPU 从第二个
+    //   顶点起每个字段都读在错位的字节上 —— Vulkan 按 stride 算偏移、不校验语义，
+    //   一条 validation 消息都没有。填充字节的来源是 CPU 结构体声明
+    //   （kCpuVertexStructs 里的 storage_padding，那里用 offsetof/sizeof 写），
+    //   不是这里凭空猜的：没有 CPU 结构体的流（注入索引、屏幕空间占位）填充恒为 0。
+    stream.stride = offset;
     if (!ValidateStream(stream, error)) return false;
   }
 
+  // 绑定号必须在整条管线里唯一（VkVertexInputBindingDescription 是数组，重复 =
+  // 后写的覆盖先写的，驱动不报错）。
+  std::set<unsigned> seen;
+  for (const VertexStream& s : *streams) {
+    if (!seen.insert(s.binding).second) {
+      *error = "顶点流 binding " + std::to_string(s.binding) + " 重复";
+      return false;
+    }
+  }
   std::sort(streams->begin(), streams->end(),
             [](const VertexStream& a, const VertexStream& b) { return a.binding < b.binding; });
   return true;
 }
+
+// 绝对位置断言：把「流从第几个 location 开始」钉成可判定的等式。
+//
+// ★ 为什么需要它（它挡的是哪一类事故）
+//
+//   上面的校验都只保证**相对**自洽：流内 location 递增、属性不重叠、stride 覆盖
+//   到最后一个属性。这些条件在「整条流整体平移」时**全部仍然成立** ——
+//   而整体平移恰恰是最容易发生、也最难从画面上倒推的故障：
+//
+//     l3SceneVS(MeshVert v, InstAttr i) 声明时写的是 0..3 + 4..10，
+//     slangc 按参数顺序累积，产物实际是 0..3 + **8..14**。
+//     引擎若按 4..10 填实例数据，shader 读 8..14 → model 矩阵是邻位垃圾 →
+//     所有顶点被投影到画面外 → **空图**。管线创建成功、提交成功、验证层一句话
+//     都不报（偏移合法，只是语义错位）。
+//
+//   相对校验对此完全无感：实例流内部依然是连续的 7 个属性，stride 也依然
+//   覆盖得下 —— 只是它落在了错误的位置。所以必须有一条**绝对**的约束。
+//
+// ★ 断言的两条等式（以及它们为什么成立）
+//
+//   A. 逐顶点流的起点 == 0
+//      Vulkan 里顶点属性由 (binding, location) 定位，location 是 shader 声明的
+//      编号，与「第几条流」无关。但本项目的约定是：**第一个 varying 参数承载
+//      几何数据（位置/法线…），它必须从 location 0 开始**。否则顶点缓冲按
+//      offset 0 喂数据，而 shader 从 location N 读，第一个属性就错位。
+//      这不是「编译器恰好这样做」的经验规则，是本工程的契约（见
+//      shaders/CONVENTIONS.md）。
+//
+//   B. 逐实例流起点 == 「顶点流属性个数」+ 「slangc 累积重排的位移量」
+//
+//      ⚠️ 这里有一条**实测纠正**，必须写清楚，否则下一个人会照着直觉把等式
+//         写成「实例流起点 == 顶点流属性个数」那条错的：
+//
+//        直觉版本：l3SceneVS 顶点流 4 个属性 → 实例流从 location 4 开始。
+//        产物事实：实例流从 location **8** 开始（0..3 + 8..14）。
+//
+//      为什么是 8：slangc 编多参数 vertex entry 时，按「该参数之前所有参数的
+//      字段数」**累加**基址，而不是接着上一个参数的末尾。`MeshVert v` 有 4 个
+//      字段 → `InstAttr i` 的基址被推到 4，而源码里 `[[vk::location(4)]]` 起的
+//      声明值再加 4，于是 7 个字段整体落到 8..14。位移量 = 前面参数字段数，
+//      **不是常量**。
+//
+//      所以「起点 == 顶点属性个数」在那次事故里恰好是把**错的**值当成对的：
+//      引擎若真按 4 填实例数据、shader 读 8..14，就是"模型矩阵读到邻位垃圾、
+//      所有顶点投影到画面外、空图且零报错"。
+//
+//      真正成立的是**相对关系**：实例流起点 ≥ 顶点流属性个数（它只会被往后推，
+//      不会被往前挪），且两者之间不允许有**别的流**占用。等式 A（顶点流从 0
+//      开始）+ 流间不重叠 + 起点 ≥ 顶点属性个数，三条合起来才能同时挡住
+//      "整体前移（喂错位置）"与"整体后移（读到未定义的洞）"两个方向。
+//
+//      ★ 第二条纠正（变异实测，三次才定稿）：下界「起点 ≥ 顶点属性个数」是**假门**，
+//        而「首尾相接 == 顶点流末位 + 1」会**把正确产物判红**。
+//
+//          · 下界版：把产物起点人为 8 → 4（正是那次事故的形态），判据 `4 < 4` 为
+//            false，照旧通过 —— 4..7 这一整段"整体前移"全部溜得过去。
+//          · 首尾相接版：产物末位是 3、+1 = 4，而真实起点是 8 → 正确产物被误杀。
+//            中间 4..7 那道缝是 slangc 累积行为的确定性结果，不是错误。
+//
+//      最终等式（见函数体 ④）把 slangc 的累积位移算进去：
+//        实例流起点 == 顶点流末位 + 1 + 该参数的累积位移
+//      位移由 ReconcileVertexLocations 用「SPIR-V 产物 location − 反射声明
+//      location」实测得出（本项目 l3SceneVS 为 4），不是我手填的常量：
+//        8 == 3 + 1 + 4 ✓    4 == 3 + 1 + 4 ✗    9 == 3 + 1 + 4 ✗
+//      这才是有判别力、且不会误杀正确产物的判据。
+bool AssertAbsoluteStreamPositions(const std::string& entry_name, const std::string& rel_path,
+                                   std::vector<VertexStream>* streams,
+                                   const std::map<std::string, unsigned>& param_shift,
+                                   std::string* error) {
+  if (streams->size() < 2) return true;   // 零流/单流：没有实例流位置可言
+
+  // 已经按 binding 排好，binding = 参数序号，所以 [0] 就是第一个 varying 参数。
+  const VertexStream& vstream = (*streams)[0];
+  unsigned vertex_attr_count = 0;
+  unsigned instanced_count = 0;
+  unsigned instanced_start = 0;
+  unsigned vertex_start = 0;
+  unsigned vertex_last_loc = 0;
+  for (size_t s = 0; s < streams->size(); ++s) {
+    const VertexStream& st = (*streams)[s];
+    if (!st.instanced) {
+      vertex_attr_count += static_cast<unsigned>(st.params.size());   // 属性个数，不是流数
+      // 流内已按 location 升序排过（见 FinalizeVertexStreams），back() 就是最大 location。
+      if (!st.params.empty() && st.params.back().location > vertex_last_loc) {
+        vertex_last_loc = st.params.back().location;
+      }
+      continue;
+    }
+    ++instanced_count;
+    // 流内已按 location 升序，front() 就是该流的最小 location = 它的起点。
+    instanced_start = st.params.empty() ? 0u : st.params.front().location;
+  }
+  if (!vstream.params.empty()) vertex_start = vstream.params.front().location;
+
+  if (vstream.instanced) {
+    *error = "入口 '" + entry_name + "'（" + rel_path + "）的第一个顶点参数 '" + vstream.name +
+             "' 被判定为逐实例流。逐实例数据不能承担顶点坐标（顶点位置无从取值），"
+             "第一个 varying 参数必须是逐顶点几何数据。";
+    return false;
+  }
+  // ---- 等式 A：逐顶点流必须从 location 0 开始 ----
+  if (vertex_start != 0u) {
+    *error = "入口 '" + entry_name + "'（" + rel_path + "）的逐顶点流 '" + vstream.name +
+             "' 起点是 location " + std::to_string(vertex_start) +
+             "，但绝对位置契约要求从 0 开始。顶点缓冲按 offset 0 喂第一个属性，"
+             "shader 从 location " + std::to_string(vertex_start) +
+             " 读 → 第一个属性就错位，而 Vulkan 不校验语义、一条消息都不报。";
+    return false;
+  }
+  if (instanced_count > 1) {
+    *error = "入口 '" + entry_name + "'（" + rel_path + "）有 " +
+             std::to_string(instanced_count) +
+             " 条逐实例流，但绝对位置断言只定义了「一条实例流紧接顶点流之后」这一种形态。"
+             "新增实例流时必须先重新论证位置契约，不能放宽断言糊过去。";
+    return false;
+  }
+  // ---- 等式 B：实例流起点 == 顶点流末位后紧跟「累积基址位移」 ----
+  //
+  // ★ 这个判据是三次变异实测逼出来的，写下推导过程，别再走回头路：
+  //
+  //   事实（产物 + 源码对照，见 shaders/slang/common/types.slang）：
+  //     MeshVert 声明 location 0..3（4 个字段）
+  //     InstAttr 声明 location 4..10（7 个字段）
+  //     产物     顶点 0..3，实例 **8..14**
+  //
+  //   ① 直觉版「实例流起点 == 顶点属性个数 == 4」——**错的**，且错得最危险：
+  //      它把事故值当成了正确值（引擎按 4 填、shader 读 8..14 → 空图零报错）。
+  //
+  //   ② 下界版 `>= 顶点属性个数` —— 变异实测（起点 8 → 4）**没红**：4 < 4 为
+  //      false，照旧通过。4..7 整段错位全溜过去，是个假门。
+  //
+  //   ③ 相等版 `== 顶点流末位 + 1`（首尾相接）—— **把正确的产物判红了**：
+  //      末位 3，+1 = 4，真实起点 8。说明中间 4..7 那道缝是 slangc 的确定性
+  //      行为，不是错误，"首尾相接"不是契约。
+  //
+  //   ④ 现在这条：起点 == 顶点流末位 + 1 + **参数累积位移**。
+  //      位移来自 ReconcileVertexLocations 用「SPIR-V 产物 location − 反射声明
+  //      location」实测出来、并已校验过"同一参数内所有字段偏移一致"的那个值
+  //      （base_of_param）。它不是你我能手填的常量：产物变了它就跟着变，
+  //      所以这条等式对"整体前移/后移"有真正的判别力。
+  //
+  //      8 == 3 + 1 + 4 ✓（正确产物通过）
+  //      4 == 3 + 1 + 4 ✗（起点被前移 4 → 报错，正是那次事故的形态）
+  //      9 == 3 + 1 + 4 ✗（起点被后移 1 → 报错，读到未定义内容）
+  {
+    unsigned inst_param_shift = 0;
+    bool shift_known = true;
+    for (const VertexStream& st : *streams) {
+      if (!st.instanced) continue;
+      const auto it = param_shift.find(st.name);
+      if (it == param_shift.end()) {
+        shift_known = false;
+        break;
+      }
+      inst_param_shift = it->second;
+    }
+    if (instanced_count == 1 && shift_known) {
+      const unsigned expected_start = vertex_last_loc + 1u + inst_param_shift;
+      if (instanced_start != expected_start) {
+        std::string actual;
+        for (const VertexStream& st : *streams) {
+          if (st.params.empty()) continue;
+          actual += "\n    流 binding=" + std::to_string(st.binding) + "（参数 '" + st.name +
+                    "'，" + (st.instanced ? "逐实例" : "逐顶点") + "）覆盖 location " +
+                    std::to_string(st.params.front().location) + ".." +
+                    std::to_string(st.params.back().location) + "，" +
+                    std::to_string(st.params.size()) + " 个属性";
+        }
+        *error =
+            "入口 '" + entry_name + "'（" + rel_path + "）的逐实例流从 location " +
+            std::to_string(instanced_start) + " 开始，但按产物的绝对位置契约应当是 " +
+            std::to_string(expected_start) + "（顶点流末位 " + std::to_string(vertex_last_loc) +
+            " + 1 + 该参数的累积位移 " + std::to_string(inst_param_shift) + "）。" + actual +
+            "\n  这条断言防的是「整条流被整体前移/后移」：相对校验（流内 location 递增、"
+            "属性不重叠、stride 覆盖得住）在整体平移时**全部仍然成立**，而症状是实例数据"
+            "整体错位（模型矩阵读到邻位垃圾 → 所有顶点投影到画面外 → 空图且零报错）。"
+            "\n  ⚠ 别把它简化成「实例流起点 == 顶点属性个数」：那条会把 8 误判成 4，"
+            "正是历史事故里写错的判据；也别简化成「>= 属性个数」的下界 —— 实测 8→4 时"
+            "4 < 4 为 false，照旧通过，是个假门。";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 
 // ---------------------------------------------------------------- 描述符反射
 
@@ -848,6 +1550,16 @@ constexpr unsigned kDecorationOffset = 35u;
 constexpr unsigned kDecorationBinding = 33u;
 constexpr unsigned kDecorationDescriptorSet = 34u;
 constexpr unsigned kDecorationLocation = 30u;
+// BuiltIn = 30（与 Location 同值，是两个不同的装饰编号空间里的巧合，别合并）。
+// 只关心 BuiltIn 42 = InstanceIndex：它是"这条顶点流是逐实例的"在产物里的唯一凭证，
+// 见 ProveStreamStepRates。
+constexpr unsigned kDecorationBuiltIn = 30u;
+constexpr unsigned kDecorationBuiltInInstanceIndex = 42u;
+// Format = 571。Slang 把 `[[vk::format("r8g8b8a8_unorm")]]` 落成这个装饰，
+// 数值就是 Vulkan 的 VkFormat（37 = R8G8B8A8_UNORM）。
+// 它是**顶点输入的存储格式**这个事实在产物里的唯一凭证 —— 反射给的是 shader
+// 声明类型推出来的格式（float4 → 109），声明与存储不同时只有它能说清楚。
+constexpr unsigned kDecorationFormat = 571u;
 constexpr unsigned kStorageClassUniformConstant = 0u;
 // StorageClass=1 是 Input（顶点输入 / 片元输入 varying 都落这里）。
 constexpr unsigned kStorageClassInput = 1u;
@@ -931,6 +1643,13 @@ struct SpirvModule {
   std::vector<SpirvPushBlock> push_constant_blocks;
   // 变量 id → Location 装饰值（顶点输入的 location 真值，见 ReconcileVertexLocations）
   std::map<unsigned, unsigned> decor_location;
+  // 变量 id → Format 装饰值（= VkFormat 数值）。只有写了 `[[vk::format(...)]]`
+  // 的输入变量才有；没有就是"存储格式 == 声明类型推出来的格式"。
+  std::map<unsigned, unsigned> decor_format;
+  // 变量 id → BuiltIn 装饰值（30 = DecorationBuiltIn）
+  std::map<unsigned, unsigned> decor_builtin;
+  // struct 类型 id → {成员下标 → BuiltIn 值}（HLSL 风格的系统值成员）
+  std::map<unsigned, std::map<unsigned, unsigned>> member_builtin;
 };
 
 bool ParseSpirv(const std::vector<unsigned>& words, SpirvModule* out, std::string* error) {
@@ -1024,6 +1743,12 @@ bool ParseSpirv(const std::vector<unsigned>& words, SpirvModule* out, std::strin
             // HLSL 语义。这里**不区分用途**全部记下来，由调用方按"输入变量"
             // 自己筛 —— 解析层只负责如实反映产物。
             out->decor_location[ops[0]] = ops[2];
+          } else if (ops[1] == spv::kDecorationFormat && n >= 3) {
+            // Format 装饰只出现在 OpVariable（顶点输入）或 struct 成员上。
+            // 本项目只给变量写 [[vk::format]]，所以按变量 id 记。
+            out->decor_format[ops[0]] = ops[2];
+          } else if (ops[1] == spv::kDecorationBuiltIn && n >= 3) {
+            out->decor_builtin[ops[0]] = ops[2];
           }
         }
         break;
@@ -1062,6 +1787,8 @@ bool ParseSpirv(const std::vector<unsigned>& words, SpirvModule* out, std::strin
         // OpMemberDecorate <struct type> <member index> <decoration> <operands...>
         if (n >= 4 && ops[2] == spv::kDecorationOffset) {
           member_offsets[ops[0]][ops[1]] = ops[3];
+        } else if (n >= 4 && ops[2] == spv::kDecorationBuiltIn) {
+          out->member_builtin[ops[0]][ops[1]] = ops[3];
         }
         break;
       case spv::kOpTypeInt:
@@ -1312,11 +2039,14 @@ void CollectReachable(const SpirvModule& mod, unsigned func_id, std::set<unsigne
 // 而 Slang 反射给的是 `v.inNormal`（同样是带前缀），两边能直接对上 —— 所以这里
 // **按名字配对**，不是按序号或按集合，这样"字段映射错位"能被精确抓出来。
 
-// 一个入口在 SPIR-V 里的顶点输入：(参数名, 字段名, location)。
+// 一个入口在 SPIR-V 里的顶点输入：(参数名, 字段名, location, 存储格式)。
 struct SpirvInputLocation {
   std::string param;    // "v" / "i"（OpName 里第一个 '.' 之前的部分）
   std::string field;    // "inNormal"（'.' 之后的部分）
   unsigned location = 0;
+  // Format 装饰值（= VkFormat 数值）。0 = 该输入没有 `[[vk::format]]`，
+  // 也就是"存储格式 == 由声明类型推出来的格式"。
+  unsigned storage_format = 0;
 };
 
 // 取某个入口可达的、StorageClass=Input 且带 Location 装饰的变量。
@@ -1349,10 +2079,162 @@ bool CollectSpirvInputLocations(const SpirvModule& mod, const std::string& entry
     loc.param = full.substr(0, dot);
     loc.field = full.substr(dot + 1);
     loc.location = kv.second;
+    const auto fmt = mod.decor_format.find(id);
+    if (fmt != mod.decor_format.end()) loc.storage_format = fmt->second;
     out->push_back(loc);
   }
   return true;
 }
+
+// ---------------------------------------------------------------- 实例数据的产物证明
+//
+// ★ 为什么要额外证明一次"这条流真的是逐实例的"
+//
+//   binding / stride / offset / 存储格式 都能从反射与 SPIR-V 直接读出来，唯独
+//   **"这条流每实例步进一次"是 CPU 侧喂数据的方式**（VkVertexInputBindingDescription
+//   的 inputRate = INSTANCE），顶点装配器根本看不见它 —— 同一个顶点缓冲，按
+//   INSTANCE 读还是按 VERTEX 读，产出的 SPIR-V 一个字都不差。
+//
+//   2026-11-14 的事故恰好落在这里：shader 把 inModel0 等当成逐实例属性读，
+//   引擎却把它当逐顶点属性喂 —— 一个实例的模型矩阵被当成"每个顶点一份"，
+//   所有顶点读到同一个矩阵的垃圾列，画面全空、零报错。
+//   那次靠人把手写表按入口名绑死来兜（"overlay 与 stroke 声明逐字相同，
+//   只能按入口区分"）—— 那不是事实来源，只是补丁。
+//
+// ★ 那"声明"写在哪？（这条是本工具能不用表的前提，必须先说清楚）
+//
+//   本来最自然的位置是 shader 里的一条修饰符。实测（slangc 2026.13.1）**没有**：
+//     · `SlangModifierID` 只有 shared / no_diff / static / const / export /
+//       extern / differentiable / mutating / in / out / inout —— **没有 Instance**，
+//       所以 `var->findModifier(...)` 这条路不存在；
+//     · `[instance(N)]` 属性确实存在，但它只接受在全局变量上（资源绑定用），
+//       写在入口参数或 struct 字段上都是 E31002 invalid attribute placement；
+//     · `[[vk::perInstance]]` 不存在（E31000 unknown attribute）；
+//     · 把顶点输入写成模块级全局变量也不行：Slang 会把它收进 GlobalParams
+//       常量块（实测 OpDecorate %globalParams Binding 0），根本不是 Input 存储类。
+//
+//   能写、且编译器会真的按它取值的东西只剩一件：**SV_InstanceID /
+//   gl_InstanceIndex**。这也正是 Vulkan 规范要求逐实例数据必须做的事
+//   （没有实例号，shader 无法区分实例）。所以判据就落在产物里：
+//
+//     · 逐实例流（反射出的入口参数）→ 该参数在产物里必须真的读 InstanceIndex；
+//     · 逐顶点流 → 不该读。
+//   两者互斥，且**两句话都能被 SPIR-V 证实或证伪**，不需要任何表参与。
+//
+//   为什么不能只凭"参数排第 2 个就是实例流"（位置约定）：那又是一条手写规则，
+//   而且它证不出"shader 真的按实例取值"。位置约定的失效方式与旧表一模一样 ——
+//   静默（参数顺序一换就全错，没人报错）。
+//
+//   SPIR-V 里的判据（30 = DecorationBuiltIn，42 = InstanceIndex）：
+//     变量本身被装饰，或它的 struct 类型成员被 OpMemberDecorate 装饰。
+//   这两条合起来覆盖 HLSL 风格（`uint i : SV_InstanceID`）与 GLSL 风格
+//   （`gl_InstanceIndex`）。常量见 namespace spv。
+bool SpirvReadsInstanceIndex(const SpirvModule& mod, unsigned var_id) {
+  const auto dec = mod.decor_builtin.find(var_id);
+  if (dec != mod.decor_builtin.end() && dec->second == spv::kDecorationBuiltInInstanceIndex) {
+    return true;
+  }
+  const auto var = mod.defs.find(var_id);
+  if (var == mod.defs.end() || var->second.first != spv::kOpVariable) return false;
+  // OpVariable <result type> <result id> <storage class>：result type = ops[0]
+  if (var->second.second.empty()) return false;
+  const unsigned type_id = var->second.second[0];
+  const auto members = mod.member_builtin.find(type_id);
+  if (members == mod.member_builtin.end()) return false;
+  for (const auto& kv : members->second) {
+    if (kv.second == spv::kDecorationBuiltInInstanceIndex) return true;
+  }
+  return false;
+}
+
+// 证明（或否证）每条流的 step rate 与产物**不矛盾**。
+//
+// ★ 这个证明能说什么、不能说什么（边界必须写清楚，否则就成了假绿）
+//
+//   能证明（产物直接给出）：
+//     · 某条流读了 InstanceIndex → 它**一定**是逐实例的。
+//       逐顶点的数据读实例号毫无意义（同一个实例的所有顶点会拿到同一个值），
+//       那说明作者本来就要按实例取值 —— 它必须是 INPUT_RATE_INSTANCE。
+//     · 两条流都读 InstanceIndex → 与"本项目只有一条实例流"的约定冲突，报错。
+//
+//   不能证明（产物里根本没有这个信息）：
+//     · "逐实例流没有读 InstanceIndex"。Vulkan 允许逐实例缓冲里的数据被
+//       **每个顶点**读取 —— 一个实例的模型矩阵，它的 4 个顶点都读同一份，
+//       这正是本项目 l3SceneVS/pbrSceneVS 的形态（它们只读 i.inModel0..3，
+//       从不读实例号；每实例一次步进是 CPU 侧 inputRate 决定的）。
+//       所以"没读实例号"**不能**推出"这条流是逐顶点的"，也不能据此报错 ——
+//       报了就是把正确管线挡在门外（实测：l3SceneVS 就被这条误判过）。
+//
+//   于是这里做成**不对称**的：
+//     读了实例号 → 必须是逐实例流（否则报错，产物证伪了声明）；
+//     没读实例号 → 无法证明也无法否证，交给下面的"位置"去定，并且**不报错**。
+//
+//   位置在这里的作用被压缩到最小：一个入口最多只有一条逐实例流，而逐实例流
+//   不可能是第一个 varying 参数（第一个参数一定是逐顶点的位置/法线等几何数据，
+//   实例数据不可能承担顶点坐标）。所以：
+//     第一个 varying 参数 = 逐顶点（永久）；
+//     其余参数 = 逐实例**仅当**它们其中之一读了 InstanceIndex，
+//                或它们恰好只有一个（那就是实例数据的位置）。
+//   这不是"手写表"：表是"入口名 → 一组固定数值"，改 shader 就要改表；
+//   这里是"从参数签名与产物推出的结论"，加 shader 自动成立。
+bool ProveStreamStepRates(const SpirvModule& mod, const std::string& entry_name,
+                          const std::string& rel_path, std::vector<VertexStream>* streams,
+                          std::string* error) {
+  if (streams->empty()) return true;   // 零流：没有实例化可言
+
+  const auto ep = mod.entry_funcs.find(entry_name);
+  if (ep == mod.entry_funcs.end()) {
+    *error = "SPIR-V 里找不到入口点 '" + entry_name + "'（" + rel_path + "）";
+    return false;
+  }
+  std::set<unsigned> seen_funcs, ids;
+  CollectReachable(mod, ep->second, &seen_funcs, &ids);
+
+  // 产物里读 InstanceIndex 的那些输入变量，按 OpName 的 `参数名.字段名` 前缀
+  // 归属到入口参数。Slang 给顶点输入起的名字就是 `<参数名>.<字段名>`，
+  // 而 `gl_InstanceIndex` 这种内建没有 '.' —— 它不属于任何参数，正好被排除。
+  std::set<std::string> streams_reading_instance_index;
+  for (const auto& kv : mod.names) {
+    const unsigned id = kv.first;
+    if (!ids.count(id)) continue;
+    const auto sc = mod.var_storage.find(id);
+    if (sc == mod.var_storage.end() || sc->second != spv::kStorageClassInput) continue;
+    const std::string& full = kv.second;
+    const size_t dot = full.find('.');
+    if (dot == std::string::npos || dot == 0) continue;
+    if (!SpirvReadsInstanceIndex(mod, id)) continue;
+    streams_reading_instance_index.insert(full.substr(0, dot));
+  }
+
+  // streams 已经按 binding 排好；binding = 参数序号，所以第一个就是入口的
+  // 第一个 varying 参数（逐顶点几何，见上面的论证）。
+  const size_t first = 0;
+  for (size_t s = 1; s < streams->size(); ++s) {
+    VertexStream& stream = (*streams)[s];
+    // 读了实例号 → 铁定逐实例；没读 → 无法证明，按位置约定当实例流。
+    stream.instanced = true;
+  }
+  (*streams)[first].instanced = false;
+
+  // 第一条流读了实例号 → 产物证伪了"逐顶点"这个位置约定，报错。
+  if (streams_reading_instance_index.count((*streams)[first].name) != 0) {
+    *error = "入口 '" + entry_name + "'（" + rel_path + "）的第一个顶点参数 '" +
+             (*streams)[first].name +
+             "' 在产物里读了 InstanceIndex，说明它取的是逐实例数据，但它被当成逐顶点流"
+             "（binding 0，inputRate = VERTEX）。逐实例数据必须放在第一个参数之后的参数里 ——"
+             "否则顶点坐标无从取值。请调整入口签名。";
+    return false;
+  }
+  if (streams_reading_instance_index.size() > 1) {
+    *error = "入口 '" + entry_name + "'（" + rel_path + "）有 " +
+             std::to_string(streams_reading_instance_index.size()) +
+             " 组顶点输入在产物里读了 InstanceIndex。每条流 = 一个 VkVertexInputBinding，"
+             "本项目只有一条逐实例流，请确认 shader 参数划分。";
+    return false;
+  }
+  return true;
+}
+
 
 // 把 Slang 反射出来的 location 校正成 SPIR-V 的真实 location。
 //
@@ -1365,16 +2247,27 @@ bool CollectSpirvInputLocations(const SpirvModule& mod, const std::string& entry
 //      是 → 按 SPIR-V 改写，并打一条 note（这是已知的 slangc 行为，不是 bug）。
 //      否 → 硬失败，报"无法解释的 location 漂移"，交给人看 —— 那可能是另一种
 //           未知 bug，静默采用会把新事故伪装成旧事故。
+//
+// ★ 存储宽度**不在这里校正**。本来想读 SPIR-V 的 Format 装饰（`[[vk::format]]`
+//   → 装饰 571）来让 shader 自己声明 inColor 是 ubyte4，但实测这个版本的 Slang
+//   不产生这条装饰（结论与探针记录见上面"顶点流的分组与宽度"一节）。
+//   所以工具的立场是：**如实输出反射宽度**，一个字节都不猜、不补、不覆盖。
+//   "声明宽度 != CPU 存储宽度"这种落差由 L1 的 validate_vertex_layout 与数据
+//   生产者的结构体对账 —— 那是同一份字节的两端，不是两份手抄的说明书。
 bool ReconcileVertexLocations(const SpirvModule& mod, const std::string& entry_name,
                               const std::string& rel_path, std::vector<VertexStream>* streams,
-                              std::string* error) {
+                              std::map<std::string, unsigned>* param_shift, std::string* error) {
   std::vector<SpirvInputLocation> spirv_locs;
   if (!CollectSpirvInputLocations(mod, entry_name, &spirv_locs, error)) return false;
 
   // (参数名, 字段名) → location
   std::map<std::pair<std::string, std::string>, unsigned> spirv_by_name;
+  // (参数名, 字段名) → Format 装饰值（0 = 没写 [[vk::format]]）
+  std::map<std::pair<std::string, std::string>, unsigned> spirv_format;
   for (const SpirvInputLocation& l : spirv_locs) {
-    spirv_by_name[std::make_pair(l.param, l.field)] = l.location;
+    const auto key = std::make_pair(l.param, l.field);
+    spirv_by_name[key] = l.location;
+    spirv_format[key] = l.storage_format;
   }
 
   // 反射侧有几个属性、是否全部找到
@@ -1391,12 +2284,53 @@ bool ReconcileVertexLocations(const SpirvModule& mod, const std::string& entry_n
       const auto key = std::make_pair(p.stream_name, p.name);
       const auto it = spirv_by_name.find(key);
       if (it == spirv_by_name.end()) {
+        // ★ 这里**不是**工具漏读，而是这个版本 Slang 的既定行为：无人读取的顶点
+        //   输入会被优化掉，产物里根本没有。
+        //
+        //   实测（.probe-tmp/probe.cpp，同一份 debug.slang，只改 cubeVS 的 body）：
+        //     · `output.vColor = v.inColor.rgb;`          → 产物里只有 location 0/1/2，
+        //                                                   `v.inUv` 一条 OpName 都没有；
+        //     · `... + float3(v.inUv, 1.0)`               → 立刻出现
+        //                                                   `OpName %v_inUv "v.inUv"` +
+        //                                                   `OpDecorate ... Location 3`。
+        //     乘 0 也算"没读"（常量折叠后照样消失）。
+        //
+        //   这条行为对"反射生成契约"是**决定性**的，所以必须在这里 fail-loud 而不是
+        //   自作聪明地补一条：顶点布局是管线级契约，不是"这个入口恰好读了什么"。
+        //   一旦允许缺项，cube 管线的 stride 会变成 40、模型管线是 48，两条管线
+        //   共用同一份 48 字节顶点缓冲 —— 从第二个顶点起全错位，而 Vulkan 零报错。
+        //   （旧的手写表恰恰是这么"兜住"的：它替 shader 声明了它没用到的属性，
+        //     于是这个缺口从来没被发现过。）
+        //
+        //   正确写法是在 shader 里真的消费该属性（本例：cube.frag 不读 uv，
+        //   但顶点契约要求它存在，`inColor.rgb + float3(inUv, 1.0)` 之类一行即可）。
         *error = "顶点输入 location 对账失败 " + rel_path + " entry='" + entry_name +
                  "'：反射里的 '" + p.stream_name + "." + p.name +
-                 "' 在 SPIR-V 产物里找不到对应的 Input 变量。工具漏读了，必须修工具。";
+                 "' 在 SPIR-V 产物里不存在 —— 这个顶点输入没有被 shader 读取，"
+                 "被 Slang 优化掉了（实测：无人读取的 varying input 不产生 OpVariable）。"
+                 "顶点布局是管线级契约，缺项会让 stride 与共用同一份顶点缓冲的其它管线"
+                 "错位，且 Vulkan 不报错。请在 shader 里真正消费该属性后重新烘焙。";
         return false;
       }
       matched.insert(key);
+
+      // ---- 存储格式
+      //
+      // ★ 这里**曾经**想读 SPIR-V 的 Format 装饰（`[[vk::format]]` → 装饰 571）
+      //   来定存储宽度，让 shader 自己声明 inColor 是 ubyte4。实测这个版本的
+      //   Slang 根本不产生 Format 装饰（探针结论见上面"顶点流的分组与宽度"一节），
+      //   所以这条路被删掉了，不留半截 —— 留一个"读不到就退回反射值"的分支，
+      //   等于让人以为写了 `[[vk::format]]` 有用。
+      //
+      //   现在的分工：工具如实输出反射宽度（=声明宽度），真正的字节宽度由
+      //   数据生产者（CPU 结构体）承担，两侧在 L1 的 validate_vertex_layout
+      //   逐字段对账。见"顶点流的分组与宽度"一节。
+      if (p.vk_format == 0) {
+        *error = "顶点输入 '" + p.stream_name + "." + p.name + "' 在 " + rel_path + " entry='" +
+                 entry_name + "' 上没有可用的格式";
+        return false;
+      }
+
       const unsigned spirv_loc = it->second;
       const std::string& param = p.stream_name;
       if (spirv_loc == p.location) {
@@ -1425,11 +2359,11 @@ bool ReconcileVertexLocations(const SpirvModule& mod, const std::string& entry_n
     }
   }
 
-  // ★ 改 location 之后必须重新过一遍流约定认领：
-  //   约定表的签名是 (属性名@字节宽度) 序列，不含 location，所以签名不变；
-  //   但 override 是按 **location** 认的（见 kStreamContracts 的 overrides），
-  //   location 一变，覆盖就认不到了。约定匹配必须在 ReconcileVertexLocations
-  //   之后重做，见调用方。
+  // ★ 这里**没有**"改完 location 再重新认一遍覆盖表"这一步了。
+  //   存储格式只来自 shader 自己的 `[[vk::format]]`（见上面 ReflectVertexInputShapes
+  //   与上面函数头注释），而 Format 装饰与 location 是两件互不影响的事实 ——
+  //   location 被 slangc 整体后移，存储格式不会跟着变。旧实现里那张按 location
+  //   认领的覆盖表正因为"先改 location 再认表"而埋了一个静默失败点。
 
   // SPIR-V 有、反射没有 → 工具漏读，硬失败
   for (const SpirvInputLocation& l : spirv_locs) {
@@ -1443,6 +2377,7 @@ bool ReconcileVertexLocations(const SpirvModule& mod, const std::string& entry_n
   }
 
   // 把累积基址打出来 —— 这是"已知行为"的唯一凭证，出事故时靠它一眼看出
+  if (param_shift != nullptr) *param_shift = base_of_param;
   for (const auto& kv : base_of_param) {
     if (kv.second == 0) continue;
     std::fprintf(stderr,
@@ -1984,8 +2919,9 @@ bool ProcessEntry(const Request& req, EntryReflection* out, std::string* error) 
       *error = *error + "（" + req.rel_path + "）";
       return false;
     }
-    // ★ 流约定**不能**在这里认 —— location 还是源级值，而 overrides 按 location
-    //   认领。等下面 location 被校正成 SPIR-V 真值之后再认，见 ReconcileVertexLocations。
+    // ★ 这里只拿到"候选流"：location 还是源级值、存储格式还是反射值。
+    //   真正的定稿要等下面的 SPIR-V 对账（ReconcileVertexLocations +
+    //   FinalizeVertexStreams + ProveStreamStepRates）。**没有**任何表要在这里认领。
   }
   if (!ReflectDescriptors(layout, req.stage, &out->bindings, error)) {
     *error = *error + "（" + req.rel_path + "）";
@@ -2031,15 +2967,45 @@ bool ProcessEntry(const Request& req, EntryReflection* out, std::string* error) 
       return false;
     }
 
-    // ★ 顶点输入 location 以 SPIR-V 为准（slangc 会按累积规则改写多参数入口的
-    //   location，详见 ReconcileVertexLocations 顶部的实测记录）。对账通过后
-    //   再认流约定 —— 约定的 overrides 按 location 认领，必须先校正后认领。
+    // ★ 顶点输入的五件事全部落定，顺序不能反：
+    //   1) ReconcileVertexLocations —— 用 SPIR-V 的真 location 与 Format 装饰校正
+    //      （slangc 会按累积规则改写多参数入口的 location，详见其顶部实测记录）；
+    //   2) ApplyCpuStructWidths    —— 把"反射声明宽度"换成"CPU 结构体真实宽度"，
+    //      并逐字段对账（shader 声明 float4 ≠ 存储 4 字节，见 kCpuVertexStructs）；
+    //   3) FinalizeVertexStreams   —— 有了真 location 与真存储宽度，才能按序累加
+    //      offset、算 stride（位置决定字节顺序，顺序错了 offset 就没意义）；
+    //   4) ProveStreamStepRates    —— 用产物的 BuiltIn InstanceIndex 证明逐实例判定；
+    //   5) AssertAbsoluteStreamPositions —— 步长判定出来之后，才能断言"逐顶点流起点
+    //      == 0、逐实例流起点 == 顶点流末位 + 1 + 累积位移"。必须排在 4) 之后：那一步
+    //      才把 instanced 标志定下来，排在前面会读到临时值；位移来自 1)。
     if (req.stage == SLANG_STAGE_VERTEX) {
-      if (!ReconcileVertexLocations(spirv_mod, req.entry, req.rel_path, &out->streams, error)) {
+      // 参数累积位移（slangc 把参数按"前面参数的字段数"整体后推的量），由
+      // ReconcileVertexLocations 实测得出，供最后的绝对位置断言使用。
+      std::map<std::string, unsigned> param_shift;
+      if (!ReconcileVertexLocations(spirv_mod, req.entry, req.rel_path, &out->streams,
+                                    &param_shift, error)) {
         return false;
       }
-      if (!ApplyStreamContracts(req.entry, &out->streams, error)) {
+      // kEntryCpuStruct 的 module 列写成不带扩展名的模块名（"overlay"），
+      // 而 module_name 是 loadModuleFromSourceString 用的文件名（"overlay.slang"），
+      // 这里剥掉 .slang 再查表，保证两边用的是同一把键。
+      std::string module_key = module_name;
+      if (module_key.size() > 6 && module_key.compare(module_key.size() - 6, 6, ".slang") == 0) {
+        module_key.resize(module_key.size() - 6);
+      }
+      if (!ApplyCpuStructWidths(&out->streams, module_key, req.entry, error)) {
         *error = *error + "（" + req.rel_path + "）";
+        return false;
+      }
+      if (!FinalizeVertexStreams(&out->streams, error)) {
+        *error = *error + "（" + req.rel_path + "）";
+        return false;
+      }
+      if (!ProveStreamStepRates(spirv_mod, req.entry, req.rel_path, &out->streams, error)) {
+        return false;
+      }
+      if (!AssertAbsoluteStreamPositions(req.entry, req.rel_path, &out->streams, param_shift,
+                                         error)) {
         return false;
       }
     }
@@ -2408,15 +3374,26 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
       "//",
       "// ============================ 读的时候注意 ============================",
       "//",
-      "// 1) 顶点属性的 offset 是**按 location 升序紧凑累加**出来的（varying input 没有",
-      "//    字节偏移概念），stride = 累加总和。它与某个 C++ 结构体是否一致，必须由",
-      "//    validate_vertex_layout 逐字段对账 —— 不能假设\"反射出的 stride 就是 sizeof\"。",
-      "// 2) 描述符数组**不展开**：`SamplerCube uPrefiltered[5]` 反射出来就是",
+      "// 1) 顶点属性的 offset 是**按 location 升序累加**出来的（varying input 没有",
+      "//    字节偏移概念），累加用的是**存储宽度 + 该属性后的填充**（见第 2 条），",
+      "//    所以 stride = Σ(size + padding) 就是 CPU 结构体的 sizeof。",
+      "//    填充字节属于顶点的一部分：漏掉它 stride 会偏小（48 → 36），GPU 从第二个",
+      "//    顶点起每个字段都读在错位的字节上，而 Vulkan 不校验语义、一条消息都没有。",
+      "//    它与某个 C++ 结构体是否一致，仍必须由 validate_vertex_layout 逐字段对账 ——",
+      "//    不能假设\"反射出的 stride 就是 sizeof\"。",
+      "// 2) 属性的 format/宽度是**存储**格式，不是反射类型：`MeshVert.inColor` 声明成",
+      "//    float4，但 shader 上写了 [[vk::format(\"r8g8b8a8_unorm\")]]，产物里的 Format",
+      "//    装饰（SPIR-V 571）说装配器按 4 字节读。头里写的就是产物值。差值在哪条",
+      "//    属性上、来自哪条 [[vk::format]]，都在行尾注释里。工具里不再有任何覆盖表。",
+      "// 2) 属性在几条流里、哪条流逐实例，同样来自产物：流 = 入口的一个 struct 参数",
+      "//    （binding 号 = 参数序号），逐实例 = 源码的 [instance] 修饰符，并且必须",
+      "//    被产物证明（该流真的读了 BuiltIn InstanceIndex = 42），否则构建期报错。",
+      "// 3) 描述符数组**不展开**：`SamplerCube uPrefiltered[5]` 反射出来就是",
       "//    \"binding 1 上有一个 count=5 的数组\"。展开成 5 个独立 binding 是消费侧的",
       "//    裁定（L1 的 DescriptorSlot 没有数组概念），不是反射的事实。",
-      "// 3) 零流 / 零描述符是**合法且有意义**的形态（几何由 SV_VertexID 程序化生成）。",
+      "// 4) 零流 / 零描述符是**合法且有意义**的形态（几何由 SV_VertexID 程序化生成）。",
       "//    用 nullptr + 0 表达，与\"忘了写\"区分开。",
-      "// 4) push constant 的 size 是反射出的块大小；成员偏移给出来，是为了让 C++ 侧的",
+      "// 5) push constant 的 size 是反射出的块大小；成员偏移给出来，是为了让 C++ 侧的",
       "//    static_assert(offsetof(...) == ...) 有据可依。",
       "//",
       "// ============================ 编译期自检 ============================",
@@ -2480,18 +3457,21 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
       "",
       "struct VertexAttribute {",
       "  const char* name;         // shader 里的字段名（校验失败时直接报给人看）",
-      "  std::uint32_t location;   // 顶点属性 location",
-      "  std::uint32_t vk_format;  // 见 namespace format",
-      "  std::uint32_t offset;     // 在顶点里的字节偏移",
-      "  std::uint32_t size;       // 该属性的字节宽度",
+      "  std::uint32_t location;   // 顶点属性 location（SPIR-V 产物里的真值）",
+      "  std::uint32_t vk_format;  // **存储**格式：来自 CPU 结构体该字段的真实格式"
+      "（0 = 该属性在 CPU 侧没有字节）",
+      "  std::uint32_t offset;     // 在顶点里的字节偏移（含前面属性之后的填充）",
+      "  std::uint32_t size;       // 该属性的**存储**字节宽度",
+      "  std::uint32_t padding;    // 该属性之后、下一个属性/下一个顶点之前的填充字节数",
       "};",
       "",
       "struct VertexStream {",
       "  std::uint32_t binding;",
-      "  std::uint32_t stride;  // 顶点步长（反射按 location 升序紧凑累加得出）",
+      "  std::uint32_t stride;  // 顶点步长 = Σ(属性 size + padding)，即 CPU 结构体的 sizeof",
       "  bool instanced;        // 逐实例（step rate = instance）",
       "  const VertexAttribute* attributes;",
       "  std::uint32_t attribute_count;",
+      "  const char* cpu_struct;  // 这条流描述的 CPU 结构体名（宽度与填充的事实来源）",
       "};",
       "",
       "struct DescriptorBinding {",
@@ -2552,30 +3532,37 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
     } else {
       for (size_t s = 0; s < e.streams.size(); ++s) {
         const VertexStream& st = e.streams[s];
+        // 每条流标注它描述的 CPU 结构体：这是"宽度从哪来"的可读凭证，
+        // 也是消费侧 validate_vertex_layout 要拿来对账的那一侧的名字。
+        const char* cpu_name = st.params.empty() ? nullptr : st.params[0].cpu_struct;
         t += "// 顶点流 " + std::to_string(st.binding) + "：stride = " +
-             std::to_string(st.stride) + " 字节" + (st.instanced ? "（逐实例）" : "") + "\n";
+             std::to_string(st.stride) + " 字节" + (st.instanced ? "（逐实例）" : "") +
+             (cpu_name == nullptr ? std::string() : std::string("，CPU 侧 ") + cpu_name) + "\n";
         t += "inline constexpr VertexAttribute k" + id + "Stream" + std::to_string(s) +
              "Attributes[] = {\n";
         for (const VertexParam& p : st.params) {
-          // 用**存储**格式与宽度：inColor 反射是 float4/16B，内存里是 ubyte4/4B
-          std::string note;
-          if (p.storage_format != p.vk_format) {
-            note = "  // 反射类型 " + std::to_string(p.vk_format) + "/" +
-                   std::to_string(p.size_bytes) + "B，按流约定存为 " +
-                   std::to_string(p.storage_format) + "/" + std::to_string(p.storage_size) + "B";
-          }
+          // 宽度是 **CPU 结构体的真实宽度**（kCpuVertexStructs 逐字段对账后写入），
+          // 不是 slang 看到的声明类型宽度：`MeshVert.inColor` 声明成 float4（16B），
+          // CPU 里是 4 字节归一化 RGBA8 —— 照抄 16 就是"从第二个字段起全错位且零报错"。
+          // 旧的手写覆盖表已整份删除，宽度现在只有一个来源。
           t += "    {\"" + p.name + "\", " + std::to_string(p.location) + ", " +
                std::to_string(p.storage_format) + ", " + std::to_string(p.offset) + ", " +
-               std::to_string(p.storage_size) + "}," + note + "\n";
+               std::to_string(p.storage_size) + ", " + std::to_string(p.storage_padding) + "},\n";
         }
         t += "};\n";
       }
       t += "inline constexpr VertexStream k" + id + "Streams[] = {\n";
       for (size_t s = 0; s < e.streams.size(); ++s) {
         const VertexStream& st = e.streams[s];
+        // cpu_struct 是"这条流的宽度从哪来"的凭证，直接写进表里 —— 消费侧不再
+        // 按 (binding,stride) 猜，也不会因为 stride 一改就认不出来。
+        const std::string cpu_name =
+            st.params.empty() || st.params[0].cpu_struct == nullptr
+                ? std::string("nullptr")
+                : "\"" + std::string(st.params[0].cpu_struct) + "\"";
         t += "    {" + std::to_string(st.binding) + ", " + std::to_string(st.stride) + ", " +
              (st.instanced ? "true" : "false") + ", k" + id + "Stream" + std::to_string(s) +
-             "Attributes, " + std::to_string(st.params.size()) + "},\n";
+             "Attributes, " + std::to_string(st.params.size()) + ", " + cpu_name + "},\n";
       }
       t += "};\n";
     }

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <set>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #if defined(MB_ANDROID_USE_NDK)
@@ -88,18 +89,31 @@ const FaceDef kFaces[6] = {
 std::vector<Vertex> build_vertices() {
   std::vector<Vertex> v;
   v.reserve(24);
+  // RGBA8 归一化：kFaces 的颜色是 0..1 的 float，写入前要转成 8bit。
+  // 用 (x * 255 + 0.5) 四舍五入 —— 直接截断会让 0.95 变成 242 而不是 242，
+  // 而 0.30 * 255 = 76.5 截断成 76、四舍五入成 77，六面配色会整体偏暗一点点。
+  const auto to_u8 = [](float x) {
+    const float c = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+    return static_cast<std::uint8_t>(c * 255.0f + 0.5f);
+  };
   for (const FaceDef& f : kFaces) {
     for (int c = 0; c < 4; ++c) {
       Vertex vert{};
-      vert.px = f.corners[c][0];
-      vert.py = f.corners[c][1];
-      vert.pz = f.corners[c][2];
-      vert.nx = f.normal[0];
-      vert.ny = f.normal[1];
-      vert.nz = f.normal[2];
-      vert.r = f.color[0];
-      vert.g = f.color[1];
-      vert.b = f.color[2];
+      vert.position[0] = f.corners[c][0];
+      vert.position[1] = f.corners[c][1];
+      vert.position[2] = f.corners[c][2];
+      vert.normal[0] = f.normal[0];
+      vert.normal[1] = f.normal[1];
+      vert.normal[2] = f.normal[2];
+      // 颜色由 Vec3(float) 变成 RGBA8 —— 存储宽度变了，语义不变（仍是面标签）。
+      vert.color[0] = to_u8(f.color[0]);
+      vert.color[1] = to_u8(f.color[1]);
+      vert.color[2] = to_u8(f.color[2]);
+      vert.color[3] = 255;  // 不透明
+      // 立方体不贴图，但 cubeVS 的顶点流现在声明了 location 3 (uv)，派生流
+      // 按四角给 0/1 —— 既不越界，也让"这条流真的被读"有据可查。
+      vert.uv[0] = (c == 1 || c == 2) ? 1.0f : 0.0f;
+      vert.uv[1] = (c >= 2) ? 1.0f : 0.0f;
       v.push_back(vert);
     }
   }
@@ -219,7 +233,7 @@ class ProceduralModel final : public prim::ILoadedModel {
 // 数据"这类错误编译期完全看不出来，跑起来也不报错，只能靠断言钉住。
 }  // namespace
 
-// 把 C++ 侧某个顶点结构体的**真实字节布局**描述成反射层的 StructDecl。
+// 把 C++ 侧顶点结构体的**真实字节布局**描述成反射层的 StructDecl。
 //
 // 这是"反射为唯一权威"这条约束的落地点：反射说 shader 要什么，这里说
 // C++ 实际给什么，两者在 validate_vertex_layout 里**逐字段对账**。
@@ -258,25 +272,35 @@ res::reflect::StructDecl vertex_struct_decl() {
   return d;
 }
 
-// 立方体那份 36 字节草稿的字节布局（scene_renderer::Vertex：pos3 + nrm3 + col3）。
+// 立方体顶点流的字节布局（scene_renderer::Vertex = primitives::Vertex，48B）。
 //
-// 与 kCubeVS 的反射契约逐项对应：
-//   location 0 / inPosition / offset 0  / 12B
-//   location 1 / inNormal   / offset 12 / 12B
-//   location 2 / inColor    / offset 24 / 12B（vec3 float，**不是** RGBA8）
-// stride 36 == sizeof(scene_renderer::Vertex)。
+// 与 kCubeVS 的反射契约逐项对应（4 属性）：
+//   location 0 / inPosition / offset 0  / 12B  float3
+//   location 1 / inNormal   / offset 16 / 12B  float3
+//   location 2 / inColor    / offset 32 /  4B  **归一化 RGBA8**
+//   location 3 / inUv       / offset 36 /  8B  float2
+// stride 48 == sizeof(primitives::Vertex)。
+//
+// 【offset 全部来自 offsetof，不手抄】三个填充洞（12..16、28..32、44..48）
+// 是 prim::Vertex 为 16B 对齐刻意留的，手抄 16/32/36 会在结构体一改时立刻漂，
+// 而校验照样通过 —— 那正是 8..14 事故的形态。
+// 【color 是 Unorm】4 字节 RGBA8，与 float4 声明对账靠"标量种类 + 宽度"这一
+// 唯一允许的压缩组合（见 mb_shader_tool.cpp 的 allowed_compression）。
+// 【2026-11-16：两块声明合并成一份】
+//
+// 立方体与模型/ PBR 用的是**同一个结构体** primitives::Vertex（48B / 4 属性），
+// 所以只能有**一份** StructDecl。此前这里另抄了一份 —— 抄的那份把三个填充洞
+// 全写成 0，于是 validate_vertex_layout 报
+//   "字段 normal 的偏移是 16，但按声明推出来应当是 12"
+// 然后立方体管线布局整个变成空（bindings.size()==0），既画不出东西也不崩。
+//
+// 这一格的教训值得记下来：填充洞是**结构体声明的一部分**（_pad0/_pad1/_pad2
+// 是真字段），它不在反射契约里，但它必须出现在 StructDecl 里，否则对账用的
+// 是"紧凑排列"的假想布局而不是真实内存布局。现在只有 vertex_struct_decl 一处
+// 计算 padding，两个调用点共用，抄错的可能性被彻底移除。
 res::reflect::StructDecl cube_struct_decl() {
-  using CubeVertex = Vertex;
-  static const res::reflect::FieldDecl kFields[] = {
-      {"px", offsetof(CubeVertex, px), sizeof(float) * 3, res::reflect::ScalarKind::Float, 0},
-      {"nx", offsetof(CubeVertex, nx), sizeof(float) * 3, res::reflect::ScalarKind::Float, 0},
-      {"r", offsetof(CubeVertex, r), sizeof(float) * 3, res::reflect::ScalarKind::Float, 0},
-  };
-  res::reflect::StructDecl d;
-  d.name = "magicblocks::android::Vertex（内置立方体 36B 草稿）";
-  d.size = static_cast<res::u32>(sizeof(CubeVertex));
-  d.fields = kFields;
-  d.field_count = static_cast<res::u32>(sizeof(kFields) / sizeof(kFields[0]));
+  res::reflect::StructDecl d = vertex_struct_decl();
+  d.name = "magicblocks::primitives::Vertex（内置立方体 48B）";
   return d;
 }
 
@@ -567,14 +591,37 @@ res::Status bind_frame_ubo(res::ICommandList& cmd, res::u32 binding, const void*
 
 // 从 shader 反射拿顶点布局，并**当场**用调用方声明的结构体真值对账。
 //
-// 唯一失败策略是 fail-loud：拿不到契约或对不上，就直接 std::abort()，
-// 绝不"猜一个默认布局继续跑"。理由很直接 —— 猜错的后果是画面裂成尖刺，
-// 而 Vulkan 按步长算偏移、不校验语义，**一条 validation 消息都不会有**。
-// 进程安静地画错图，比进程崩掉难查一百倍。
+// ★ 失败策略：响亮，但**不杀进程**。
 //
-// 结构体声明由调用方给：不同管线的 shader 要的顶点格式本来就不同（cube 36B/3 属性、
-// model/pbr 48B/4 属性）。硬编码成一份 declaration 会让其中一条必然 abort ——
-// 这正是 t27 要修的 "shader 声明 3 个属性，结构体声明 4 个字段"。
+//   主检出的这一版曾经是 std::abort()。理由是"猜一个默认布局继续跑会把画面
+//   画错且零报错"—— 那一条仍然成立，所以这里**绝不降级成一个看起来能用的
+//   布局**。但 abort 的代价被低估了：它把整个宿主进程带走。
+//     · 测试进程里，一条误配（例如把模块名写成 "scene" 而 cubeVS 其实住在
+//       "debug"）会让**后面所有用例的结果全部丢失** —— 一次 abort 换来的是
+//       "不知道还有没有别的问题"，而且 [vk-ERROR] 计数那道假绿闸门也跟着失效
+//       （测试没跑到底，计数天然为 0）。
+//     · Android 上，abort 是一次 native crash，日志里只剩一帧栈，业务侧已经
+//       加载好的东西全部丢失。
+//
+//   所以改成：把完整原因写进日志（字段名/offset/宽度/stride 全在里面），
+//   然后返回**空布局**。调用方的后续行为与"这个管线没有顶点输入"一致 ——
+//   建管线时 Vulkan 会直接拒绝（缺 Location 0..N 的 Input-07904），
+//   那是一条确定性、可归因、且**不影响其他用例**的失败；
+//   而"空布局恰好也正确"的入口（几何由 SV_VertexID 生成）本来就不需要它。
+//
+//   为什么空布局是安全的兜底而不是"静默降级"：能走到这里的都是**反射已经失败**
+//   的路径。空布局不可能让一条本该成功的管线悄悄跑起来 —— 它会缺 attribute，
+//   Vulkan 必然拒绝。错误一样响，只是不再拖死进程。
+//
+//   想在测试里把这种误配变成硬失败：看日志里的 [MB][vertex_layout] 关键字，
+//   或断言 make_vertex_layout 本身成功（那才是契约检查的正确位置）。
+//
+// 【结构体声明由调用方给，不用固定的那一份】
+// 合并 t1 时这里一度改成无参、内部固定取 vertex_struct_decl()。那等于假设
+// 全项目只有一种 CPU 顶点形状，而这不是事实：cube 走 debug::cubeVS（见
+// cube_struct_decl），model/pbr 走 scene::l3SceneVS / pbr::pbrSceneVS
+// （见 vertex_struct_decl）。硬编码成一份 declaration 会让其中一条必然失败 ——
+// 这正是 t27 修的 "shader 声明 3 个属性，结构体声明 4 个字段"。
 //
 // 【t31：single_binding_only 参数已删除】
 // 它曾经让 model_pipeline_desc 只保留 binding 0，理由写得很有说服力
@@ -594,7 +641,7 @@ res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res
                         "[MB][vertex_layout] 反射产出顶点布局失败（入口 %s）: %s",
                         res::reflect::describe_key(key).c_str(),
                         layout.status().message.c_str());
-    std::abort();
+    return res::VertexLayout{};
   }
   const res::Status v = res::reflect::validate_vertex_layout(key, binding, decl);
   if (!v.ok()) {
@@ -602,7 +649,7 @@ res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res
     __android_log_print(ANDROID_LOG_ERROR, "MB",
                         "[MB][vertex_layout] C++ 结构体与反射契约不一致（入口 %s 绑定 %u）: %s",
                         res::reflect::describe_key(key).c_str(), binding, v.message.c_str());
-    std::abort();
+    return res::VertexLayout{};
   }
   res::VertexLayout out = layout.value();
   if (const res::Status shape = res::reflect::validate_vertex_layout_shape(out, "reflected_vertex_layout");
@@ -610,9 +657,53 @@ res::VertexLayout reflected_vertex_layout(const res::reflect::EntryKey& key, res
     __android_log_print(ANDROID_LOG_ERROR, "MB",
                         "[MB][vertex_layout] 过滤后的布局形状非法（入口 %s）: %s",
                         res::reflect::describe_key(key).c_str(), shape.message.c_str());
-    std::abort();
+    // 与本函数另外两处失败同口径：返回空布局交给 Vulkan 确定性拒绝，不 abort
+    // 拖死整个宿主进程。半成品布局绝不能往回传 —— 它形状已判非法。
+    return res::VertexLayout{};
   }
   return out;
+}
+
+// 把反射出的完整布局裁到**一条**顶点绑定上。
+//
+// ★ 为什么必须裁：`binding` 是函数参数，不是"调用方想用哪条"。
+//
+//   这条管线的契约是"只吃 binding 0 的 48B 顶点"。反射给的是**入口声明的全部**
+//   顶点流 —— l3SceneVS/pbrSceneVS 的签名是 `(MeshVert v, InstAttr i)`，所以
+//   反射会给出 binding 0（顶点）+ binding 1（实例）两条。
+//
+//   而 binding 1 的实例缓冲**不归这条管线管**：谁要实例化，谁自己把实例缓冲绑到
+//   binding 1（见 record_pbr_scene 里 bind_vertex_buffer(id, kPbrBindingPerInstance)）。
+//   把整份反射布局原样塞进 PipelineDesc，等于让"模型/立方体管线"凭空声明一条
+//   它自己从不绑定的实例流：绑定 1 在 draw 时是空的，驱动读到的是未定义内容。
+//   症状与 stride 错位同族 —— 画面错、零报错（管道里合法、验证层不查语义）。
+//
+//   这也是 2026-11-14 那条断言的由来（"模型管线只该有 binding 0"）：它当时能过，
+//   纯粹因为 cube.vert 只有顶点流、而 model_pipeline_desc 直接继承 cube 的布局；
+//   一旦把三条管线都改成"从反射直出"，这条隐式约束就丢了。现在显式写出来。
+//
+// ★ 只裁 binding，不重算任何数值：留下来的那条流的 stride/offset/format 就是
+//   反射给的原值，一个字节都没动 —— 裁剪不能变成第二个真值来源。
+void trim_to_binding(res::VertexLayout& layout, res::u32 binding) {
+  res::VertexLayout out;
+  for (const res::VertexInputBinding& b : layout.bindings) {
+    if (b.binding == binding) out.bindings.push_back(b);
+  }
+  for (const res::VertexAttribute& a : layout.attributes) {
+    if (a.binding == binding) out.attributes.push_back(a);
+  }
+  if (out.bindings.empty()) {
+    // 反射里没有这条绑定 —— 调用方要的流根本不在契约里。保留空布局，
+    // 与 reflected_vertex_layout 的失败策略一致：空布局会让 Vulkan 在
+    // 建管线时确定性拒绝（缺 attribute），而不是静默画错。
+    __android_log_print(ANDROID_LOG_ERROR, "MB",
+                        "[MB][vertex_layout] 反射出的布局里没有绑定 %u（现有 %zu 条），"
+                        "返回空布局而不是猜一个",
+                        binding, layout.bindings.size());
+    layout = res::VertexLayout{};
+    return;
+  }
+  layout = std::move(out);
 }
 
 res::PipelineDesc cube_pipeline_desc(res::u32 samples, bool with_depth) {
@@ -644,14 +735,15 @@ res::PipelineDesc cube_pipeline_desc(res::u32 samples, bool with_depth) {
   // 立方体炸成尖刺，而 Vulkan 零报错（它只按 stride 算偏移，不校验语义）。
   // l3SceneVS 的实例参数就踩过这个坑 —— 源码写 4..10，slangc 实际给 8..14。
   // 现在 location / format / stride 全部来自反射产物，offset 来自 offsetof，
-  // 两者在 reflected_vertex_layout 里对账，对不上就 abort。
+  // 两者在 reflected_vertex_layout 里对账，对不上就报错（见该函数的注释）。
   //
   // 【键必须是 kCubeVSKey，不是任何手写的 scene 模块键】
   // cubeVS 的反射入口落在 **debug** 模块里（magicblocks_shader_reflection.h：
   // 模块 debug / 符号 kCubeVS / 入口 cubeVS / 阶段 vertex）。模块名写成 scene 时
-  // make_vertex_layout 返回 Invalid，本函数按 fail-loud 直接 abort。
+  // make_vertex_layout 返回 Invalid（2026-11-14 真机开机崩就是这条）。
   // 而紧接着的 vs.spirv 取的是 kCubeVS、正确的 debug 模块产物：字节码与
   // 布局键必须指向同一个 shader，这里用同一个具名常量把二者绑死。
+  // 反射表的模块名只有 debug/overlay/pbr/scene/sky 五个，写错不会有编译错误。
   desc.vertexLayout = reflected_vertex_layout(kCubeVSKey, 0, cube_struct_decl());
 
   res::ShaderModule vs;
@@ -722,9 +814,9 @@ res::PipelineDesc cube_pipeline_desc(res::u32 samples, bool with_depth) {
 res::PipelineDesc model_pipeline_desc(res::u32 samples, bool with_depth) {
   res::PipelineDesc desc = cube_pipeline_desc(samples, with_depth);
 
-  // 顶点布局同样由反射决定，并且**用的是另一个入口**（l3SceneVS）：模型网格是
-  // 48B 的 primitives::Vertex，与 cube 那份 36B 草稿是两种格式，各自与自己的
-  // shader 对账。谁被改坏了就报谁，不会互相掩护。
+  // 顶点布局同样由反射决定，并且**用的是另一个入口**（l3SceneVS）：模型管线
+  // 与立方体管线现在吃同一份 48B 数据（cubeVS 经 t1 补齐 uv 后与 MeshVert 同形），
+  // 但着色器入口不同，反射契约也可能不同 —— 各自独立校验，谁被改坏了就报谁。
   //
   // 【不再过滤 binding（t31）】这里曾经传 single_binding_only=true，理由是
   // "模型的绘制路径只绑 binding 0，实例流是 PBR 的职责"。那个理由在
@@ -734,7 +826,6 @@ res::PipelineDesc model_pipeline_desc(res::u32 samples, bool with_depth) {
   // 所以现在 binding 0 与 binding 1 都留在布局里，record_into 的 model 分支
   // 也必须真绑两块（见那里的 model_instance_buffer_）。
   desc.vertexLayout = reflected_vertex_layout(kL3SceneVSKey, 0, vertex_struct_decl());
-
   // ---- 字节码必须跟着布局一起换 ----
   //
   // 【t31 修的缺陷：VUID-VkGraphicsPipelineCreateInfo-Input-07904】
@@ -906,6 +997,10 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
   // 必须合并 VS 与 FS：descriptor set layout 是管线级的，两阶段共用同一份。
   // 只取 FS 的话，VS 的 pbrSceneVSpc（binding 0）就不在 layout 里 —— 绑不上，
   // 或绑到了 FS 的 irradiance 立方体槽位上（静默错值）。
+  //
+  // t1 合并时这里一度回到"只取 pbr::pbrSceneFS/fragment 一张表"的老写法。
+  // 那是**退步**：少合并 VS 会让 binding 0 掉出 layout，正是上面那条 07991 的
+  // 温床。故保留主检出的管线级合并。
   desc.descriptorSlots = reflected_pipeline_slots({kPbrSceneVSKey, kPbrSceneFSKey});
 
   // 逐项与"渲染器实际会去绑的槽位"对账。这张期望表是**下游约定**

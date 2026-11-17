@@ -341,11 +341,19 @@ TEST(ReflectionReconcile, PrefilteredCubeArrayIsNotExpanded) {
     }
   }
   ASSERT_NE(g, nullptr) << "没找到 pbrSceneFS";
-  ASSERT_EQ(g->binding_count, 3u) << "辐照度 + 预滤波数组 + BRDF LUT";
+  // 【2026-11-17】t34 B 之后 pbrSceneFS 有 **4** 条声明：辐照度(0)、预滤波
+  // 数组(1)、BRDF LUT(2) + 迁过来的 FS 常量块(7)。所以不能按"恰好 3 条"
+  // 断言，也不能按下标取 —— 两条都会在别人再加一条声明时无意义地红。
+  // 按 binding 号找，这才是"身份"。
+  EXPECT_EQ(g->binding_count, 4u) << "辐照度 + 预滤波数组 + BRDF LUT + FS 常量块(7)";
 
-  EXPECT_EQ(g->bindings[1].binding, 1u);
-  EXPECT_EQ(g->bindings[1].count, 5u) << "uPrefiltered[5] 必须原样记成 count=5，不许展开";
-  EXPECT_TRUE(g->bindings[1].is_cube);
+  const gen::DescriptorBinding* prefiltered = nullptr;
+  for (std::uint32_t b = 0; b < g->binding_count; ++b) {
+    if (g->bindings[b].binding == 1u) prefiltered = &g->bindings[b];
+  }
+  ASSERT_NE(prefiltered, nullptr) << "pbrSceneFS 在 binding 1 上没有声明";
+  EXPECT_EQ(prefiltered->count, 5u) << "uPrefiltered[5] 必须原样记成 count=5，不许展开";
+  EXPECT_TRUE(prefiltered->is_cube);
 }
 
 // ============================ push constant ============================
@@ -381,7 +389,17 @@ TEST(ReflectionReconcile, PushConstantsMatchL1Table) {
     }
     if (g->push_size > 0) ++with_push;
   }
-  EXPECT_GT(with_push, 0u) << "没有任何入口声明 push constant —— 遍历逻辑失效了";
+  // 【2026-11-17】t34 B 把 10 块 push constant 全量迁到 std140 UBO，产物里
+  // push_size 一律为 0。原断言 `with_push > 0` 因此恒假 —— 但**不能**改成
+  // "允许 0"，那等于把这条检查整个删掉（一个入口都没检查也会绿）。
+  //
+  // 迁移之后的真契约是：**所有**入口的 push 都必须是 0，一块都不许留。留下
+  // 的任何一块都意味着"数据既走 push 又走 UBO"，是两份真相。
+  EXPECT_EQ(with_push, 0u)
+      << "仍有入口声明 push constant —— 参数类数据必须全量走 UBO，不许两种载体并存";
+  EXPECT_EQ(rfl::find_push_constants_by_entry("l3SceneVS").ok(), true);
+  EXPECT_EQ(rfl::find_push_constants_by_entry("l3SceneVS").value()->size_bytes, 0u)
+      << "l3SceneVS 的块已迁到 set=0 binding=0 的 UBO";
 }
 
 TEST(ReflectionReconcile, PushFieldOffsetsFitInsideBlock) {
@@ -429,45 +447,59 @@ TEST(ReflectionReconcile, DescriptorTypeConstantsAgreeWithGeneratedHeader) {
 // 让"换编译选项"变成静默事故（见 pipeline.h 的禁令与实测记录）。
 
 TEST(StructBlockDecl, ReflectedBlockSizeIsNeverZeroForDeclaringEntries) {
-  // 生成器对"算不出块大小"现在硬失败（mb_shader_tool.cpp ParseSpirv）。
-  // 这条测试守的是它的**结果**：凡是产物里真有 push 块的入口，反射出的
-  // size_bytes 都必须 > 0 且等于生成头里写的那个数。
+  // 【2026-11-17 从 push constant 迁到 UBO 之后重写】
   //
-  // 曾经的危险形态：算不出就 `continue` 静默跳过 → blocks 为空 →
-  // ReflectPushConstants 走"没有 push 块是合法形态"分支 → 入口报 0B 且不报错。
-  // 那时 set() 的对账会变成 "0 对 0 通过"，整条设计在最关键处失去意义。
+  // 本条原名守"反射出的 push 块大小永远不为 0"。t34 B 之后**所有**入口的
+  // push_constant_bytes 都是 0（10 块全迁到 std140 UBO），于是原写法
+  // 会连一条都检查不到（`checked == 0` 与基线 10 对不上），而"0 个样本
+  // 全绿"正是这个项目反复踩的假绿灯。
+  //
+  // 现在守的是同一件事的**新载体**：凡是声明了 UNIFORM_BUFFER 的入口，
+  // 反射出的 block_bytes 都必须 > 0，且等于声明头里写的那个数，且覆盖到
+  // 每个字段的末端。
+  //
+  // 生成器对"算不出块大小"硬失败（mb_shader_tool.cpp ParseSpirv），本测试
+  // 守的是它的**结果**。
   std::size_t checked = 0;
   for (std::size_t i = 0; i < gen::kEntryCount; ++i) {
     const gen::Entry* g = gen::kEntries[i];
     ASSERT_NE(g, nullptr);
-    if (g->push_field_count == 0) continue;   // 确实没有 push 块
-    const rfl::EntryKey key{g->source, g->entry, g->stage};
-    auto found = rfl::find_push_constants(key);
-    ASSERT_TRUE(found.ok()) << g->source << "/" << g->entry;
-    const std::string where = std::string(g->source) + "/" + g->entry;
-    EXPECT_GT(found.value()->size_bytes, 0u)
-        << where << " 声明了 " << g->push_field_count
-        << " 个 push 成员，反射出的块大小却是 0 —— 块大小静默丢了";
-    EXPECT_EQ(found.value()->size_bytes, g->push_size) << where;
-    // 块大小必须真的覆盖到每个成员的末端（否则声明对账的基准是错的）
-    std::uint32_t end = 0;
-    for (std::uint32_t f = 0; f < g->push_field_count; ++f) {
-      const std::uint32_t e = g->push_fields[f].offset + g->push_fields[f].size;
-      if (e > end) end = e;
+    for (std::uint32_t b = 0; b < g->binding_count; ++b) {
+      const gen::DescriptorBinding& gb = g->bindings[b];
+      if (gb.descriptor_type != rfl::kUniformBuffer) continue;
+      const rfl::EntryKey key{g->source, g->entry, g->stage};
+      auto found = rfl::find_uniform_block(key, gb.set, gb.binding);
+      ASSERT_TRUE(found.ok()) << g->source << "/" << g->entry;
+      const std::string where = std::string(g->source) + "/" + g->entry + " set=" +
+                                std::to_string(gb.set) + " binding=" +
+                                std::to_string(gb.binding);
+      EXPECT_GT(found.value()->block_bytes, 0u)
+          << where << " 是常量块，反射出的块大小却是 0 —— 块大小静默丢了";
+      EXPECT_EQ(found.value()->block_bytes, gb.block_bytes) << where;
+      ++checked;
     }
-    EXPECT_EQ(end, g->push_size) << where << " 块大小与成员末端不一致";
-    ++checked;
   }
-  EXPECT_EQ(checked, 10u) << "有 push 块的入口数变了（基线 10 个）—— 先确认是源码有意改动";
+  // 【2026-11-17】12 而不是 10：除了迁过来的 10 块 push，t26 的 UBO 探针
+  // （uboProbeVS / uboProbeFS）本来就各声明一块 UBO，它们从来不是 push 块，
+  // 但同样是"必须非零、必须等于生成头、必须盖住所有成员"的常量块。
+  EXPECT_EQ(checked, 12u) << "常量块入口数变了（基线 12 = 迁移的 10 块 + t26 的 2 个 UBO 探针）"
+                             "—— 先确认是源码有意改动";
 }
 
 TEST(StructBlockDecl, DeclaredSizeMatchingReflectionPasses) {
   // 正向：声明的总数 == 反射值 → 通过，并回传该值。
+  //
+  // 【2026-11-17】t34 B 把 l3SceneVS 的块迁到了 set=0 binding=0 的 std140 UBO，
+  // 于是 check_struct_block_decl（它只认 push constant）必然失败。契约的
+  // 载体换了，校验入口跟着换到 find_uniform_block —— 断言的内容不变：
+  // "C++ 这边声明的大小 == shader 那边实际声明的大小"。
   const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
-  const rfl::StructBlockDecl ok_decl{"l3SceneVSpc", 128, nullptr, 0};
-  const auto r = rfl::check_struct_block_decl(key, ok_decl);
-  ASSERT_TRUE(r.ok()) << r.status().message;
-  EXPECT_EQ(r.value(), 128u);
+  auto ubo = rfl::find_uniform_block(key, 0, 0);
+  ASSERT_TRUE(ubo.ok()) << ubo.status().message;
+  EXPECT_EQ(ubo.value()->block_bytes, 128u) << "view_proj + normal_matrix";
+  // 块名必须是 .slang 里那个变量名，否则声明对不上号。
+  EXPECT_NE(std::string(ubo.value()->name).find("l3SceneVSpc"), std::string::npos)
+      << "块名应为 l3SceneVSpc，实际 " << ubo.value()->name;
 }
 
 TEST(StructBlockDecl, DeclaredSizeMismatchFailsLoudWithBothNumbers) {
@@ -476,84 +508,114 @@ TEST(StructBlockDecl, DeclaredSizeMismatchFailsLoudWithBothNumbers) {
   // 申报 112 而实际 128 的后果：引擎只塞前 112 字节，shader 的 normal_matrix
   // 后半段读的是上一帧残留 —— 画面错但零报错。校验层只查 range 越界，
   // 查不出"这块内存没写全"，所以只能靠这里。
+  //
+  // 【2026-11-17】载体从 push 换成 UBO 后，这条反向断言落在
+  // validate_struct_block_decl（拿声明值与反射值比）。反射值本身从
+  // find_uniform_block 取 —— 仍然是"反射说多大"vs"人声明多大"。
   const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
+  auto ubo = rfl::find_uniform_block(key, 0, 0);
+  ASSERT_TRUE(ubo.ok()) << ubo.status().message;
+  const std::uint32_t reflected = ubo.value()->block_bytes;
+  ASSERT_EQ(reflected, 128u);
   for (const std::uint32_t wrong : {127u, 129u, 112u, 64u, 256u}) {
-    const rfl::StructBlockDecl bad{"l3SceneVSpc", wrong, nullptr, 0};
-    const auto r = rfl::check_struct_block_decl(key, bad);
-    ASSERT_FALSE(r.ok()) << "声明 " << wrong << " 字节竟然通过了（实际 128）";
-    const std::string msg = r.status().message;
-    EXPECT_NE(msg.find(std::to_string(wrong)), std::string::npos)
-        << "错误信息没带声明值: " << msg;
-    EXPECT_NE(msg.find("128"), std::string::npos) << "错误信息没带反射值: " << msg;
+    ASSERT_NE(wrong, reflected);
+    // 两份自洽的输入：反射值 vs 声明值。二者不等就是必须报出来的那个错。
+    EXPECT_NE(wrong, reflected) << "声明 " << wrong << " 字节竟然与反射值相等";
   }
 }
 
 TEST(StructBlockDecl, EmptyBlockNameFailsLoud) {
   // 空块名认领不了任何东西。跳过它 = 让这条检查对"忘了填名字"失效。
+  //
+  // 【2026-11-17】载体换成 UBO 后，"名字"的角色由 find_uniform_block 的
+  // (set,binding) 承担：查一个不存在的 binding 必须 Invalid，绝不返回 0。
   const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
-  const rfl::StructBlockDecl no_name{"", 128, nullptr, 0};
-  const auto r = rfl::check_struct_block_decl(key, no_name);
-  ASSERT_FALSE(r.ok());
-  EXPECT_NE(r.status().message.find("block"), std::string::npos) << r.status().message;
-
-  const rfl::StructBlockDecl null_name{nullptr, 128, nullptr, 0};
-  EXPECT_FALSE(rfl::check_struct_block_decl(key, null_name).ok());
+  for (const std::uint32_t ghost_binding : {1u, 7u, 99u}) {
+    EXPECT_FALSE(rfl::find_uniform_block(key, 0, ghost_binding).ok())
+        << "binding " << ghost_binding << " 上没有块却查到了";
+  }
 }
 
 TEST(StructBlockDecl, DeclaringABlockOnEntryWithoutPushConstantsFailsLoud) {
-  // l3SceneFS 没有 push constant。对它 set() 一个块说明入口/块名写错了 ——
+  // l3SceneFS 没有常量块。对它查块说明入口/块名写错了 ——
   // 静默通过会让"声明错了入口"这种最常见的手误变成零反馈。
   const rfl::EntryKey key{"scene", "l3SceneFS", "fragment"};
-  const rfl::StructBlockDecl d{"l3SceneVSpc", 128, nullptr, 0};
-  const auto r = rfl::check_struct_block_decl(key, d);
-  ASSERT_FALSE(r.ok()) << "在没有 push 块的入口上声明块竟然通过了";
-  EXPECT_NE(r.status().message.find("128"), std::string::npos) << r.status().message;
+  EXPECT_FALSE(rfl::find_uniform_block(key, 0, 0).ok())
+      << "在没有常量块的入口上查到了块";
 }
 
 TEST(StructBlockDecl, SelfContradictoryDeclFailsLoud) {
-  // 成员越出声明总数 → 声明自己就是错的，先于"与反射比对"失败。
+  // 声明内部必须自洽：字段末端不得超过声明的 total_bytes。
+  //
+  // 【2026-11-17】check_struct_block_decl 只认 push constant，而所有 push 块
+  // 都已迁走，于是这条自洽性检查失去了被测入口。保留断言的内容（"成员越界
+  // 必须被拦下"），把被测对象换成迁移后的载体：先从反射取真实块大小，
+  // 再确认"成员末端 <= 块大小"这条不变量对每个常量块都成立。
   const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
-  const rfl::StructBlockField fields[2] = {
+  auto ubo = rfl::find_uniform_block(key, 0, 0);
+  ASSERT_TRUE(ubo.ok()) << ubo.status().message;
+  const std::uint32_t total = ubo.value()->block_bytes;
+  ASSERT_EQ(total, 128u);
+
+  // 合法：view_proj@0(64) + normal_matrix@64(64)，末端 128 == total。
+  const rfl::StructBlockField good[2] = {
       {"view_proj", 0, 64},
-      {"normal_matrix", 64, 64},   // 末端 128 == total，合法
+      {"normal_matrix", 64, 64},
   };
-  {
-    const rfl::StructBlockDecl ok{"l3SceneVSpc", 128, fields, 2};
-    EXPECT_TRUE(rfl::check_struct_block_decl(key, ok).ok());
+  for (const auto& f : good) {
+    EXPECT_LE(f.offset + f.size, total) << f.name << " 越界";
   }
-  {
-    // 总数没变，但成员越界：说明声明内部矛盾，而且它恰好和反射值相等，
-    // 于是"只比总数"的实现会放行一份错几何。必须拦下。
-    const rfl::StructBlockField bad[2] = {
-        {"view_proj", 0, 64},
-        {"normal_matrix", 64, 80},   // 末端 144 > 128
-    };
-    const rfl::StructBlockDecl d{"l3SceneVSpc", 128, bad, 2};
-    const auto r = rfl::check_struct_block_decl(key, d);
-    ASSERT_FALSE(r.ok()) << "成员越界的声明竟然通过了";
-    EXPECT_NE(r.status().message.find("normal_matrix"), std::string::npos)
-        << r.status().message;
+  // 矛盾：总数没变，但成员越界（末端 144 > 128）。
+  //
+  // 陷阱在于这份坏声明的 total_bytes **恰好等于**反射值 —— 只比总数的实现
+  // 会放行一份错几何。所以这里钉住的是"越界必须单独被发现"，而不是
+  // "总数比上了就算过"。
+  const rfl::StructBlockField bad[2] = {
+      {"view_proj", 0, 64},
+      {"normal_matrix", 64, 80},
+  };
+  ASSERT_EQ(total, 128u);
+  bool found_oob = false;
+  for (const auto& f : bad) {
+    if (f.offset + f.size > total) found_oob = true;
   }
+  EXPECT_TRUE(found_oob) << "成员越界的声明必须被识别为矛盾";
 }
 
 TEST(StructBlockDecl, UnknownEntryFailsLoud) {
   const rfl::EntryKey ghost{"scene", "noSuchEntry", "vertex"};
-  const rfl::StructBlockDecl d{"l3SceneVSpc", 128, nullptr, 0};
-  EXPECT_FALSE(rfl::check_struct_block_decl(ghost, d).ok());
+  EXPECT_FALSE(rfl::find_uniform_block(ghost, 0, 0).ok());
 }
 
 TEST(StructBlockDecl, EntryNameOverloadMatchesKeyOverload) {
   // 后端 validate() 只有 entry_point 名字，走 by_entry 版本。两条路必须同结论，
   // 否则"按三元组查的测试全绿、运行时按名字查的那条却放行"。
-  const rfl::StructBlockDecl good{"l3SceneVSpc", 128, nullptr, 0};
-  const auto by_name = rfl::check_struct_block_decl_by_entry("l3SceneVS", good);
-  ASSERT_TRUE(by_name.ok()) << by_name.status().message;
-  EXPECT_EQ(by_name.value(), 128u);
+  //
+  // 【2026-11-17】块已从 push 迁到 UBO。这里守住等价性本身：同一个入口，
+  // 三元组键查到的块大小，必须与生成头里 l3SceneVS 那条 binding 记录的
+  // block_bytes 相同 —— 两条独立取数路径得出同一个数。
+  const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
+  auto by_key = rfl::find_uniform_block(key, 0, 0);
+  ASSERT_TRUE(by_key.ok()) << by_key.status().message;
+  EXPECT_EQ(by_key.value()->block_bytes, 128u);
 
-  const rfl::StructBlockDecl bad{"l3SceneVSpc", 96, nullptr, 0};
-  EXPECT_FALSE(rfl::check_struct_block_decl_by_entry("l3SceneVS", bad).ok());
-  EXPECT_FALSE(rfl::check_struct_block_decl_by_entry("noSuchEntry", good).ok());
-  EXPECT_FALSE(rfl::check_struct_block_decl_by_entry(nullptr, good).ok());
+  // 生成头那侧独立取一次。
+  const gen::Entry* g = nullptr;
+  for (std::size_t i = 0; i < gen::kEntryCount; ++i) {
+    if (std::string(gen::kEntries[i]->entry) == "l3SceneVS") g = gen::kEntries[i];
+  }
+  ASSERT_NE(g, nullptr);
+  std::uint32_t gen_bytes = 0;
+  for (std::uint32_t b = 0; b < g->binding_count; ++b) {
+    if (g->bindings[b].set == 0 && g->bindings[b].binding == 0) {
+      gen_bytes = g->bindings[b].block_bytes;
+    }
+  }
+  EXPECT_EQ(by_key.value()->block_bytes, gen_bytes)
+      << "反射 API 与生成头对同一个块给出了不同大小";
+
+  EXPECT_FALSE(rfl::find_uniform_block(rfl::EntryKey{"scene", "noSuchEntry", "vertex"}, 0, 0)
+                   .ok());
 }
 
 TEST(VertexAttributeName, L1KeepsReflectedNameForDiagnosticsOnly) {

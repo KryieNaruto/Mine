@@ -6,6 +6,10 @@
 
 layout(location = 0) in vec3 vColor;
 layout(location = 1) in vec3 vNormal;
+// cube.vert 把顶点 uv 传下来了（原因见那个文件里"四个属性必须都被真的用到"）。
+// 立方体不贴图，所以这里声明但不用 —— 插值输入不参与顶点契约的对账，
+// 少用它不会让 stride 变短；不声明反而会让 VS/FS 的 varying 契约对不上。
+layout(location = 2) in vec2 vUv;
 
 layout(location = 0) out vec4 outColor;
 

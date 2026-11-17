@@ -558,7 +558,11 @@ TEST(VertexLayoutGate, ManualAttributePushesDoNotGrow) {
   //   48 字节步长解析内置立方体的 36 字节顶点 —— 从第 2 个顶点起每个字段都错位，
   //   每个三角形三个角各飞一处，画面是"炸开的尖刺"，而校验层全程静默。
   //   反射驱动之后，两端都从同一份声明推导，错位在**建管线时**就变成 fatal。
-  constexpr std::size_t kFrozenBaseline = 18;  // 排除本文件后的实测值
+  // 【2026-11-17】18 → 19。cube_demo 的立方体顶点从 3 属性（pos/nrm/col，36B）
+  // 统一到 primitives::Vertex 的 4 属性（pos/nrm/color RGBA8/uv，48B），
+  // 于是 cube_pipeline_desc 里多 push 了一条 uv 属性。这是**有意**的增加：
+  // 少写 uv 会让管线布局与 cubeVS 的 4 属性流对不上（fail-loud）。
+  constexpr std::size_t kFrozenBaseline = 19;  // 排除本文件后的实测值
 
 #if defined(_WIN32)
   // 仓库根：从 __FILE__ 往上退到含 MagicBlocks 的那一级。

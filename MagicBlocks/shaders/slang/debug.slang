@@ -21,13 +21,15 @@ float3x3 MBMat3From(float4x4 m) {
 struct cubeVSMBVertexInput {
     [[vk::location(0)]] float3 inPosition;
     [[vk::location(1)]] float3 inNormal;
-    [[vk::location(2)]] float3 inColor;
+    [[vk::location(2)]] float4 inColor;
+    [[vk::location(3)]] float2 inUv;
 };
 
 struct cubeVSMBVertexOutput {
     float4 position : SV_Position;
     [[vk::location(0)]] float3 vColor;
     [[vk::location(1)]] float3 vNormal;
+    [[vk::location(2)]] float2 vUv;
 };
 
 struct cubeVSPush {
@@ -43,13 +45,15 @@ cubeVSMBVertexOutput cubeVS(cubeVSMBVertexInput v) {
     float4 world_pos = mul(float4(v.inPosition, 1.0), cubeVSpc.world);
     output.position = mul(world_pos, cubeVSpc.view_proj);
     output.vNormal = mul(v.inNormal, MBMat3From(cubeVSpc.world));
-    output.vColor = v.inColor;
+    output.vColor = v.inColor.rgb;
+    output.vUv = v.inUv;
     return output;
 }
 
 struct cubeFSMBFragmentInput {
     [[vk::location(0)]] float3 vColor;
     [[vk::location(1)]] float3 vNormal;
+    [[vk::location(2)]] float2 vUv;
 };
 
 struct cubeFSMBFragmentOutput {

@@ -389,18 +389,53 @@ TEST(ShaderReflection, InstanceStreamValidatorRejectsWrongOffsets) {
 }
 
 TEST(ShaderReflection, CubeVertexLayoutIsDifferentFromMeshVertex) {
-  // 内置立方体是 36 字节、color 为 float3；网格顶点是 48 字节、color 为 ubyte4。
-  // 两者绝不能共用一条管线 —— 这就是当初"几何炸成尖刺"的根因。
+  // ★ 历史（这条用例被反转了，理由必须留在这里）：
+  //
+  //   旧断言：cube 是 36 字节、color 为 float3，与 48 字节的网格顶点**必须不同**。
+  //   那条断言描述的是"两种顶点格式并存"的事实，并把它当成了不变量。而并存本身
+  //   就是当初"几何炸成尖刺"的根因 —— 两条流谁绑到谁上面没人拦得住，错位后
+  //   Vulkan 一句话都不报。
+  //
+  //   现在 cubeVS 的顶点输入就是同一个 CPU 结构体 primitives::Vertex（shaders/
+  //   cube.vert 已改成 4 个输入：position/normal/color(RGBA8)/uv），所以这里应当
+  //   **完全一致**。这条用例改成断言"一致"，并用 offsetof/sizeof 当真值 ——
+  //   手抄 48/16/32/36 就是第二份真值，会随结构体一起漂。
   auto cube = rfl::find_vertex_input(key_of("cube.vert"));
   ASSERT_TRUE(cube.ok()) << msg(cube);
   const auto& cs = cube.value()->streams[0];
-  EXPECT_EQ(cs.stride, 36u);
-  EXPECT_NE(cs.stride, sizeof(prim::Vertex)) << "36 与 48 必须被区分开，不能当成同一个布局";
+  EXPECT_EQ(cs.stride, sizeof(prim::Vertex))
+      << "cubeVS 的顶点流必须与 primitives::Vertex 同一步长（只有一种顶点格式）";
 
-  ASSERT_EQ(cs.param_count, 3u);
-  EXPECT_EQ(cs.params[2].vk_format, rfl::kFormatR32G32B32_SFLOAT)
-      << "立方体的 color 是 vec3 float，不是 ubyte4";
-  EXPECT_EQ(cs.params[2].size_bytes, 12u);
+  ASSERT_EQ(cs.param_count, 4u);
+  EXPECT_EQ(cs.params[0].vk_format, rfl::kFormatR32G32B32_SFLOAT);
+  EXPECT_EQ(cs.params[1].vk_format, rfl::kFormatR32G32B32_SFLOAT);
+  EXPECT_EQ(cs.params[2].vk_format, rfl::kFormatR8G8B8A8_UNORM)
+      << "立方体的 color 是归一化 RGBA8（ubyte4norm），与网格顶点同口径";
+  EXPECT_EQ(cs.params[2].size_bytes, 4u);
+  EXPECT_EQ(cs.params[3].vk_format, rfl::kFormatR32G32_SFLOAT);
+  EXPECT_EQ(cs.params[3].size_bytes, 8u);
+}
+
+TEST(ShaderReflection, VertexStrideIncludesCpuStructPadding) {
+  // ★ 回归守卫：stride 必须含**填充**，不能是"各属性存储宽度之和"。
+  //
+  //   真实事故路径：primitives::Vertex 的 sizeof 是 48（三段 16B 对齐块，每段
+  //   带 4 字节洞），而 12+12+4+8 = 36。如果工具只累加宽度，生成的 stride 就是
+  //   36；GPU 按 36 跨顶点跳，从第二个顶点起每个字段都读在错位的字节上，而
+  //   Vulkan 只按 stride 算偏移、不校验语义 —— 一条消息都没有，画面却全错。
+  //
+  //   断言方式刻意选"和 offsetof 比"，不写 48/16/32/36 字面量：字面量是第二份
+  //   真值，结构体一改它不会跟着改，于是校验照样通过而画面开始炸。
+  auto cube = rfl::find_vertex_input(key_of("cube.vert"));
+  ASSERT_TRUE(cube.ok()) << msg(cube);
+  const auto& cs = cube.value()->streams[0];
+  EXPECT_EQ(cs.stride, sizeof(prim::Vertex));
+  EXPECT_EQ(cs.params[0].offset_in_vertex,
+            static_cast<rfl::u32>(offsetof(prim::Vertex, position)));
+  EXPECT_EQ(cs.params[1].offset_in_vertex, static_cast<rfl::u32>(offsetof(prim::Vertex, normal)));
+  EXPECT_EQ(cs.params[2].offset_in_vertex, static_cast<rfl::u32>(offsetof(prim::Vertex, color)));
+  EXPECT_EQ(cs.params[3].offset_in_vertex, static_cast<rfl::u32>(offsetof(prim::Vertex, uv)));
+  EXPECT_GT(cs.stride, 36u) << "36 就是'漏掉填充'的那个错误值";
 }
 
 TEST(ShaderReflection, VertexLocationsAreUniqueAcrossStreams) {

@@ -62,10 +62,21 @@ constexpr std::uint32_t kCubeUboBinding = 0;
 // 光照才会出现"六个面明暗不同"的立体感。
 
 struct Vertex {
-  float px, py, pz;  // location 0: Float3 position
-  float nx, ny, nz;  // location 1: Float3 normal
-  float r, g, b;     // location 2: Float3 color
+  // 与 shaders/cube.vert（4 个输入）和 primitives::Vertex 逐字节对应，共 48 字节：
+  //   location 0 : vec3 位置            offset 0
+  //   location 1 : vec3 法线            offset 16
+  //   location 2 : 归一化 RGBA8 颜色    offset 32
+  //   location 3 : vec2 纹理坐标        offset 36
+  // 填充洞与 primitives::Vertex 同形（各属性 16B 对齐），不要为了"紧凑"删掉它们。
+  float position[3];
+  float _pad0;
+  float normal[3];
+  float _pad1;
+  std::uint8_t color[4];
+  float uv[2];
+  float _pad2;
 };
+static_assert(sizeof(Vertex) == 48, "cube 顶点流必须是 48 字节，与 cube.vert 的 4 属性一致");
 
 struct FaceDef {
   float normal[3];
@@ -107,15 +118,23 @@ std::vector<Vertex> build_cube_vertices() {
   for (const FaceDef& f : kFaces) {
     for (int c = 0; c < 4; ++c) {
       Vertex vert{};
-      vert.px = f.corners[c][0];
-      vert.py = f.corners[c][1];
-      vert.pz = f.corners[c][2];
-      vert.nx = f.normal[0];
-      vert.ny = f.normal[1];
-      vert.nz = f.normal[2];
-      vert.r = f.color[0];
-      vert.g = f.color[1];
-      vert.b = f.color[2];
+      vert.position[0] = f.corners[c][0];
+      vert.position[1] = f.corners[c][1];
+      vert.position[2] = f.corners[c][2];
+      vert.normal[0] = f.normal[0];
+      vert.normal[1] = f.normal[1];
+      vert.normal[2] = f.normal[2];
+      // 颜色：face 定义是 0..1 float，顶点格式存储为归一化 RGBA8。
+      const auto to_u8 = [](float x) {
+        const float cl = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+        return static_cast<std::uint8_t>(cl * 255.0f + 0.5f);
+      };
+      vert.color[0] = to_u8(f.color[0]);
+      vert.color[1] = to_u8(f.color[1]);
+      vert.color[2] = to_u8(f.color[2]);
+      vert.color[3] = 255;
+      vert.uv[0] = (c == 1 || c == 2) ? 1.0f : 0.0f;
+      vert.uv[1] = (c >= 2) ? 1.0f : 0.0f;
       v.push_back(vert);
     }
   }
@@ -220,26 +239,36 @@ res::PipelineDesc cube_pipeline_desc() {
   pos.location = 0;
   pos.binding = 0;
   pos.format = res::VertexFormat::Float3;
-  pos.offset = offsetof(Vertex, px);
+  pos.offset = offsetof(Vertex, position);
 
-  // location 1:法线。0..2 是 cubeVS 顶点流的反射产物（L1 只要求 location
+  // location 1:法线。0..3 是 cubeVS 顶点流的反射产物（L1 只要求 location
   // 不重复，不要求连续）。
   res::VertexAttribute nrm{};
   nrm.location = 1;
   nrm.binding = 0;
   nrm.format = res::VertexFormat::Float3;
-  nrm.offset = offsetof(Vertex, nx);
+  nrm.offset = offsetof(Vertex, normal);
 
+  // location 2:颜色。CPU 侧是 4 字节归一化 RGBA8，shader 里声明 float4。
   res::VertexAttribute col{};
-  col.location = 2;  // 与 L3 shader_library.h 的约定一致
+  col.location = 2;
   col.binding = 0;
-  col.format = res::VertexFormat::Float3;
-  col.offset = offsetof(Vertex, r);
+  col.format = res::VertexFormat::UByte4Norm;
+  col.offset = offsetof(Vertex, color);
+
+  // location 3:纹理坐标。立方体不贴图，但 must-be-used 规则要求这条流真的
+  // 存在（见 cube.vert 的注释），所以它必须在布局里。
+  res::VertexAttribute uv{};
+  uv.location = 3;
+  uv.binding = 0;
+  uv.format = res::VertexFormat::Float2;
+  uv.offset = offsetof(Vertex, uv);
 
   desc.vertexLayout.bindings.push_back(binding);
   desc.vertexLayout.attributes.push_back(pos);
   desc.vertexLayout.attributes.push_back(nrm);
   desc.vertexLayout.attributes.push_back(col);
+  desc.vertexLayout.attributes.push_back(uv);
 
   res::ShaderModule vs;
   vs.stage = res::ShaderStage::Vertex;

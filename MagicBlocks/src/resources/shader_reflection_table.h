@@ -10,7 +10,7 @@
 // 但那份头是"产物视角"的字段（`VertexAttribute{name,location,vk_format,offset,
 // size}`、`Entry{source,symbol,entry,stage,streams,...}`），而 L1 消费侧认的是
 // `magicblocks::resources::reflect` 的公开值类型。适配在 shader_reflection.cpp
-// 里一次性做完，本文件只声明两个入口和一个语义键表。
+// 里一次性做完，本文件只声明适配入口 —— **不含任何手写数据**。
 //
 // ============================ 为什么删掉了手写表 ============================
 //
@@ -43,39 +43,18 @@ namespace detail {
 
 // ---------------------------------------------------------------- cpu_struct 语义键
 //
-// 生成头给不出这个：slang 只看得到 shader 里声明了什么类型，看不到"这份数据在
-// CPU 侧是哪个 struct"。而 L1 要拿它做逐字节对账（validate_vertex_layout），
-// 所以必须由人登记。
+// ★ 2026-11-14：这张手写表**已经删掉了**。
 //
-// ★ 键是 (binding, stride)：同一个 binding 号在不同流形里指向不同结构体，
-//   stride 是区分它们最直接的量（48B 的 Vertex 与 36B 的 cube Vertex 不是同一个
-//   类型；24B overlay 与 32B stroke 也各自不同）。
+//   它曾经是"(binding, stride) → 结构体名"的登记表 —— 只写名字不写数值，看起来
+//   无害，但它的键是 stride，而 stride 正是"宽度算错了"时第一个变的量：宽度一错，
+//   stride 就查不到，适配层于是 abort。也就是说"用来描述宽度的表的索引"依赖于
+//   宽度本身，这是一条自指的环。
 //
-// ★ 这份表是**唯一**允许手写的地方，且只写"名字"，不写任何数值。
-//   数值一律来自生成头。登记漏了不会静默 —— 适配层遇到未登记的 (binding,stride)
-//   直接失败。
-struct CpuStructBinding {
-  std::uint32_t binding;
-  std::uint32_t stride;
-  const char* name;
-};
-
-inline constexpr CpuStructBinding kCpuStructs[] = {
-    {0, 48, "primitives::Vertex"},
-    {1, 112, "primitives::InstanceAttribs"},
-    {0, 36, "android::scene_renderer::Vertex"},
-    {0, 24, "primitives::OverlayVertex"},
-    {0, 32, "primitives::StrokeVertex"},
-    {0, 28, "sky_cli::DebugVertex"},
-    {0, 8, "pixel_regression::NdcVertex"},
-    // 规则 I 的索引流：CPU 侧没有结构体，数据就是一块 uint32 数组。
-    {0, 16, "uint32_t"},
-    {0, 12, "uint32_t"},
-    {0, 4, "uint32_t"},
-};
-
-// 按 (binding, stride) 找 cpu_struct。找不到返回 nullptr，适配层据此报错。
-const char* CpuStructName(std::uint32_t binding, std::uint32_t stride);
+//   现在 cpu_struct 由**工具**在烘焙时写进生成头：工具手里有 CPU 结构体的字段
+//   形状（mb_shader_tool.cpp 的 kCpuVertexStructs），逐字段对账之后把结构体名
+//   连同真实宽度一起输出。消费侧只是转发，不再有任何一张表要维护。
+//
+//   所以本文件现在**一行手写数据都没有** —— 只声明适配入口。
 
 // ---------------------------------------------------------------- 适配结果
 //

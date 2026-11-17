@@ -811,6 +811,10 @@ add_executable(magicblocks_test
   # 钉住 R1(创建路径零 waitidle)、R2(环数 ∈ {2,3},绝不为 1)、
   # R3(attachments.has_depth 一律 Unsupported)与 I1(payload 不进管线键)。
   tests/magicblocks_l1_shader_program_test.cpp
+  # 2026-11-14：契约数据块验收 —— 逐条枚举生成头里的全部 24 个入口块,
+  # 用"独立真值"(offsetof/sizeof + SPIR-V location 与手算 stride)对账,
+  # 并对校验器做反向用例(喂错表必须报错),防止"只有正向绿"的假绿。
+  tests/magicblocks_l1_contract_datablock_test.cpp
   tests/ui_test.cpp
   tests/magicblocks_l2_test.cpp
   tests/magicblocks_l3_test.cpp

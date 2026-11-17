@@ -26,6 +26,7 @@
 #include "magicblocks/primitives/ibl.h"
 #include "magicblocks/primitives/material.h"
 #include "magicblocks/primitives/material_presets.h"
+#include "magicblocks/primitives/mesh.h"
 #include "magicblocks/primitives/model_catalog.h"
 #include "magicblocks/primitives/sky.h"
 #include "magicblocks/primitives/types.h"
@@ -135,26 +136,32 @@ static_assert(kPbrFsUboBinding < res::kMaxDescriptorSlotsPerSet,
 // 内置立方体的顶点结构：一个面 4 个顶点，6 面共 24 个；每面独立
 // 颜色/法线 → 六面明暗不同。
 //
-// **它就是 cube 管线的顶点流格式**（stride 36），与 kCubeVS 的反射契约逐项对应：
-//   location 0 / float3 / inPosition（offset 0）
-//   location 1 / float3 / inNormal  （offset 12）
-//   location 2 / float3 / inColor   （offset 24，vec3 float）
-// 立方体缓冲按 sizeof(Vertex)=36 分配并上传，由 cube_pipeline_desc 消费。
+// ★ 2026-11-17：**cube 已统一到 primitives::Vertex（48B / 4 属性）**。
 //
-// ⚠️ **它只服务 cube 那条调试管线**（pipeline_ / kCubeVS / kCubeFS）。
-//    模型与 PBR 走的是 primitives::Vertex（48B：pos3+pad / nrm3+pad /
-//    RGBA8 色 + uv2 + pad），两条管线各按自己的 shader 反射对账。
-//    曾经试图把两者统一成 48B 单一格式，但 cubeVS 的 SPIR-V 从头到尾只声明
-//    3 个属性，统一从未成立，反而让立方体建管线时 abort。
-//    若把这份 36B 数据按 48B 步长读，就是从第二个顶点起每个字段错位、
-//    三角形炸成尖刺，而 Vulkan 零报错 —— 所以**不要拿 sizeof(prim::Vertex)
-//    去算这条缓冲的大小**。
-struct Vertex {
-  float px, py, pz;
-  float nx, ny, nz;
-  float r, g, b;
-};
-static_assert(sizeof(Vertex) == 36, "cube 顶点流必须是 36 字节，与 kCubeVS 反射契约一致");
+//   这份结构体现在是 prim::Vertex 的别名，不再是独立的 36B 草稿。原因：
+//   项目只保留**一种**顶点格式，cube 与 model/PBR 吃同一份 48 字节顶点。
+//
+//   【这次为什么要改】
+//   shaders/cube.vert 早已被改成 4 个输入（position/normal/color(RGBA8)/uv），
+//   debug.slang 的 cubeVS 也随之声明 4 属性 —— 也就是说**顶点格式由 shader
+//   决定**这一条从未变过，变的是 shader。旧的 36B 结构体是"shader 还只有 3
+//   属性"那个时代的遗留；shader 改成 4 属性后，36B 数据喂进去必然对不上。
+//
+//   【顺序：shader 与 C++ 必须同时改，不能只改一边】
+//   36B↔48B 的错配是这个项目最难查的一类缺陷：
+//     · 「48B 数据 + 36B 布局」→ 从第二个顶点起每个字段错位，三角形炸成尖刺，
+//       Vulkan 一条 validation 消息都没有（2026-11-14 真实踩过）；
+//     · 「36B 数据 + 48B 布局」→ 同一类错位，只是方向相反。
+//   所以这里与 build_vertices() 的产出、cube.vert 的声明三者必须同一步长，
+//   static_assert 把 C++ 侧钉死，反射对账把 shader 侧钉死。
+//
+//   location 分配（与 prim::Vertex 一致）：
+//     0 = position(float3)  1 = normal(float3)
+//     2 = color(ubyte4norm) 3 = uv(float2)
+using Vertex = prim::Vertex;
+static_assert(sizeof(Vertex) == sizeof(prim::Vertex),
+              "cube 顶点流必须与 primitives::Vertex 同一步长（全项目只有一种顶点格式）");
+static_assert(sizeof(Vertex) == 48, "cube 顶点流应为 48 字节，与 kCubeVS 的 4 属性反射契约一致");
 
 // ---------------------------------------------------------------- 面标签（历史遗留）
 //

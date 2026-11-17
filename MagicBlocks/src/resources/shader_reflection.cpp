@@ -1242,13 +1242,6 @@ Status check_stream_set_consistency(const EntryKey& a, const EntryKey& b, bool s
 
 namespace detail {
 
-const char* CpuStructName(std::uint32_t binding, std::uint32_t stride) {
-  for (const CpuStructBinding& b : kCpuStructs) {
-    if (b.binding == binding && b.stride == stride) return b.name;
-  }
-  return nullptr;
-}
-
 namespace {
 
 // 适配后的存储。**只构建一次**，之后只读。
@@ -1287,7 +1280,7 @@ AdaptedTable& Table() {
 //
 // `no_binding` 一律 false：生成头**只输出真正进流的属性**（工具侧已按
 // VaryingInput category 与流约定过滤）。系统值不进流这件事在工具侧是硬约束
-// （见 mb_shader_tool.cpp 的 CollectVertexAttributes / ApplyStreamContracts），
+// （见 mb_shader_tool.cpp 的 CollectVertexAttributes / ReflectVertexInputShapes），
 // 消费端另有 looks_like_system_value 兜第二道。
 VertexInputParam ToParam(const gen::VertexAttribute& a, u32 binding, bool instanced) {
   VertexInputParam p;
@@ -1348,18 +1341,11 @@ void BuildTable() {
         vs.binding = gs.binding;
         vs.stride = gs.stride;
         vs.instanced = gs.instanced;
-        // cpu_struct 是生成头给不出的语义键，按 (binding,stride) 查手写登记表。
-        // 查不到**不降级成空串** —— 空串会让 validate_vertex_layout 的报错
-        // 变成"反射契约 X → : ..."，看的人根本不知道是哪个结构体。
-        vs.cpu_struct = CpuStructName(gs.binding, gs.stride);
-        if (vs.cpu_struct == nullptr) {
-          std::fprintf(stderr,
-                       "reflect 适配层：入口 %s 的顶点流 binding=%u stride=%u 没有登记 "
-                       "cpu_struct —— 请到 src/resources/shader_reflection_table.h 的 "
-                       "kCpuStructs 补一条（只写结构体名，不要写数值）\n",
-                       e.symbol, gs.binding, gs.stride);
-          std::abort();
-        }
+        // cpu_struct 由工具在烘焙时写进生成头（它手里有 CPU 结构体的字段形状，
+        // 逐字段对账后才输出这个名字）。这里只转发，不再查任何手写表 ——
+        // 旧表以 (binding,stride) 为键，而 stride 正是宽度算错时第一个变的量，
+        // 那条自指的环已经拆掉（见 shader_reflection_table.h 的文件头）。
+        vs.cpu_struct = gs.cpu_struct;
         vs.params = e.params.data() + cursor;
         vs.param_count = gs.attribute_count;
         cursor += gs.attribute_count;

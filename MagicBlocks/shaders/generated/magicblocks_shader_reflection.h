@@ -12,15 +12,26 @@
 //
 // ============================ 读的时候注意 ============================
 //
-// 1) 顶点属性的 offset 是**按 location 升序紧凑累加**出来的（varying input 没有
-//    字节偏移概念），stride = 累加总和。它与某个 C++ 结构体是否一致，必须由
-//    validate_vertex_layout 逐字段对账 —— 不能假设"反射出的 stride 就是 sizeof"。
-// 2) 描述符数组**不展开**：`SamplerCube uPrefiltered[5]` 反射出来就是
+// 1) 顶点属性的 offset 是**按 location 升序累加**出来的（varying input 没有
+//    字节偏移概念），累加用的是**存储宽度 + 该属性后的填充**（见第 2 条），
+//    所以 stride = Σ(size + padding) 就是 CPU 结构体的 sizeof。
+//    填充字节属于顶点的一部分：漏掉它 stride 会偏小（48 → 36），GPU 从第二个
+//    顶点起每个字段都读在错位的字节上，而 Vulkan 不校验语义、一条消息都没有。
+//    它与某个 C++ 结构体是否一致，仍必须由 validate_vertex_layout 逐字段对账 ——
+//    不能假设"反射出的 stride 就是 sizeof"。
+// 2) 属性的 format/宽度是**存储**格式，不是反射类型：`MeshVert.inColor` 声明成
+//    float4，但 shader 上写了 [[vk::format("r8g8b8a8_unorm")]]，产物里的 Format
+//    装饰（SPIR-V 571）说装配器按 4 字节读。头里写的就是产物值。差值在哪条
+//    属性上、来自哪条 [[vk::format]]，都在行尾注释里。工具里不再有任何覆盖表。
+// 2) 属性在几条流里、哪条流逐实例，同样来自产物：流 = 入口的一个 struct 参数
+//    （binding 号 = 参数序号），逐实例 = 源码的 [instance] 修饰符，并且必须
+//    被产物证明（该流真的读了 BuiltIn InstanceIndex = 42），否则构建期报错。
+// 3) 描述符数组**不展开**：`SamplerCube uPrefiltered[5]` 反射出来就是
 //    "binding 1 上有一个 count=5 的数组"。展开成 5 个独立 binding 是消费侧的
 //    裁定（L1 的 DescriptorSlot 没有数组概念），不是反射的事实。
-// 3) 零流 / 零描述符是**合法且有意义**的形态（几何由 SV_VertexID 程序化生成）。
+// 4) 零流 / 零描述符是**合法且有意义**的形态（几何由 SV_VertexID 程序化生成）。
 //    用 nullptr + 0 表达，与"忘了写"区分开。
-// 4) push constant 的 size 是反射出的块大小；成员偏移给出来，是为了让 C++ 侧的
+// 5) push constant 的 size 是反射出的块大小；成员偏移给出来，是为了让 C++ 侧的
 //    static_assert(offsetof(...) == ...) 有据可依。
 //
 // ============================ 编译期自检 ============================
@@ -84,18 +95,20 @@ inline constexpr std::uint32_t kCompute = 0x20u;
 
 struct VertexAttribute {
   const char* name;         // shader 里的字段名（校验失败时直接报给人看）
-  std::uint32_t location;   // 顶点属性 location
-  std::uint32_t vk_format;  // 见 namespace format
-  std::uint32_t offset;     // 在顶点里的字节偏移
-  std::uint32_t size;       // 该属性的字节宽度
+  std::uint32_t location;   // 顶点属性 location（SPIR-V 产物里的真值）
+  std::uint32_t vk_format;  // **存储**格式：来自 CPU 结构体该字段的真实格式（0 = 该属性在 CPU 侧没有字节）
+  std::uint32_t offset;     // 在顶点里的字节偏移（含前面属性之后的填充）
+  std::uint32_t size;       // 该属性的**存储**字节宽度
+  std::uint32_t padding;    // 该属性之后、下一个属性/下一个顶点之前的填充字节数
 };
 
 struct VertexStream {
   std::uint32_t binding;
-  std::uint32_t stride;  // 顶点步长（反射按 location 升序紧凑累加得出）
+  std::uint32_t stride;  // 顶点步长 = Σ(属性 size + padding)，即 CPU 结构体的 sizeof
   bool instanced;        // 逐实例（step rate = instance）
   const VertexAttribute* attributes;
   std::uint32_t attribute_count;
+  const char* cpu_struct;  // 这条流描述的 CPU 结构体名（宽度与填充的事实来源）
 };
 
 struct DescriptorBinding {
@@ -141,26 +154,26 @@ struct Entry {
 // ---------------------------------------------------------------- 逐入口反射数据
 
 // ===== scene（vertex）
-// 顶点流 0：stride = 48 字节
+// 顶点流 0：stride = 48 字节，CPU 侧 primitives::Vertex
 inline constexpr VertexAttribute kL3SceneVSStream0Attributes[] = {
-    {"inPosition", 0, 106, 0, 12},
-    {"inNormal", 1, 106, 16, 12},
-    {"inColor", 2, 37, 32, 4},  // 反射类型 109/16B，按流约定存为 37/4B
-    {"inUv", 3, 103, 36, 8},
+    {"inPosition", 0, 106, 0, 12, 4},
+    {"inNormal", 1, 106, 16, 12, 4},
+    {"inColor", 2, 37, 32, 4, 0},
+    {"inUv", 3, 103, 36, 8, 4},
 };
-// 顶点流 1：stride = 112 字节（逐实例）
+// 顶点流 1：stride = 112 字节（逐实例），CPU 侧 primitives::InstanceAttribs
 inline constexpr VertexAttribute kL3SceneVSStream1Attributes[] = {
-    {"inModel0", 8, 109, 0, 16},
-    {"inModel1", 9, 109, 16, 16},
-    {"inModel2", 10, 109, 32, 16},
-    {"inModel3", 11, 109, 48, 16},
-    {"inBaseColor", 12, 109, 64, 16},
-    {"inMaterial", 13, 109, 80, 16},
-    {"inMaterial2", 14, 109, 96, 16},
+    {"inModel0", 8, 109, 0, 16, 0},
+    {"inModel1", 9, 109, 16, 16, 0},
+    {"inModel2", 10, 109, 32, 16, 0},
+    {"inModel3", 11, 109, 48, 16, 0},
+    {"inBaseColor", 12, 109, 64, 16, 0},
+    {"inMaterial", 13, 109, 80, 16, 0},
+    {"inMaterial2", 14, 109, 96, 16, 0},
 };
 inline constexpr VertexStream kL3SceneVSStreams[] = {
-    {0, 48, false, kL3SceneVSStream0Attributes, 4},
-    {1, 112, true, kL3SceneVSStream1Attributes, 7},
+    {0, 48, false, kL3SceneVSStream0Attributes, 4, "primitives::Vertex"},
+    {1, 112, true, kL3SceneVSStream1Attributes, 7, "primitives::InstanceAttribs"},
 };
 //   set=0 binding=0 l3SceneVSpc UNIFORM_BUFFER count=1 stageFlags=0x11
 inline constexpr DescriptorBinding kL3SceneVSBindings[] = {
@@ -192,26 +205,26 @@ inline constexpr Entry kL3SceneFS{
 };
 
 // ===== scene（vertex）
-// 顶点流 0：stride = 48 字节
+// 顶点流 0：stride = 48 字节，CPU 侧 primitives::Vertex
 inline constexpr VertexAttribute kL3SceneTexturedVSStream0Attributes[] = {
-    {"inPosition", 0, 106, 0, 12},
-    {"inNormal", 1, 106, 16, 12},
-    {"inColor", 2, 37, 32, 4},  // 反射类型 109/16B，按流约定存为 37/4B
-    {"inUv", 3, 103, 36, 8},
+    {"inPosition", 0, 106, 0, 12, 4},
+    {"inNormal", 1, 106, 16, 12, 4},
+    {"inColor", 2, 37, 32, 4, 0},
+    {"inUv", 3, 103, 36, 8, 4},
 };
-// 顶点流 1：stride = 112 字节（逐实例）
+// 顶点流 1：stride = 112 字节（逐实例），CPU 侧 primitives::InstanceAttribs
 inline constexpr VertexAttribute kL3SceneTexturedVSStream1Attributes[] = {
-    {"inModel0", 8, 109, 0, 16},
-    {"inModel1", 9, 109, 16, 16},
-    {"inModel2", 10, 109, 32, 16},
-    {"inModel3", 11, 109, 48, 16},
-    {"inBaseColor", 12, 109, 64, 16},
-    {"inMaterial", 13, 109, 80, 16},
-    {"inMaterial2", 14, 109, 96, 16},
+    {"inModel0", 8, 109, 0, 16, 0},
+    {"inModel1", 9, 109, 16, 16, 0},
+    {"inModel2", 10, 109, 32, 16, 0},
+    {"inModel3", 11, 109, 48, 16, 0},
+    {"inBaseColor", 12, 109, 64, 16, 0},
+    {"inMaterial", 13, 109, 80, 16, 0},
+    {"inMaterial2", 14, 109, 96, 16, 0},
 };
 inline constexpr VertexStream kL3SceneTexturedVSStreams[] = {
-    {0, 48, false, kL3SceneTexturedVSStream0Attributes, 4},
-    {1, 112, true, kL3SceneTexturedVSStream1Attributes, 7},
+    {0, 48, false, kL3SceneTexturedVSStream0Attributes, 4, "primitives::Vertex"},
+    {1, 112, true, kL3SceneTexturedVSStream1Attributes, 7, "primitives::InstanceAttribs"},
 };
 //   set=0 binding=1 l3SceneTexturedVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 //   set=0 binding=0 l3SceneTexturedVSuStampTex COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
@@ -248,26 +261,26 @@ inline constexpr Entry kL3SceneTexturedFS{
 };
 
 // ===== pbr（vertex）
-// 顶点流 0：stride = 48 字节
+// 顶点流 0：stride = 48 字节，CPU 侧 primitives::Vertex
 inline constexpr VertexAttribute kPbrSceneVSStream0Attributes[] = {
-    {"inPosition", 0, 106, 0, 12},
-    {"inNormal", 1, 106, 16, 12},
-    {"inColor", 2, 37, 32, 4},  // 反射类型 109/16B，按流约定存为 37/4B
-    {"inUv", 3, 103, 36, 8},
+    {"inPosition", 0, 106, 0, 12, 4},
+    {"inNormal", 1, 106, 16, 12, 4},
+    {"inColor", 2, 37, 32, 4, 0},
+    {"inUv", 3, 103, 36, 8, 4},
 };
-// 顶点流 1：stride = 112 字节（逐实例）
+// 顶点流 1：stride = 112 字节（逐实例），CPU 侧 primitives::InstanceAttribs
 inline constexpr VertexAttribute kPbrSceneVSStream1Attributes[] = {
-    {"inModel0", 8, 109, 0, 16},
-    {"inModel1", 9, 109, 16, 16},
-    {"inModel2", 10, 109, 32, 16},
-    {"inModel3", 11, 109, 48, 16},
-    {"inBaseColor", 12, 109, 64, 16},
-    {"inMaterial", 13, 109, 80, 16},
-    {"inMaterial2", 14, 109, 96, 16},
+    {"inModel0", 8, 109, 0, 16, 0},
+    {"inModel1", 9, 109, 16, 16, 0},
+    {"inModel2", 10, 109, 32, 16, 0},
+    {"inModel3", 11, 109, 48, 16, 0},
+    {"inBaseColor", 12, 109, 64, 16, 0},
+    {"inMaterial", 13, 109, 80, 16, 0},
+    {"inMaterial2", 14, 109, 96, 16, 0},
 };
 inline constexpr VertexStream kPbrSceneVSStreams[] = {
-    {0, 48, false, kPbrSceneVSStream0Attributes, 4},
-    {1, 112, true, kPbrSceneVSStream1Attributes, 7},
+    {0, 48, false, kPbrSceneVSStream0Attributes, 4, "primitives::Vertex"},
+    {1, 112, true, kPbrSceneVSStream1Attributes, 7, "primitives::InstanceAttribs"},
 };
 //   set=0 binding=0 pbrSceneVSpc UNIFORM_BUFFER count=1 stageFlags=0x11
 inline constexpr DescriptorBinding kPbrSceneVSBindings[] = {
@@ -308,12 +321,12 @@ inline constexpr Entry kPbrSceneFS{
 };
 
 // ===== sky（vertex）
-// 顶点流 0：stride = 4 字节
+// 顶点流 0：stride = 4 字节，CPU 侧 injected::VertexIndex
 inline constexpr VertexAttribute kSkyVSStream0Attributes[] = {
-    {"gl_VertexIndex", 0, 98, 0, 4},
+    {"gl_VertexIndex", 0, 98, 0, 4, 0},
 };
 inline constexpr VertexStream kSkyVSStreams[] = {
-    {0, 4, false, kSkyVSStream0Attributes, 1},
+    {0, 4, false, kSkyVSStream0Attributes, 1, "injected::VertexIndex"},
 };
 // 描述符：无
 // push constant：无
@@ -347,13 +360,13 @@ inline constexpr Entry kSkyFS{
 };
 
 // ===== overlay（vertex）
-// 顶点流 0：stride = 8 字节
+// 顶点流 0：stride = 8 字节，CPU 侧 injected::VertexIndexAndInstanceIndex
 inline constexpr VertexAttribute kUiOverlayVSStream0Attributes[] = {
-    {"gl_VertexIndex", 0, 98, 0, 4},
-    {"gl_InstanceIndex", 1, 98, 4, 4},
+    {"gl_VertexIndex", 0, 98, 0, 4, 0},
+    {"gl_InstanceIndex", 1, 98, 4, 4, 0},
 };
 inline constexpr VertexStream kUiOverlayVSStreams[] = {
-    {0, 8, false, kUiOverlayVSStream0Attributes, 2},
+    {0, 8, false, kUiOverlayVSStream0Attributes, 2, "injected::VertexIndexAndInstanceIndex"},
 };
 //   set=0 binding=1 uiOverlayVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 //   set=0 binding=0 uiOverlayVSkInstances STORAGE_BUFFER count=1 stageFlags=0x1
@@ -387,13 +400,13 @@ inline constexpr Entry kUiOverlayFS{
 };
 
 // ===== overlay（vertex）
-// 顶点流 0：stride = 24 字节
+// 顶点流 0：stride = 24 字节，CPU 侧 primitives::OverlayVertex
 inline constexpr VertexAttribute kOverlay2dVSStream0Attributes[] = {
-    {"inPosition", 0, 103, 0, 8},
-    {"inColor", 1, 37, 8, 4},  // 反射类型 109/16B，按流约定存为 37/4B
+    {"inPosition", 0, 103, 0, 8, 0},
+    {"inColor", 1, 109, 8, 16, 0},
 };
 inline constexpr VertexStream kOverlay2dVSStreams[] = {
-    {0, 24, false, kOverlay2dVSStream0Attributes, 2},
+    {0, 24, false, kOverlay2dVSStream0Attributes, 2, "primitives::OverlayVertex"},
 };
 //   set=0 binding=0 overlay2dVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 inline constexpr DescriptorBinding kOverlay2dVSBindings[] = {
@@ -425,13 +438,13 @@ inline constexpr Entry kOverlay2dFS{
 };
 
 // ===== overlay（vertex）
-// 顶点流 0：stride = 32 字节
+// 顶点流 0：stride = 32 字节，CPU 侧 primitives::StrokeVertex
 inline constexpr VertexAttribute kStrokeRibbonVSStream0Attributes[] = {
-    {"inPosition", 0, 103, 0, 8},
-    {"inColor", 1, 37, 16, 4},  // 反射类型 109/16B，按流约定存为 37/4B
+    {"inPosition", 0, 103, 0, 8, 8},
+    {"inColor", 1, 37, 16, 4, 12},
 };
 inline constexpr VertexStream kStrokeRibbonVSStreams[] = {
-    {0, 32, false, kStrokeRibbonVSStream0Attributes, 2},
+    {0, 32, false, kStrokeRibbonVSStream0Attributes, 2, "primitives::StrokeVertex"},
 };
 //   set=0 binding=0 strokeRibbonVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 inline constexpr DescriptorBinding kStrokeRibbonVSBindings[] = {
@@ -463,13 +476,13 @@ inline constexpr Entry kStrokeRibbonFS{
 };
 
 // ===== screen（vertex）
-// 顶点流 0：stride = 8 字节
+// 顶点流 0：stride = 8 字节，CPU 侧 injected::VertexIndexAndInstanceIndex
 inline constexpr VertexAttribute kFullscreenVSStream0Attributes[] = {
-    {"gl_VertexIndex", 0, 98, 0, 4},
-    {"gl_InstanceIndex", 1, 98, 4, 4},
+    {"gl_VertexIndex", 0, 98, 0, 4, 0},
+    {"gl_InstanceIndex", 1, 98, 4, 4, 0},
 };
 inline constexpr VertexStream kFullscreenVSStreams[] = {
-    {0, 8, false, kFullscreenVSStream0Attributes, 2},
+    {0, 8, false, kFullscreenVSStream0Attributes, 2, "injected::VertexIndexAndInstanceIndex"},
 };
 // 描述符：无
 // push constant：无
@@ -498,13 +511,13 @@ inline constexpr Entry kFullscreenFS{
 };
 
 // ===== screen（vertex）
-// 顶点流 0：stride = 8 字节
+// 顶点流 0：stride = 8 字节，CPU 侧 injected::VertexIndexAndInstanceIndex
 inline constexpr VertexAttribute kL2SceneVSStream0Attributes[] = {
-    {"gl_VertexIndex", 0, 98, 0, 4},
-    {"gl_InstanceIndex", 1, 98, 4, 4},
+    {"gl_VertexIndex", 0, 98, 0, 4, 0},
+    {"gl_InstanceIndex", 1, 98, 4, 4, 0},
 };
 inline constexpr VertexStream kL2SceneVSStreams[] = {
-    {0, 8, false, kL2SceneVSStream0Attributes, 2},
+    {0, 8, false, kL2SceneVSStream0Attributes, 2, "injected::VertexIndexAndInstanceIndex"},
 };
 // 描述符：无
 // push constant：无
@@ -533,14 +546,15 @@ inline constexpr Entry kL2SceneFS{
 };
 
 // ===== debug（vertex）
-// 顶点流 0：stride = 36 字节
+// 顶点流 0：stride = 48 字节，CPU 侧 primitives::Vertex
 inline constexpr VertexAttribute kCubeVSStream0Attributes[] = {
-    {"inPosition", 0, 106, 0, 12},
-    {"inNormal", 1, 106, 12, 12},
-    {"inColor", 2, 106, 24, 12},
+    {"inPosition", 0, 106, 0, 12, 4},
+    {"inNormal", 1, 106, 16, 12, 4},
+    {"inColor", 2, 37, 32, 4, 0},
+    {"inUv", 3, 103, 36, 8, 4},
 };
 inline constexpr VertexStream kCubeVSStreams[] = {
-    {0, 36, false, kCubeVSStream0Attributes, 3},
+    {0, 48, false, kCubeVSStream0Attributes, 4, "primitives::Vertex"},
 };
 //   set=0 binding=0 cubeVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 inline constexpr DescriptorBinding kCubeVSBindings[] = {
@@ -572,12 +586,12 @@ inline constexpr Entry kCubeFS{
 };
 
 // ===== debug（vertex）
-// 顶点流 0：stride = 8 字节
+// 顶点流 0：stride = 8 字节，CPU 侧 screen::NdcVertex
 inline constexpr VertexAttribute kPixelRegressionVSStream0Attributes[] = {
-    {"inNdc", 0, 103, 0, 8},
+    {"inNdc", 0, 103, 0, 8, 0},
 };
 inline constexpr VertexStream kPixelRegressionVSStreams[] = {
-    {0, 8, false, kPixelRegressionVSStream0Attributes, 1},
+    {0, 8, false, kPixelRegressionVSStream0Attributes, 1, "screen::NdcVertex"},
 };
 // 描述符：无
 // push constant：无
@@ -606,13 +620,13 @@ inline constexpr Entry kPixelRegressionFS{
 };
 
 // ===== debug（vertex）
-// 顶点流 0：stride = 28 字节
+// 顶点流 0：stride = 28 字节，CPU 侧 screen::SolidVertex
 inline constexpr VertexAttribute kSolidVSStream0Attributes[] = {
-    {"inPosition", 0, 106, 0, 12},
-    {"inColor", 1, 109, 12, 16},
+    {"inPosition", 0, 106, 0, 12, 0},
+    {"inColor", 1, 109, 12, 16, 0},
 };
 inline constexpr VertexStream kSolidVSStreams[] = {
-    {0, 28, false, kSolidVSStream0Attributes, 2},
+    {0, 28, false, kSolidVSStream0Attributes, 2, "screen::SolidVertex"},
 };
 //   set=0 binding=0 solidVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 inline constexpr DescriptorBinding kSolidVSBindings[] = {
@@ -644,12 +658,12 @@ inline constexpr Entry kSolidFS{
 };
 
 // ===== ubo_probe（vertex）
-// 顶点流 0：stride = 8 字节
+// 顶点流 0：stride = 8 字节，CPU 侧 primitives::UiVertex
 inline constexpr VertexAttribute kUboProbeVSStream0Attributes[] = {
-    {"inPosition", 0, 103, 0, 8},
+    {"inPosition", 0, 103, 0, 8, 0},
 };
 inline constexpr VertexStream kUboProbeVSStreams[] = {
-    {0, 8, false, kUboProbeVSStream0Attributes, 1},
+    {0, 8, false, kUboProbeVSStream0Attributes, 1, "primitives::UiVertex"},
 };
 //   set=0 binding=0 uboProbeVSparams UNIFORM_BUFFER count=1 stageFlags=0x11
 inline constexpr DescriptorBinding kUboProbeVSBindings[] = {
