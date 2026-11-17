@@ -378,6 +378,170 @@ if (has_ctx_ && ctx_.device != VK_NULL_HANDLE) {   // ← 反射兜底只在这�
 
 ---
 
+## 4.6 §4.5 的第一条债已还：A ⊋ B 运行时守卫（`67d1066`）
+
+§4.5.3 列的第四条债里，第一条是「**运行时没有**"B 漏了反射声明"的检查 ——
+现在 8/8 全靠人和 code review」。这一条已经补上。**不改两套来源的架构**
+（P1/P2/P3 是另一档工程），只加一次会红的检查。
+
+### 4.6.1 守卫在哪、判据是什么
+
+位置：`VulkanPipeline::init()` 的反射合并段末尾，紧接 `validate_descriptor_slots`
+之后、`ctx_.mutable_slots` 登记之前。
+
+判据一句话：**反射合并后 A 里有、B 里没有的槽位，一律 `Invalid`。**
+
+细则：
+
+| 规则 | 内容 | 为什么 |
+|---|---|---|
+| 只看要绑的种类 | Texture2D / Cube / StorageBuffer / UniformBuffer **四种全算** | 它们都要靠命令层去绑 |
+| 跳过 `count == 0` | 占位槽 | `validate_descriptor_slots` 已拒（`descriptor.cpp:34`），这里只是防御 |
+| 跳过 `stage_mask == 0` | 无阶段可见的死声明 | `validate_descriptor_slots` 已拒（`descriptor.cpp:45`） |
+| **豁免纯老形态** | `descriptorSlots` 为空 **且** `sampled_texture_slots > 0` | 见下 |
+
+**为什么豁免纯老形态**：`descriptorSlots` 与 `sampled_texture_slots` 本来就互斥
+（`vulkan_pipeline.cpp:451` 会拒掉同时非空）。只写 `sampled_texture_slots = N`
+的管线是在**明说**"我的描述符按数组下标访问、不走命名槽位表"，命令层那时走的是
+`vulkan_command.cpp:825-863` 的 `named == false` 分支，本来就不读 B。
+反射补进 A 的槽位在这种布局上**确实绑不上**（`bind_uniform_buffer` 会明确拒绝，
+`vulkan_command.cpp:1238` 那行注释写的就是这件事），所以那不是静默分叉，
+是能力边界。把它报成 `Invalid` 只会让本来正确的老用例变红 —— 实测第一次接上时
+`PipelineSampledTexture.*` 三条就是这么被误伤，加这条豁免后恢复。
+
+**反过来：只要写了任何一条 B（哪怕没写全），守卫就照报。** 这正是情形 ① 的形态。
+
+错误信息带 `set` / `binding` / `kind` / `count` / `block_bytes`，并写清后果
+（校验层不报 07988、命令层不绑、着色器读全 0）和修法（`make_descriptor_slots`）。
+
+### 4.6.2 Release 下的行为 —— **不是断言**
+
+这是本节的要点，不是脚注：
+
+```
+$ sed -n '46,50p' tools/build.ps1
+if ($Configure -or $RefreshTests -or -not (Test-Path (Join-Path $BuildDirPath 'build.ninja'))) {
+  Write-Host "[build] cmake configure -> $BuildDirPath"
+  & cmake -S $mb -B $BuildDirPath -G Ninja -DCMAKE_BUILD_TYPE=Release
+```
+
+`build.ps1:48` 写死 `-DCMAKE_BUILD_TYPE=Release` → `NDEBUG` → **`assert()` 整条被
+编译掉**。做成断言等于守卫在唯一的正式构建里静默消失，而那正是要防的形态。
+
+所以实现是普通的 `return Status::Invalid(msg)`：Debug / Release 走**同一条代码路径**，
+代码里没有 `#ifndef NDEBUG`、没有 `assert`、没有"仅调试期生效"的开关。
+
+### 4.6.3 纯逻辑用例（`has_ctx_ == false`）不受影响
+
+整段在 `vulkan_pipeline.cpp:1265` 的 `if (has_ctx_ && ctx_.device != VK_NULL_HANDLE)`
+分支内部。无设备态时反射兜底根本不跑，A 与 B 由同一段代码填出（要么都空，
+要么都是调用方那份），A ⊋ B 不可能成立。`*_Pipeline` 那批用例的
+"调用方声明了什么"判据一字不变 —— 全量跑也证实了（下节新增红 0）。
+
+### 4.6.4 负向对照：证明守卫真的在起作用
+
+**载体**：`DescriptorSlots.NamedBindSucceedsOnDevice`，管线是真实的 `skyVS + skyFS`。
+反射给 skyFS 声明了两个槽：`b0 skyFSuSkyCube (Cube)`、`b1 skyFSpc (UniformBuffer, 64B)`。
+
+**变异**：从 B 里**只删掉 b1**，保留 b0 —— B 仍非空，所以命令层会走命名槽位表分支，
+对 b0 一切正常。**shader 侧声明一个字没动。**
+
+> 第一次我试的是"把 B 整个清空"，那**不算数**：它属于 §4.5 的情形 ③，
+> `bind_uniform_buffer` 的闸门会响亮地报"当前管线没有声明命名槽位表"。
+> 要考的是情形 ①，必须是**部分删除**。
+
+| | 守卫之前（`da7dec3` 的 `vulkan_pipeline.cpp`） | 守卫之后（`67d1066`） |
+|---|---|---|
+| 同一份变异 | `[       OK ] DescriptorSlots.NamedBindSucceedsOnDevice (33 ms)` | `[  FAILED  ]`，点明 `set=0 binding=1 kind=UniformBuffer block_bytes=64` |
+| 退出码 | 0（**静默通过**） | 1 |
+| 同组的另一个用例 | `[       OK ] NamedTableCreatesOneDescriptorSetOnDevice` | 同报 |
+
+守卫之前的原始输出（同一份变异，只把 `vulkan_pipeline.cpp` 退回 `da7dec3`）：
+
+```
+[ RUN      ] DescriptorSlots.NamedTableCreatesOneDescriptorSetOnDevice
+[       OK ] DescriptorSlots.NamedTableCreatesOneDescriptorSetOnDevice (126 ms)
+[ RUN      ] DescriptorSlots.NamedBindSucceedsOnDevice
+[       OK ] DescriptorSlots.NamedBindSucceedsOnDevice (33 ms)
+[  PASSED  ] 26 tests.
+```
+
+—— b1 那个 UBO **从头到尾没被绑过，没有一行报错**。这就是"一个能判红的环节
+从未执行，而所有计数器都正常"的实际样子。
+
+守卫之后的原始输出：
+
+```
+[ RUN      ] DescriptorSlots.NamedBindSucceedsOnDevice
+E:\workspace\myspace\Mine\MagicBlocks\tests\magicblocks_l1_descriptor_test.cpp(565): error: Value of: pr.ok()
+  Actual: false
+Expected: true
+VulkanPipeline: 描述符槽位两张表分叉 —— .slang 反射声明了、layout 也建上了，但 PipelineDesc::descriptorSlots 里没有（命令层因此永远不会去绑它们）。缺 1 个槽位：set=0 binding=1 kind=UniformBuffer block_bytes=64。后果不是报错而是**静默**：布局里声明齐全，校验层不报 07988；命令层按 PipelineDesc::descriptorSlots 判，谁也不会绑这些槽，着色器读到全 0 或未定义值（相机不动 / 参数不生效）。修法：把这几条写进 PipelineDesc::descriptorSlots，推荐直接 `d.descriptorSlots = make_descriptor_slots(EntryKey{...}).take()` 让两边同源，而不是手抄一份。
+[  FAILED  ] DescriptorSlots.NamedBindSucceedsOnDevice (146 ms)
+```
+
+另有一个**生产侧**的对照（`model_cli` 的 `l3SceneVSpc` b0 128B UBO，
+变异 = `d.descriptorSlots.clear()`）：守卫后是
+`[fail] cube: 创建场景管线失败: VulkanPipeline: 描述符槽位两张表分叉 ... 缺 1 个槽位：set=0 binding=0 kind=UniformBuffer block_bytes=128`，
+退出码 1。这一例在守卫前也是红的（情形 ③），列出来是为了说明**清空 B 不是本守卫
+要解决的问题** —— 那个 `bind_uniform_buffer` 自己就会拦。
+
+变异脚本：`.probe-t39/mutate_partial.py`（`apply` / `revert`），
+对照日志：`.probe-t39/negctl_partial_noguard.log`、`negctl_partial_guard.log`（均未入库）。
+
+### 4.6.5 守卫接上后抓到的东西（不是理论）
+
+第一次接上守卫，全量跑出 **4 条新红**。逐条查完，只有 1 条是真缺陷，
+另外 3 条是**守卫自己过严**（就是 §4.6.1 那条豁免修掉的 `PipelineSampledTexture.*`）。
+
+那 1 条是真的，而且是一条**一直在断言缺陷**的用例：
+
+`DescriptorSlots.NamedTableCreatesOneDescriptorSetOnDevice` 原先断言
+`vp->descriptor_slot(1) == nullptr`，配文「没声明的 binding 必须查不到」。
+可是 b1 恰恰是**反射给 skyFS 补进来、命令层却永远不绑**的那个 `skyFSpc` —— 
+这条用例当时就在对"一个漏绑的 UBO"断言"它不存在"。它在基线上本来就是红的
+（报 `Which is: 0000024BCA6E7010` vs `nullptr`），只是红的原因被当成
+"反射多补了槽"而不是"调用方漏声明了槽"。
+
+同一 fixture 的 `NamedBindSucceedsOnDevice` 当时是绿的，纯粹因为它只碰 b0 和 b3，
+**从没碰过 b1**。两个用例合起来看才是完整画面：漏的那条没人绑，而没人发现。
+
+修法（`magicblocks_l1_descriptor_test.cpp`）：`named_desc` 保持"空表 + 调用方增删"
+的通用语义，新增 `sky_fs_desc()` **从反射取** skyFS 的真实槽位表，两条用例在它
+之上加自己的 b3。口径与同文件里早就改成从反射取的 `push_constant_bytes`
+（`:117-123`）和 `triangle_layout()`（`:72-82`）一致 —— 手抄一份就必然有一天抄漏。
+
+### 4.6.6 全量与闸门
+
+| 项 | 基线 `da7dec3` | 守卫后 `67d1066` |
+|---|---|---|
+| LISTED | 888 | **888** |
+| ran | 888 | **888** |
+| passed | 863 | **864** |
+| skipped | 1 | **1** |
+| failed | 24 | **23** |
+| `[vk-ERROR]` | 27 | **24** |
+| **新增红** | — | **0** |
+| 消失 | — | 1（就是上面那条断言缺陷的用例，改对了） |
+
+`864 + 1 + 23 = 888 == ran == LISTED`，三项自洽。闸门 **10/10 全绿**。
+
+`ui_Offscreen.MatchesGolden` / `blocks_sim_deterministic` / `check_deps_tests.py` /
+`test_mirror` / `refs/heads/main` **一个都没动**。
+
+### 4.6.7 还剩下的债（§4.5.3 更新）
+
+- [x] ~~运行时没有"B 漏了反射声明"的检查~~ —— **本节还掉了**
+- [ ] 同一件事三个记法：`descriptor_slots_`（A）、`desc().descriptorSlots`（B）、
+      `ctx_.mutable_slots`。三者的一致性仍无单一断言点（守卫只对 A/B 这一对下判断）
+- [ ] `desc()` 返回"声明了什么"而不是"实际布局"，读它的 5 处调用点
+      （`vulkan_command.cpp:825 / 831 / 1110 / 1238 / 1245`）问的都是后者
+- [ ] `has_ctx_` 为假时反射分支整段不跑，纯逻辑用例看到的表与设备态不是同一张
+
+后三条要动的话，仍是 §4.5.3 的 P2 → P1 两步走。本轮**没动**。
+
+---
+
 ## 5. 既有的红（不是本次引入，按要求只标注、不顺手修）
 
 - `check_deps_tests.py` **exit 1** —— 既有失败，保持现状。
@@ -654,6 +818,8 @@ panel / sphere / teapot）、右侧「功能」+「MSAA」+「材质」面板、
 | `6f9d021` | UI overlay 管线布局反射直出，接上 `uiOverlayVSpc` 的 UBO |
 | `c794ac5` | 清掉源码目录里的过期构建产物并加 `.gitignore` 防护 |
 | **`da7dec3`** | **t39：三处未接线的 push constant 消费者全量迁到 UBO（+ 5 处同类调用点 + 用例夹具）** |
+| `10388fe` | 报告入库（`docs/evidence/`） |
+| **`67d1066`** | **t40：描述符槽位 A ⊋ B 运行时守卫（§4.6）** |
 
 `da7dec3` 覆盖的文件（10 个）：`src/android/sketch_session.{cpp,h}`、
 `src/cube_demo/main.cpp`、`src/fsk_cli/main.cpp`、`src/model_cli/main.cpp`、
