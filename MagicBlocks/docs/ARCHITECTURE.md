@@ -110,7 +110,7 @@ MagicBlocks/
 ├─ tests/ui_test.cpp               UI / 覆盖层用例
 ├─ tests/data/golden_l0.png        golden 基线（含结构化断言，见 §6）
 ├─ tests/data/golden_ui.png        UI golden 基线
-└─ tools/                          环境脚本（SwiftShader 注册 / 环境变量）
+└─ tools/                          环境脚本（Vulkan 硬件设备校验 / 构建 / 测试）
 ```
 
 根目录门控：`tools/check_no_geometry_shader.py`(G1)、`check_layer_purity.py`(G3)、
@@ -168,16 +168,20 @@ create_render_device(DeviceDesc) -> Result<unique_ptr<IRenderDevice>>   // 公�
 
 ### 4.5 设备选择：强筛，不取 devices[0]
 
-本机枚举顺序实测为 `GPU0 = RTX 5060`、`GPU1 = SwiftShader`，**顺序无保证**。
+本机枚举顺序实测为 `GPU0 = RTX 5060`，**顺序无保证**。
 SDK 只在所有物理设备中按条件强筛软件光栅（`VK_PHYSICAL_DEVICE_TYPE_CPU`
 或 deviceName 含 `SwiftShader`/`llvmpipe`/`lavapipe`）。
 
 `require_software_rasterizer=true`（默认）时找不到就返回 `Unsupported` 并列出见过的设备名，
 **绝不回退到 RTX**。测试钩子 `set_physical_device_override()` 用于 `Device.RefusesPhysicalGpu`。
 
+> 本项目**不提供软件光栅后端**：`swiftshader` 依赖已从 `third_party/deps.yaml` 移除，
+> 本机也不再注册它的 ICD，枚举里不会出现 CPU 设备。这段强筛逻辑保留为设备选择的
+> **筛选契约**（强筛 CPU 设备、绝不静默降级），不是可用的运行模式。
+
 ### 4.6 内存预算双来源
 
-SwiftShader **没有** `VK_EXT_memory_budget`（实测 83 个扩展里无此项），所以：
+CPU 型软件 ICD **没有** `VK_EXT_memory_budget`（实测 83 个扩展里无此项），所以：
 
 ```
 有扩展  → heapBudget 之和，memory_budget_from_extension = true
@@ -262,7 +266,7 @@ vulkan_swapchain_*_stub.cpp  提供对面平台的符号，避免 LNK2019 且保
 **整块绑定的页（重要）**：
 - `VkImage`（离屏附件）和读回用 `VkBuffer` 必须一页一块，走
   `allocate_image_page` + `bind_image_page` / **`bind_buffer_page`**，销毁时 `release_image_page`。
-- **`vmaBindImageMemory` 不能用来绑 `VkBuffer`** —— 传错类型 SwiftShader 直接段错误
+- **`vmaBindImageMemory` 不能用来绑 `VkBuffer`** —— 传错类型驱动程序直接段错误
   （踩过，见 §踩坑清单）。
 - 页注册表（`vulkan_resource_common.*`）按 `page_id` 记 `VkDeviceMemory`+offset，
   `create_page` 里必须 `sync_page_memory()`、`drop_page` 里必须 `forget_page_memory()`，
@@ -315,14 +319,12 @@ L4 的玩法代码放 `src/features/`，不受此限。
 
 ### 构建
 ```powershell
-# 一次性环境前提：让 loader 找到 SwiftShader（需管理员）
-powershell -ExecutionPolicy Bypass -File MagicBlocks\tools\register_swiftshader_icd.ps1
-
 cmake -S MagicBlocks -B MagicBlocks\build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build MagicBlocks\build
 ```
-工具链：CMake ≥3.22 + Ninja + C++20（MSVC 19.51 / VS18）+ Vulkan SDK 1.4.357（含 `glslc`）+ Python 3。
-依赖从 `third_party/_install/` 取（googletest-v1.15.2 / vma-v3.5.0 / swiftshader-master / glfw-3.4）。
+工具链：CMake ≥3.22 + Ninja + C++20（MSVC 19.51 / VS18）+ Vulkan SDK 1.4.357（含 `glslc`）+ Python 3，
+外加**一块硬件 Vulkan 设备**（本项目不提供软件光栅回退）。
+依赖从 `third_party/_install/` 取（googletest-v1.15.2 / vma-v3.5.0 / glfw-3.4）。
 
 ### 验证（全绿才算完）
 ```powershell
@@ -344,7 +346,7 @@ MagicBlocks\build\magicblocks-l0-cli.exe device
 MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
     --frame-index 0 --output out.png
 ```
-退出码：`0` 成功 · `1` 运行失败 · `2` 参数错误 · `3` 需提权才能让 loader 看到 SwiftShader。
+退出码：`0` 成功 · `1` 运行失败 · `2` 参数错误。
 `--frame-index` 参与像素相位：0 与 1 输出不同，同一 index 逐像素可复现。
 
 ---
@@ -381,7 +383,8 @@ MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
 
 平台条件：`HiddenWindowCreate`/`RebuildOnResize`/`DestroyThenRecreate` 在 `#if defined(_WIN32)` 下，
 无 X11 时由平台条件编译排除（GUI 通路由 Windows 覆盖）。`Golden.RequiresSwiftShaderDevice`
-在非软件设备时 **fail 而非 skip**，保证"0 跳过"不是靠跳过凑出来的。
+在没有软件光栅设备时 **fail 而非 skip**，保证"0 跳过"不是靠跳过凑出来的——这条断言
+在本机（只有 RTX 5060、无软件光栅）因此是**预期红项**。
 
 ---
 
@@ -402,14 +405,14 @@ MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
 9. **`IFrameSync` 里不要写 present**，逻辑上属于 `ISwapchain`。
 10. **删 probe/临时测试文件后记得重跑门控**，残留文件会污染 G3 扫描结果。
 11. **`vmaBindImageMemory` 不能绑 `VkBuffer`。** L1 读回缓冲是 `VkBuffer` 但走的是
-    "整页专用分配"路径，一度被喂进 `vmaBindImageMemory`，SwiftShader 直接 `0xC0000005`
+    "整页专用分配"路径，一度被喂进 `vmaBindImageMemory`，驱动程序直接 `0xC0000005`
     段错误（`Target.OffscreenReadbackIsRgba8` 崩在本机 probe 里才定位到）。
     现在 `VulkanPagingAllocator` 同时提供 `bind_image_page` / `bind_buffer_page`，**别混用**。
 12. **Ninja 的依赖扫描在本机是关闭的**（`unscanned` 规则、无 `.obj.d`），
     所以**改头文件不会触发重编**。曾因此让 `vulkan_draw.cpp.obj` 留在旧版
     `OffscreenTarget` 布局上，`color_` 读成 nullptr，表现为"目标无颜色附件"。
     **改头后必须 `ninja -t clean` 或手动删 obj 再全量构建。**
-13. **`VMA_MEMORY_USAGE_AUTO_PREFER_*` 在本机 SwiftShader 上必失败**
+13. **`VMA_MEMORY_USAGE_AUTO_PREFER_*` 在本机必失败**
     （`vmaAllocateMemory` 返回 `VK_ERROR_FEATURE_NOT_PRESENT` -8），因为 AUTO_* 需要
     分配器带扩展标志。`vulkan_allocator.cpp` 一律用 `GPU_ONLY` / `CPU_TO_GPU`。
     `mem_req.memoryTypeBits` 也不能填 0（0 = 不允许任何类型）。
@@ -425,12 +428,12 @@ MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
 
 | 项 | 内容 | 为什么 |
 |---|---|---|
-| SwiftShader 注册 | `HKLM\SOFTWARE\Khronos\Vulkan\Drivers\<icd.json 绝对路径> = 0` | **提权会话下 loader 忽略 `VK_DRIVER_FILES`**，只认注册表 |
-| 非管理员替代 | `source tools/vulkan_env.ps1` 设 `VK_DRIVER_FILES` | 同上反向 |
-| ICD 实际路径 | `third_party/_install/swiftshader-master/release/vk_swiftshader_icd.json` | 脚本首选此路径，找不到会回退搜索 |
-| Linux | `apt install mesa-vulkan-drivers` → `source tools/vulkan_env.sh` | 提供 lavapipe |
+| 硬件 Vulkan 设备 | 一块支持 Vulkan 的 GPU，驱动正常安装 | 本项目不提供软件光栅回退，无硬件设备时脚本直接报错退出 |
+| ICD 发现 | 交给 loader 的正常机制（Windows 上是驱动自带的 `DriverStore\...\nv-vk64.json`） | 测试脚本**不设置** `VK_DRIVER_FILES`/`VK_ICD_FILENAMES`、不写注册表 |
+| 校验 | `source tools/vulkan_env.ps1`（Windows）/ `vulkan_env.sh`（Linux） | 只读检查有没有硬件设备，没有就失败 |
 
-这是**环境前提**，不是代码回退。设备强筛找不到软件光栅就返回 `Unsupported`。
+这是**环境前提**，不是代码回退。设备强筛找不到硬件 GPU 就返回 `Unsupported`，
+**不会**把测试跑到 CPU 光栅上。
 
 ---
 

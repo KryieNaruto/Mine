@@ -1,7 +1,7 @@
 // MagicBlocks L0 测试 —— spec §4 L0 D1~D8 与 §7 门控自测
 //
 // 纪律(spec §9 / 不回退原则):
-//  - 缺 SwiftShader 时 **失败**(不是 SKIP),并打印实际 deviceName;
+//  - 缺软件光栅设备时 **失败**(不是 SKIP),并打印实际 deviceName;
 //  - 「零泄漏」是可计量判据:校验层 error 计数 == 0 且 回调总数 > 0;
 //  - golden 比对侧同样强筛,不允许 fallback 到别的驱动。
 #include <gtest/gtest.h>
@@ -47,6 +47,8 @@ dev::DeviceDesc sw_desc() {
 }
 
 // golden 用例的公共前置:设备必须是软件光栅,否则**失败**并打印实际设备名。
+// （本项目不提供软件光栅后端，本机只有硬件 GPU，所以这组前置在本机必然失败——
+//   这是已知红项，不是环境没配好。）
 std::unique_ptr<dev::IRenderDevice> require_sw_device() {
   auto r = dev::create_render_device(sw_desc());
   if (!r.ok()) {
@@ -56,7 +58,8 @@ std::unique_ptr<dev::IRenderDevice> require_sw_device() {
   std::unique_ptr<dev::IRenderDevice> dev_ = r.take();
   const std::string name = dev_->caps().device_name;
   if (!is_software_name(name)) {
-    ADD_FAILURE() << "要求软件光栅设备,实际 deviceName=\"" << name << "\"(不允许回退物理 GPU)";
+    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << name
+                  << "\"(本机只有硬件 GPU,不做软件光栅回退)";
     return nullptr;
   }
   return dev_;
@@ -196,7 +199,7 @@ TEST(Device, CapsBudgetSourceMatchesExtension) {
   if (c.memory_budget_from_extension) {
     EXPECT_GT(c.memory_budget, 0u);
   } else {
-    // SwiftShader 实测无 VK_EXT_memory_budget:预算回落到 heap size 之和
+    // 软件光栅实测无 VK_EXT_memory_budget:预算回落到 heap size 之和
     EXPECT_EQ(c.memory_budget, c.memory_heap_total);
     EXPECT_GT(c.memory_budget, 0u);
   }
@@ -254,7 +257,8 @@ TEST(Device, RefusesPhysicalGpu) {
   d.require_software_rasterizer = true;
   auto r = dev::create_render_device(d);
   if (!r.ok()) {
-    // 本机根本没有软件光栅设备:这正是「拒绝」的另一条分支,同样必须报错而非回退
+    // 本机没有软件光栅设备(本项目不提供回退):这正是「拒绝」的另一条分支,
+    // 同样必须报错而非回退到 RTX
     EXPECT_EQ(r.status().code, dev::StatusCode::Unsupported);
     EXPECT_FALSE(r.message().empty());
     return;

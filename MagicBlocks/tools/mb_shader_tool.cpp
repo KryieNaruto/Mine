@@ -3183,7 +3183,7 @@ bool ProcessEntry(const Request& req, EntryReflection* out, std::string* error) 
   //
   // 背景（真实事故，2026-11-13）：规则 I 把 `gl_VertexIndex` / `gl_InstanceIndex`
   // 从"硬件免费提供"改成了"从 push constant 读"。这个改动本身是有必要的
-  // （`SV_VertexID` 会引入 `OpCapability DrawParameters`，SwiftShader 直接报
+  // （`SV_VertexID` 会引入 `OpCapability DrawParameters`，部分驱动直接报
   // `Unsupported capability 4427`，管线创建失败）**但它把失败模式从编译期错误
   // 变成了静默的纯色画面**：
   //

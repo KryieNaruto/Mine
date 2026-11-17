@@ -6,7 +6,7 @@
 //   magicblocks-l0-cli render --width W --height H --frame-index N --output out.png
 //       纯离屏:RTT 自检绘制 → RGBA8 读回 → PNG 落盘。**不需要窗口**。
 //
-// 退出码:0 成功;1 运行失败;2 参数错误;3 需要提权才能让 loader 看到 SwiftShader。
+// 退出码:0 成功;1 运行失败;2 参数错误。
 #include <cstdio>
 #include <cstring>
 #include <string>

@@ -616,7 +616,7 @@ TEST(SketchEndToEnd, CliRequiresOutput) {
 //      颜色种数 > 2（证明有光照/深度，不是纯平色）。
 //      —— 这三条能挡住"整张上下颠倒 / 通道写反 / 全背景"的错基线，
 //      而逐像素比对照样会通过那样的图（tests/data/README.md 记的 L0 事故）。
-//   2. **与 golden 逐像素比对**：容差 0（软件光栅 + 同机同版本，应当逐字节相同）。
+//   2. **与 golden 逐像素比对**：容差 0（同机同版本，应当逐字节相同）。
 //   3. **两份 golden 必须不同**：persp vs ortho 验 A3，ortho vs region 验 R-SK-12。
 //      它们相同就说明相机/双表示参数没生效。
 //

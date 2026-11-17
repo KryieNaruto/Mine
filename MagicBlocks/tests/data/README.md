@@ -3,7 +3,7 @@
 ## golden_l0.png
 
 离屏自检画面的 golden 基线，由 `magicblocks-l0-cli render --width 320 --height 240
---frame-index 0` 在 **SwiftShader** 上产出。
+--frame-index 0` 在 **SwiftShader（历史环境，本机已不再提供软件光栅）** 上产出。
 
 - 格式：PNG，320×240，RGB8 **RGBA**（color type 6），无压缩（zlib store 模式，便于逐像素确定性）
 - 内容：4×4 实例化色块网格，实例 0 = 纯红 `(255,0,0,255)`
@@ -74,7 +74,7 @@ ctest --test-dir MagicBlocks\build -R Offscreen
 
 ## golden_ui.png
 
-UI 覆盖层（HUD）的 golden 基线，同样 **SwiftShader** 产出，320×240 RGBA8。
+UI 覆盖层（HUD）的 golden 基线，同样 **SwiftShader（历史环境）** 产出，320×240 RGBA8。
 
 生成命令：
 
@@ -132,7 +132,7 @@ MagicBlocks\build\magicblocks-l2-cli.exe record --scene demo --width 320 --heigh
 
 审计 `docs/superpowers/specs/2026-11-11-magicblocks-fsk-fvx-completion-audit.md` 的 GAP-07
 指出：F-SK 的 golden **从来没有生成过**。这里补三份，均由 `magicblocks-fsk-cli render` 在
-**SwiftShader** 上产出，320x240 RGBA8：
+**SwiftShader（历史环境）** 上产出，320x240 RGBA8：
 
 | 文件 | 生成参数 | 它钉住什么 |
 | --- | --- | --- |
@@ -166,7 +166,7 @@ $py = "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe
 ## golden_l4_stack_{basic,no_overlay,inner_off,by_layer}.png —— F-VX 魔法叠叠乐基线
 
 审计 `2026-11-11-magicblocks-fsk-fvx-completion-audit.md` 的 **GAP-07**（F-VX golden 从未落地）。
-四张都是 320×200 RGBA8，**SwiftShader** 产出，清屏色 `#0f121a`。
+四张都是 320×200 RGBA8，**SwiftShader（历史环境）** 产出，清屏色 `#0f121a`。
 
 | 文件 | 生成参数 | 背景占比 | 颜色种数 | SHA256（前 16） |
 | --- | --- | --- | --- | --- |
@@ -402,7 +402,7 @@ README 那段声称的「L1 把读回改成分页分配器页、并修正行序�
 
 **F4 —— `golden_fsk_{persp,ortho,region}.png`：实测结论是**不必重录**（2026-11-17 已实测）。**
 
-它们与 stack 四张是同一个提交（`2d9bbf1`）引入、同一台 SwiftShader、同一条读回路径，
+它们与 stack 四张是同一个提交（`2d9bbf1`）引入、同一台 SwiftShader（历史环境）、同一条读回路径，
 所以**语义上同样录在翻转版下**，这一点先摆明。但"语义上不自洽"不等于"用例会红"，
 必须实测。实测方法是把 `tests/magicblocks_l4_sketch_test.cpp` 临时登记回
 `CMakeLists.txt`（`add_executable(magicblocks_test ...)` 列表）再全量重建 ——
@@ -696,7 +696,7 @@ MagicBlocks\build-fvx\magicblocks-l3-cli.exe stack --width 320 --height 200 --la
 | --- | --- |
 | 为什么重录 | `81ff884` 修掉了 `readback_rgba8` 的重复翻转，旧 golden 录在「翻两次」的错误状态下，四条用例恒红 |
 | 生成命令 | 上表四组参数，CLI 为 `magicblocks-l3-cli`（当前主检出的构建） |
-| 环境 | Windows + SwiftShader，320×200，清屏色 `#0f121a` |
+| 环境 | Windows + SwiftShader（历史环境，本机已不再提供软件光栅），320×200，清屏色 `#0f121a` |
 | 验证 | 每案例两次运行 SHA256 相同；背景占比/颜色种数四项与首版完全一致；重录后 `StackGolden.*` 6/6 全绿 |
 | 负向对照 | 把逐行翻转加回 `readback_rgba8` → `ninja -t clean` 全量重建 → 四条**恰好全部变红**（0.1122/0.1080/0.1140/0.0701，阈值 0.01）；改回再全量重建 → 全部变绿。判别力未被削弱 |
 | 未改动 | `81ff884` 本身（历史不改写）；F-SK 三张 `golden_fsk_*.png`（见上文 F4：**已实测结论是不重录**，因为比对的用例没被编译） |

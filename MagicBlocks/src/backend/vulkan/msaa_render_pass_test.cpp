@@ -10,7 +10,7 @@
 //
 // ============================== 它要抓的那个 bug ==============================
 //
-// 现象(2026-11-10,SwiftShader 实测):
+// 现象(2026-11-10,软件光栅驱动实测):
 //
 //   [vk-ERROR][VALIDATION] vkCreateImage(): pCreateInfo->samples
 //       (VK_SAMPLE_COUNT_8_BIT) is not supported by format VK_FORMAT_B8G8R8A8_UNORM
@@ -75,7 +75,7 @@ VkSampleCountFlags query_driver_sample_counts(VkPhysicalDevice phys) {
 
 TEST(Msaa, CapsMatchRealFormatSupport) {
   // 这条测试就是 8x bug 的守门人:
-  // 把 collect_msaa 改回"只看全局限制",SwiftShader 上就会报 {1,4,8},
+  // 把 collect_msaa 改回"只看全局限制",当年那台机器上就会报 {1,4,8},
   // 而驱动对 B8G8R8A8_UNORM 只支持 {1,4} —— 这里的 8 断言立刻变红。
   device::DeviceDesc d;
   d.app_name = "MagicBlocks MSAA caps probe";
@@ -83,7 +83,7 @@ TEST(Msaa, CapsMatchRealFormatSupport) {
 
   auto dev_r = device::create_render_device(d);
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   auto* vkdev = dynamic_cast<VulkanRenderDevice*>(dev_r.value().get());
@@ -102,7 +102,7 @@ TEST(Msaa, CapsMatchRealFormatSupport) {
   ASSERT_NE(driver_counts, 0u)
       << "驱动不支持 B8G8R8A8_UNORM + COLOR_ATTACHMENT + OPTIMAL ——"
          " 这是交换链的首选颜色格式，能力自证的前提不成立。"
-         " 按纪律这是 FAIL（不是 SKIP）：请检查 SwiftShader 部署与格式探测。";
+         " 按纪律这是 FAIL（不是 SKIP）：请检查显卡驱动部署与格式探测。";
 
   const device::DeviceCaps& caps = vkdev->caps();
   ASSERT_FALSE(caps.supported_msaa_levels.empty()) << "supported_msaa_levels 不能为空";
@@ -164,7 +164,7 @@ TEST(Msaa, CapsRespectEveryFormatIntersection) {
 
   auto dev_r = device::create_render_device(d);
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   auto* vkdev = dynamic_cast<VulkanRenderDevice*>(dev_r.value().get());
@@ -196,7 +196,7 @@ TEST(Msaa, CapsRespectEveryFormatIntersection) {
       << "\n  现象：4 个候选颜色格式的采样数查询全部失败。"
          "\n  原因链：驱动不认这 4 个格式的任何组合，collect_msaa 会退回"
          "「只看全局限制」并打日志，此时没有可对照的交集。"
-         "\n  按纪律这是 FAIL（不是 SKIP）：请检查 SwiftShader 部署与格式探测。";
+         "\n  按纪律这是 FAIL（不是 SKIP）：请检查显卡驱动部署与格式探测。";
 
   const VkSampleCountFlags expect_mask = global_mask & fmt_mask;
   for (const device::u32 n : {1u, 2u, 4u, 8u, 16u}) {
@@ -232,7 +232,7 @@ TEST(Msaa, ColorFormatSampleProbeMatchesDriver) {
 
   auto dev_r = device::create_render_device(d);
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   auto* vkdev = dynamic_cast<VulkanRenderDevice*>(dev_r.value().get());
@@ -280,7 +280,7 @@ TEST(Msaa, SampleCountHelperRejectsNonLevels) {
 
   auto dev_r = device::create_render_device(d);
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   auto* vkdev = dynamic_cast<VulkanRenderDevice*>(dev_r.value().get());

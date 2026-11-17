@@ -137,7 +137,7 @@
 //         OpCapability DrawParameters
 //         OpDecorate %x BuiltIn BaseVertex   /   BuiltIn BaseInstance
 //     DrawParameters 是 Vulkan 1.1 的 `VkPhysicalDeviceVulkan11Features::
-//     shaderDrawParameters`。该能力没启用时驱动行为未定义：实测 SwiftShader
+//     shaderDrawParameters`。该能力没启用时驱动行为未定义：实测某些驱动
 //     打印 `UNSUPPORTED: Unsupported capability 4427` 并整帧不渲染（天空盒全黑）。
 //     逐项实验排除过的"看起来能行"的路子（全部无效）：
 //       - `-emit-spirv-directly` / `-fvk-use-gl-layout` / `-fvk-use-entrypoint-name`
@@ -3313,7 +3313,7 @@ class Emitter {
   //
   // 不用 SV_VertexID / SV_InstanceID：Slang 按 D3D 语义把它降级成
   // `VertexIndex − BaseVertex`，只要真的被用到就必然发出
-  // `OpCapability DrawParameters`；SwiftShader 不支持该能力
+  // `OpCapability DrawParameters`；并非所有驱动都支持该能力
   // （`Unsupported capability 4427`）并整帧不渲染。
   // 完整实验记录见文件头"规则 I"。
   //

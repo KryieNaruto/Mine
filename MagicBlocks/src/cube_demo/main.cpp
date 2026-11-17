@@ -5,7 +5,7 @@
 //
 // 走的是完整的分层路径,不是绕过 SDK 直接调 Vulkan:
 //
-//   L0 device     : 软件光栅设备 + 带深度的离屏目标 + 读回
+//   L0 device     : 硬件 Vulkan 设备 + 带深度的离屏目标 + 读回
 //   L1 resources  : create_buffer / create_pipeline / create_command_list / 11 类命令
 //   L2 scene      : 本 demo 只用它的渲染图与相机概念(单 pass,直接录)
 //   L3 primitives : Mat4 / Vec3 / make_look_at / make_perspective / 四元数旋转
@@ -327,7 +327,7 @@ class CubeRenderer {
   bool init(int width, int height, std::string* err) {
     dev::DeviceDesc dd;
     dd.app_name = "MagicBlocks Cube Demo";
-    // 固定走 SwiftShader:CI 与开发机行为一致,不会"在我机器上可以"。
+    // 不做软件光栅回退:没有硬件 Vulkan 设备就在这里失败,不静默降级。
     dd.require_software_rasterizer = true;
     auto dr = dev::create_render_device(dd);
     if (!dr.ok()) {

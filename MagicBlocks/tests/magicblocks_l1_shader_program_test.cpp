@@ -99,7 +99,7 @@ std::unique_ptr<dev::IRenderDevice> require_sw_device(dev::u32 in_flight = 3) {
   }
   std::unique_ptr<dev::IRenderDevice> out = r.take();
   if (!is_software_name(out->caps().device_name)) {
-    ADD_FAILURE() << "要求软件光栅设备,实际 deviceName=\"" << out->caps().device_name
+    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << out->caps().device_name
                   << "\"(不允许回退物理 GPU)";
     return nullptr;
   }

@@ -1,14 +1,10 @@
-# 运行 MagicBlocks 测试（自动配置 SwiftShader ICD）
+﻿# 运行 MagicBlocks 测试
 #
-# 为什么需要这个脚本:
-#   以管理员身份运行时,Vulkan loader **忽略** VK_DRIVER_FILES / VK_ICD_FILENAMES,
-#   只认注册表 HKLM\SOFTWARE\Khronos\Vulkan\Drivers。若 SwiftShader 的注册项
-#   丢失(换盘符、重装依赖、从别的机器 clone),所有需要设备能力的测试会一起
-#   失败并报「require_software_rasterizer=true 但没有软件光栅设备」——
-#   这看起来像代码 bug,其实是环境问题,极易误判。
+# 只接受硬件 Vulkan 设备。本项目**不做软件光栅回退**：找不到硬件设备时这里
+# 直接失败退出，而不是让需要设备能力的用例跑到 CPU 光栅上、把结果伪装成通过。
 #
-# 本脚本在**子进程环境**里设置 VK_DRIVER_FILES 后跑 ctest,不写注册表、
-# 不需要管理员权限,也不污染当前 shell。
+# 本脚本不设置 VK_DRIVER_FILES / VK_ICD_FILENAMES，也不写注册表——用哪块
+# GPU 由本机 loader 的正常发现机制决定，测试脚本不替调用方做选择。
 #
 # 用法:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\MagicBlocks\tools\run_tests.ps1
@@ -40,46 +36,34 @@ if ($BuildFirst) {
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-# ---- 定位 SwiftShader ICD JSON ----
+# ---- 硬件 Vulkan 设备检查 ----
 #
-# 候选顺序（2026-11-14 t21）：**稳定路径优先**。
-#   captain 本轮已把 SwiftShader 落到 third_party\_install\swiftshader\ 并修好注册表，
-#   旧脚本只认 swiftshader-master-*\ 下的两个路径（本机只有 .disabled），因此永远走
-#   到最后的递归兜底 —— 而兜底可能捡到 .disabled 目录，那个 ICD 指向的 .dll 并不存在。
-$icd = $null
-$candidates = @(
-  (Join-Path $repo 'third_party\_install\swiftshader\vk_swiftshader_icd.json'),
-  (Join-Path $repo 'third_party\_install\swiftshader\release\vk_swiftshader_icd.json'),
-  (Join-Path $repo 'third_party\_install\swiftshader-master\release\vk_swiftshader_icd.json'),
-  (Join-Path $repo 'third_party\_install\swiftshader-master-windows-release\vk_swiftshader_icd.json')
-)
-foreach ($c in $candidates) {
-  if (Test-Path $c) { $icd = (Resolve-Path $c).Path; break }
+# 注意 `2>&1` 的坑:vulkaninfo 会往 stderr 打 loader 的 WARNING(例如"某个 layer
+# 重复")。在 $ErrorActionPreference='Stop' 下,这些改写成 error stream 的行会被
+# 当成终止错误,让脚本在设备其实可用时直接挂掉。所以这里先把首选项退成
+# 'Continue',读完再恢复 —— 不能靠 `2>$null`,那样会连真正的失败一起吞掉。
+$vulkanInfo = Join-Path $env:SystemRoot 'System32\vulkaninfo-1-999-0-0-0.exe'
+if (-not (Test-Path $vulkanInfo)) {
+  $cmd = Get-Command 'vulkaninfo*' -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($cmd) { $vulkanInfo = $cmd.Source }
 }
-if (-not $icd) {
-  # 兜底：递归找，但**排除 .disabled** —— 那样命中的是"曾经禁用过"的残留，
-  # ICD 里写的 library_path 指向的 dll 往往已不在，设了反而让 loader 起不来。
-  $found = Get-ChildItem -Path (Join-Path $repo 'third_party\_install') -Recurse `
-             -Filter 'vk_swiftshader_icd.json' -ErrorAction SilentlyContinue |
-           Where-Object { $_.FullName -notmatch '\.disabled' } |
-           Select-Object -First 1
-  if ($found) { $icd = $found.FullName }
-}
-if (-not $icd) {
-  Write-Error "找不到 vk_swiftshader_icd.json;请先跑 tools\build-deps.py 拉取 swiftshader"
+if (-not (Test-Path $vulkanInfo)) {
+  Write-Error "找不到 vulkaninfo;装 Vulkan SDK 后重试"
 }
 
-# ★ 不要强制覆盖用户/注册表已经安排好的 ICD：
-#   本机 HKLM\SOFTWARE\Khronos\Vulkan\Drivers 已指向稳定路径，正常情况下**不需要**
-#   设 VK_ICD_FILENAMES。只有在调用方**没有**显式指定时才补上，否则会把别人特意
-#   选定的驱动悄悄换掉（尤其是有真机 GPU 时，那会让测试跑在软件光栅上还以为正常）。
-if ($env:VK_DRIVER_FILES -or $env:VK_ICD_FILENAMES) {
-  Write-Host "沿用调用方已设置的 Vulkan ICD: $(if ($env:VK_DRIVER_FILES) { $env:VK_DRIVER_FILES } else { $env:VK_ICD_FILENAMES })"
-} else {
-  $env:VK_DRIVER_FILES = $icd
-  $env:VK_ICD_FILENAMES = $icd
-  Write-Host "SwiftShader ICD: $icd"
+$previousEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+  $summary = & $vulkanInfo --summary 2>&1
+} finally {
+  $ErrorActionPreference = $previousEap
 }
+$devices = @($summary | Select-String -Pattern 'deviceType\s*=' | ForEach-Object { $_.Line.Trim() })
+$hardware = @($devices | Where-Object { $_ -notmatch 'PHYSICAL_DEVICE_TYPE_CPU' })
+if ($hardware.Count -eq 0) {
+  Write-Error "未找到硬件 Vulkan 设备，本项目不提供软件光栅回退"
+}
+Write-Host "硬件 Vulkan 设备: $($hardware -join '; ')"
 
 $exe = Join-Path $buildDirPath 'magicblocks_test.exe'
 if (-not (Test-Path $exe)) {

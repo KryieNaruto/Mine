@@ -155,7 +155,7 @@ TEST(PixelRegression, SubmitCommandListActuallyWritesPixels) {
   // render pass 不兼容等所有"静默空图"故障下失败。
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();
@@ -264,7 +264,7 @@ TEST(PixelRegression, UploadWithoutFlushIsDetectable) {
   // 它保证了"忘记 flush"这件事在测试层面是可观测的，而不是静默的。
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();

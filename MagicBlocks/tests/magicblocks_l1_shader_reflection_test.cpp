@@ -845,7 +845,7 @@ TEST(ShaderReflection, VertexStageTextureBindingIsNotMissed) {
 TEST(ShaderReflection, UiOverlayHasStorageBufferBinding) {
   // ui_overlay.vert 仍然不消费任何**真实几何**顶点缓冲，但规则 I 之后它多了一条
   // 索引流：gl_VertexIndex / gl_InstanceIndex 在 Slang 里是 Location 0/1 的
-  // `uint` 顶点属性（SV_VertexID 会逼出 OpCapability DrawParameters，SwiftShader
+  // `uint` 顶点属性（SV_VertexID 会逼出 OpCapability DrawParameters，部分驱动
   // 直接 Unsupported capability 4427 崩掉），所以顶点流是 1 条、stride 8。
   auto vi = rfl::find_vertex_input(key_of("ui_overlay.vert"));
   ASSERT_TRUE(vi.ok()) << msg(vi);

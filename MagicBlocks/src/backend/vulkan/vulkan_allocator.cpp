@@ -459,7 +459,7 @@ struct VulkanPagingAllocator::Impl {
     req.alignment = ResourceId::kPackGranularity;
     // memoryTypeBits 是「这块资源**允许**落在哪些内存类型」的位图。VMA 拿它和
     // requiredFlags 做交集挑内存类型;填 0 等于「一个都不允许」,VMA 于是必然
-    // 返回 VK_ERROR_FEATURE_NOT_PRESENT(SwiftShader 上这条 100% 复现)。
+    // 返回 VK_ERROR_FEATURE_NOT_PRESENT(任何驱动上都 100% 复现)。
     // 页是后端自造的裸内存,不对应任何 VkBuffer/VkImage,所以「全部内存类型
     // 都允许」,真正的约束交给 requiredFlags。这也是 vmaAllocateMemory 与
     // vmaCreateBuffer(它自己填 req)之间唯一的语义差别。
@@ -473,7 +473,7 @@ struct VulkanPagingAllocator::Impl {
       //
       // 用 VMA_MEMORY_USAGE_GPU_ONLY 而不是 AUTO_PREFER_DEVICE:AUTO_* 系列要求
       // 分配器建时带上 VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT 等扩展标志,
-      // 否则 VMA 直接返回 VK_ERROR_FEATURE_NOT_PRESENT(在 SwiftShader 上 100% 复现,
+      // 否则 VMA 直接返回 VK_ERROR_FEATURE_NOT_PRESENT(本机实测 100% 复现,
       // 与 size/alignment/memoryTypeBits 都无关)。传统 usage 值没有这个前提。
       aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
       aci.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;

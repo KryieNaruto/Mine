@@ -86,7 +86,7 @@ class VerifySurfaceSink final : public ui::ISceneFrameSink {
 int main(int argc, char** argv) {
   const std::string out_dir = argc > 1 ? argv[1] : ".";
 
-  // 1) 真实设备（SwiftShader 软件光栅，与 CI 一致）
+  // 1) 真实设备（硬件 Vulkan，不做软件光栅回退）
   auto dev_r = dev::create_render_device(software_device());
   if (!dev_r.ok()) {
     std::fprintf(stderr, "FAIL: 创建设备失败: %s\n", dev_r.message().c_str());

@@ -47,11 +47,6 @@ libs:
     # (EasyPainter 测试目标 / Qt 预编译)都是动态 CRT /MD → gtest.lib MT 与之相链即
     # LNK2038 RuntimeLibrary 不匹配 + LNK2005 重复符号。开共享 CRT 让 gtest 池产物归 /MD。
     options: [gtest_force_shared_crt=ON]
-  swiftshader:
-    repo: https://github.com/google/swiftshader.git
-    tag: "master"
-    build: cmake
-    options: [SWIFTSHADER_BUILD_TESTS=OFF, SWIFTSHADER_BUILD_HEADLESS=OFF, SWIFTSHADER_BUILD_VULKAN=ON]
   vma:
     repo: https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
     tag: "v3.5.0"

@@ -6,7 +6,7 @@
 // readback_rgba8),所以这个 fake 必须待在豁免范围内的文件里。
 //
 // 本目标不会被真的读回:用它的用例只验证**状态机**(Ok/Skipped/帧计数),
-// 不验证像素。像素由 SwiftShader 的真实离屏目标和 golden 负责。
+// 不验证像素。像素由真实离屏目标和 golden 负责。
 #pragma once
 
 #include <cstddef>

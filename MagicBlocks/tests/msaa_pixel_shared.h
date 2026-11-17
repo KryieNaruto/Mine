@@ -533,7 +533,7 @@ inline std::string describe_pair(const char* what, u32 base_samples, u32 msaa_sa
                                  std::size_t uniq_msaa, std::size_t differing) {
   char buf[768];
   std::snprintf(buf, sizeof(buf),
-                "\n  [%s] 像素诊断（真实软件光栅 + 真实提交 + 真实读回）\n"
+                "\n  [%s] 像素诊断（真实设备 + 真实提交 + 真实读回）\n"
                 "    覆盖率:   %ux=%.4f  %ux=%.4f   (%.4f - %.4f = %+.4f)\n"
                 "    唯一色数: %ux=%zu    %ux=%zu    (%+lld)\n"
                 "    差异像素: %zu / 总像素（两档输出是否逐字节相同: %s）\n"

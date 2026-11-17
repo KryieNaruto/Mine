@@ -87,7 +87,7 @@ Slang 允许一个模块里同时放多个入口，用 `[shader("vertex")]` / `[
 
 规则 I 要解决的是：`gl_VertexIndex` / `gl_InstanceIndex` 在 Slang 里**不能**当
 `SV_VertexID` / `SV_InstanceID` 用 —— 那会给 SPIR-V 带上 `OpCapability DrawParameters`，
-SwiftShader 直接报 `Unsupported capability 4427`，管线创建失败。
+部分驱动直接报 `Unsupported capability 4427`，管线创建失败。
 
 **最终载体：注入的 uint 顶点属性**（此前一度写成推送常量，已废弃）。
 
@@ -129,7 +129,7 @@ uint gl_InstanceIndex : INSTANCEID;  // → Location 1，4B，VK_FORMAT_R32_UINT
    `location 1`、`VK_FORMAT_R32_UINT`、偏移 0 与 4。缺失时校验层报
    `Input-08733`（格式不是 uint32）/ `Input-07904`（缺 Location 1）。
 2. **真的绑一块顶点缓冲**，内容是 `0,1,2,…`。没绑则 `VUID-vkCmdDraw-None-04007`；
-   SwiftShader 侧更糟 —— 会先打 `UNSUPPORTED: Format: 0` 再**段错误**。
+   有的驱动更糟 —— 会先打 `UNSUPPORTED: Format: 0` 再**段错误**。
    设备层为此准备了兜底索引缓冲（`VulkanRenderDevice::ensure_fallback_index_buffer`，
    64 个 uint，走 L1 分页分配器以满足 G4 零裸分配门禁）。
 3. **顶点布局必须从反射派生**，不能手抄。`res::reflect::make_vertex_layout(...)`
@@ -269,7 +269,7 @@ struct skyVSMBVertexInput {
 
 | 载体 | 结论 |
 |---|---|
-| `SV_VertexID` / `SV_InstanceID` | ✗ `OpCapability DrawParameters`，SwiftShader 报 `Unsupported capability 4427` 硬失败 |
+| `SV_VertexID` / `SV_InstanceID` | ✗ `OpCapability DrawParameters`，部分驱动报 `Unsupported capability 4427` 硬失败 |
 | 推送常量 | ✗ 推送常量是**每 draw 单值**，顶点序号是**每顶点一值**，语义上就装不下 |
 | **注入的 uint 顶点属性** | ✓ 命名与 GLSL 内建完全一致，每顶点各 4B，`VK_FORMAT_R32_UINT` |
 

@@ -209,7 +209,7 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   // UNASSIGNED-API-Version-Violation,驱动侧 VMA 走 1.0 兼容路径并破坏内部状态,
   // 表现为「创建命令列表后,设备析构时堆损坏(0xc0000374)」——
   // 一个非常难查的 bug:崩在 vkDestroyDevice,根因却在实例创建。
-  // SwiftShader 支持 1.3,请求 1.1 是安全下限。
+  // 1.1 是与 VMA 声明一致的安全下限。
   if (!create_instance(desc.enable_validation, VK_API_VERSION_1_1, &inst_, &err)) {
     return Status::InitFailed(err.empty() ? "创建 Vulkan 实例失败" : err);
   }
@@ -347,7 +347,7 @@ Status VulkanRenderDevice::init(const DeviceDesc& desc, const std::string& devic
   // 不打开会怎样（本轮实测，代价很大）：校验层每次创建 shader module 都报
   //   VUID-VkShaderModuleCreateInfo-pCode-08740: SPIR-V Capability DrawParameters
   //   was declared, but ... shaderDrawParameters ... is required
-  // 而且 SwiftShader 会**静默把这个模块当成不可用**（其 SpirvShader 只警告
+  // 而且部分驱动会**静默把这个模块当成不可用**（其 SPIR-V 前端只警告
   // "UNSUPPORTED: Unsupported capability 4427"），于是天空盒顶点着色器不产生
   // 任何覆盖 —— 画面整帧纯清屏色，没有任何其它报错。
   //
@@ -821,7 +821,7 @@ Result<std::unique_ptr<resources::ISampler>> VulkanRenderDevice::create_sampler(
     if (!replaced) known_samplers_.emplace_back(key, s.get());
     // 析构摘表:known_samplers_ 存的是裸指针,对象一析构这里就成了悬垂指针。
     // 下一个用例/下一帧反查就会读到已销毁的 VkSampler —— 校验层报
-    // "invalid VkSampler ... or has been destroyed",SwiftShader 下直接 SEH。
+    // "invalid VkSampler ... or has been destroyed",随后直接 SEH。
     // 所以必须由对象在析构时把自己从表里摘掉(按指针身份匹配,和键无关)。
     s->set_destroy_hook([this](VulkanSampler* dying) {
       auto it = std::find_if(known_samplers_.begin(), known_samplers_.end(),
@@ -852,11 +852,11 @@ Result<std::unique_ptr<resources::IPipeline>> VulkanRenderDevice::create_pipelin
   // 颜色格式:公共面只能表达"离屏默认形状"(RGBA8)。
   // 必须与 **L0 建离屏目标时的取法**同源,而不是"设备首选颜色格式"。
   //
-  // 为什么改(2026-11-11):以前这里取 `caps_.texture_formats[0]`(SwiftShader 上是
+  // 为什么改(2026-11-11):以前这里取 `caps_.texture_formats[0]`(当年实测驱动上是
   // BGRA8,枚举值 2),而 `OffscreenTarget` 用的是 `TargetDesc::format`,
   // 其默认值是 `RGBA8_UNORM`(`device/render_target.h`,枚举值 1)。
   // 两处从不同的来源取同一个字段 —— 这是"派生与目标分叉"的结构性隐患:
-  // SwiftShader 恰好把 RGBA8 排在 texture_formats[0] 之外,只要换实现或换顺序就会翻车。
+  // 驱动若把 RGBA8 排在 texture_formats[0] 之外,换实现或换顺序就会翻车。
   //
   // ⚠️ 但请注意:这不是天空盒那 8 条像素用例全清的根因。实测改完之后
   // `[pipeline] ... color_format=1` 与改之前完全一样(1 本来就是 RGBA8_UNORM,

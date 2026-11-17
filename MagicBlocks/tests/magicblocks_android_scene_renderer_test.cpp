@@ -75,9 +75,9 @@ namespace mb = magicblocks;
 
 namespace {
 
-// ---- 软件光栅设备 ----------------------------------------------------------
+// ---- 软件光栅强筛设备 ------------------------------------------------------
 //
-// 为什么强筛 SwiftShader/llvmpipe 而不用物理 GPU：这组用例验的是"C++ 侧
+// 为什么强筛软件光栅(而非物理 GPU)：这组用例验的是"C++ 侧
 // 数据链路对不对"，不是显卡兼容性。混进物理驱动会让同一份断言在不同 CI
 // 机器上给出不同结论，而且抢 GPU 会干扰本机其它验证。
 bool is_software_name(const std::string& n) {
@@ -1336,7 +1336,7 @@ std::unique_ptr<mbp::ILoadedModel> make_test_model(std::string* err, mb::device:
 // 因为单值成员表达不了"item A 用槽 0、item B 用槽 1"。
 TEST(SceneRendererSceneItem, ItemsCarryIndependentModelAndMaterial) {
   auto dev = require_sw_device();
-  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  if (!dev) GTEST_SKIP() << "无软件光栅设备(本项目不提供回退)";
 
   auto table = mbp::create_material_table();
   ASSERT_NE(table, nullptr);
@@ -1416,7 +1416,7 @@ TEST(SceneRendererSceneItem, ItemsCarryIndependentModelAndMaterial) {
 // 所以那条在 AVD 上用 CLI 跑，见任务报告里的命令。
 TEST(SceneRendererSceneItem, ChangingItemMaterialSwitchesLookWithoutRedraw) {
   auto dev = require_sw_device();
-  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  if (!dev) GTEST_SKIP() << "无软件光栅设备(本项目不提供回退)";
 
   auto table = mbp::create_material_table();
   ASSERT_NE(table, nullptr);
@@ -1467,7 +1467,7 @@ TEST(SceneRendererSceneItem, ChangingItemMaterialSwitchesLookWithoutRedraw) {
 // 笼统的 "set_scene_items 失败" 等于让人回去逐行二分。
 TEST(SceneRendererSceneItem, InvalidInputsFailWithLocatableMessages) {
   auto dev = require_sw_device();
-  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  if (!dev) GTEST_SKIP() << "无软件光栅设备(本项目不提供回退)";
 
   auto table = mbp::create_material_table();
   ASSERT_NE(table, nullptr);
@@ -1543,7 +1543,7 @@ TEST(SceneRendererSceneItem, InvalidInputsFailWithLocatableMessages) {
 // 时"不同"反而会绿。只有钉住"各自等于自己的期望值"才同时排掉这三类错。
 TEST(SceneRendererSceneItem, InstanceAttribsCarryEachItemsOwnMaterial) {
   auto dev = require_sw_device();
-  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  if (!dev) GTEST_SKIP() << "无软件光栅设备(本项目不提供回退)";
 
   auto table = mbp::create_material_table();
   ASSERT_NE(table, nullptr);
@@ -1747,7 +1747,7 @@ mbp::MaterialDesc make_transparent_desc() {
 // transparent_item_count() 与 record_pbr_scene 用的是同一个真源。
 TEST(SceneRendererTransparency, FollowsEachItemsOwnMaterialNotGlobalCache) {
   auto dev = require_sw_device();
-  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  if (!dev) GTEST_SKIP() << "无软件光栅设备(本项目不提供回退)";
   auto table = mbp::create_material_table();
   ASSERT_NE(table, nullptr);
   std::string merr;
@@ -1857,7 +1857,7 @@ TEST(SceneRendererTransparency, FollowsEachItemsOwnMaterialNotGlobalCache) {
 // 现在先钉住"不许静默降级"这个当下正确的事实。
 TEST(SceneRendererTransparency, MixedOpaqueAndTransparentIsRejectedLoudly) {
   auto dev = require_sw_device();
-  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  if (!dev) GTEST_SKIP() << "无软件光栅设备(本项目不提供回退)";
   auto table = mbp::create_material_table();
   ASSERT_NE(table, nullptr);
   std::string merr;
@@ -2075,7 +2075,7 @@ TEST(SceneRendererInstanceUpload, ProbeStartsAtZeroAndIsReadOnly) {
 #if defined(_WIN32)
 TEST(SceneRendererPipelines, ModelPipelineActuallyBuildsOnDevice) {
   auto dev = require_sw_device();
-  if (!dev) GTEST_SKIP() << "无 SwiftShader 设备";
+  if (!dev) GTEST_SKIP() << "无软件光栅设备(本项目不提供回退)";
   auto* vkdev = dynamic_cast<mb::backend::VulkanRenderDevice*>(dev.get());
   if (vkdev == nullptr) GTEST_SKIP() << "需要 VulkanRenderDevice 才能按形状建管线";
 

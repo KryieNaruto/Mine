@@ -123,7 +123,7 @@ VkFormat vk_format_of(device::Format f);
 //
 //   设备报告的 caps.supported_msaa_levels 原先只来自
 //   VkPhysicalDeviceLimits::framebufferColorSampleCounts / framebufferDepthSampleCounts,
-//   那是**设备全局上限**,与具体格式无关。SwiftShader 上实测:
+//   那是**设备全局上限**,与具体格式无关。当年实测:
 //     全局限制含 8x,但 VK_FORMAT_B8G8R8A8_UNORM 只支持 1x|4x。
 //   于是 caps 报"支持 8x" → UI 让用户选 8x → vkCreateImage 失败(验证层只打印
 //   不拦,vkCreateImage 仍返回 VK_SUCCESS) → 用户以为开了 8x,棱边照旧锯齿,

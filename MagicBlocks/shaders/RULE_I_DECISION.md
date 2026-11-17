@@ -18,7 +18,7 @@ push constant 是**每次 draw 一份**的常量块。它天然无法表达"每�
 
 把这两个塞进 push constant，结果是**一次 drawcall 内所有顶点读到同一对索引** ⇒ 四个顶点全部塌缩到同一个位置、所有实例读到同一条数据。唯一"能用"的办法是拆成 `N × 4` 次 draw，每次 push 一对索引——这会摧毁合批，正是本项目要消灭的东西。
 
-所以规则 I 的载体**只能是顶点属性**（或 builtin，但 builtin 被 SwiftShader 拒收，见下）。
+所以规则 I 的载体**只能是顶点属性**（或 builtin，但 builtin 被部分驱动拒收，见下）。
 
 ## 有效方案
 
@@ -35,7 +35,7 @@ struct uiOverlayVSMBVertexInput {
 
 ## 为什么不能用 builtin（历史验证，仍然有效）
 
-SwiftShader 报 `UNSUPPORTED: Unsupported capability 4427`。以下选项**全部无效**，已逐一实测：
+部分驱动报 `UNSUPPORTED: Unsupported capability 4427`。以下选项**全部无效**，已逐一实测：
 `-profile glsl_450`、`-capability spirv_1_3`、`-restrictive-capability-check`、
 `-fvk-use-gl-layout`、`-fvk-use-dx-layout`、`-emit-spirv-via-glsl`、`-ignore-capabilities`。
 手工删 `OpCapability DrawParameters` 会让 `spirv-val` 硬报错（capability 与 `BuiltIn BaseVertex` 强绑定）。

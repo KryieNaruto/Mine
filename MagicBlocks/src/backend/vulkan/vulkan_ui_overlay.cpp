@@ -541,7 +541,7 @@ Status UiOverlayPass::ensure_pipeline() {
   //   Location 1  uint gl_InstanceIndex
   // 这是"规则 I"注入的索引载体（见 shaders/CONVENTIONS.md）：Slang 侧用
   // [[vk::location(0)]] in uint vid 之类显式接收，因为它们不用 SV_VertexID
-  // （SwiftShader 不支持 drawParameters，见工具链记录）。
+  // （drawParameters 能力不是所有驱动都有，见工具链记录）。
   //
   // 之前这里是空 vi，后果分两级：
   //   1) 校验层每次都报 VUID-VkGraphicsPipelineCreateInfo-Input-07904

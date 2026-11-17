@@ -47,7 +47,7 @@ bool is_software_name(const std::string& n) {
          n.find("lavapipe") != std::string::npos;
 }
 
-// 软件光栅设备 + 显式指定 in-flight 帧数(默认 3,合法 {2,3})。
+// 软件光栅强筛 + 显式指定 in-flight 帧数(默认 3,合法 {2,3})。
 // 显式指定是必要的:本文件要证明"份数跟着 in_flight_frames 走",
 // 用默认值 3 只能证明"等于 3",不能证明"跟着设备走"。
 std::unique_ptr<mb::device::IRenderDevice> require_sw_device(res::u32 in_flight) {
@@ -62,7 +62,7 @@ std::unique_ptr<mb::device::IRenderDevice> require_sw_device(res::u32 in_flight)
   }
   std::unique_ptr<mb::device::IRenderDevice> dev = r.take();
   if (!is_software_name(dev->caps().device_name)) {
-    ADD_FAILURE() << "要求软件光栅设备,实际 deviceName=\"" << dev->caps().device_name << "\"";
+    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << dev->caps().device_name << "\"";
     return nullptr;
   }
   // 与 magicblocks_l1_descriptor_test.cpp 同口径:VMA 是分页分配器,先预取页。
@@ -299,7 +299,7 @@ TEST(DescriptorRing, OutOfRangeSlotFailsLoudWithoutClampingToZero) {
 // 未定义行为,校验层不报。这里手工把槽位置成"在飞持有",验证写入被拒绝。
 //
 // 手工置位而不是真的提交:真要造出"提交了但 fence 未确认"的状态需要可控的
-// GPU 队列时序,在软件光栅上不可靠。而 holds_gpu_data 恰恰是提交路径唯一写入
+// GPU 队列时序在软件光栅上不可靠。而 holds_gpu_data 恰恰是提交路径唯一写入
 // 的那个标记(vulkan_device_frame.cpp),所以直接置它就是精确模拟。
 TEST(DescriptorRing, WriteIntoInFlightSlotIsRejected) {
   auto d = require_sw_device(3);

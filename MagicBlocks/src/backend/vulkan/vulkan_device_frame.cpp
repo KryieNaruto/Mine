@@ -165,7 +165,7 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
   // gl_VertexIndex 是 **Location 0 的 uint 顶点属性**。Vulkan 规定
   //   「vertex shader 入口引用到的 binding 必须有绑定（可以为 VK_NULL_HANDLE 缓冲）」
   // （VUID-vkCmdDraw-None-04007）。旧代码里有调用方不绑任何顶点缓冲就画（GLSL 时代
-  // gl_VertexIndex 是驱动内建，合法），现在会撞这条 VUID；而 SwiftShader 在
+  // gl_VertexIndex 是驱动内建，合法），现在会撞这条 VUID；而驱动在
   // 顶点布局里有未绑定 binding 时会读到无效数据并**段错误**，
   // 上层只能看到 SEH 0xc0000005，完全看不出与顶点绑定有关。
   //
@@ -562,7 +562,7 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         // 为什么必须有这一步：fullscreenVS/l2SceneVS/uiOverlayVS/skyVS 的
         // gl_VertexIndex 现在是 Location 0 的 uint 顶点属性，Vulkan 要求
         // 「入口引用到的 binding 必须有绑定」（VUID-vkCmdDraw-None-04007）。
-        // 不补的话 SwiftShader 会读到无效顶点数据并**段错误**。
+        // 不补的话驱动会读到无效顶点数据并**段错误**。
         // 对 sky 那条"只靠内建序号出图"的路径，绑 0,1,2 恰好就是它要的语义。
         if (bound_vertex_bindings.find(0) == bound_vertex_bindings.end() &&
             current_pipeline_binds_location0) {

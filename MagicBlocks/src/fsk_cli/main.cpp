@@ -22,7 +22,7 @@
 //   reproduce —— 用流里的参数**重新生成**同一串事件，再跑一遍（验"输入→流→帧"）。
 // 两者的 PNG 都必须与录制帧逐像素一致（A8）。
 //
-// 退出码：0 成功 · 1 运行失败 · 2 参数错误 · 3 需要提权让 loader 看到 SwiftShader。
+// 退出码：0 成功 · 1 运行失败 · 2 参数错误。
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -105,7 +105,7 @@ void print_usage() {
       "  magicblocks-fsk-cli reproduce --replay cap.fsk [--verify] --output out.png\n"
       "  magicblocks-fsk-cli dump      --replay cap.fsk [--json]\n"
       "\n"
-      "退出码: 0 成功 · 1 运行失败 · 2 参数错误 · 3 需要提权让 loader 看到 SwiftShader\n");
+      "退出码: 0 成功 · 1 运行失败 · 2 参数错误\n");
 }
 
 bool take_value(int argc, char** argv, int* i, const char* flag, std::string* out) {
@@ -549,7 +549,7 @@ dev::DeviceDesc software_desc() {
   dev::DeviceDesc d;
   d.backend = dev::BackendType::Vulkan;
   d.enable_validation = false;
-  // 要求软件光栅器：golden 必须跨机器可复现（与 L0/L2/L3 CLI 同口径）。
+  // 不做软件光栅回退：没有硬件 Vulkan 设备就失败（与 L0/L2/L3 CLI 同口径）。
   d.require_software_rasterizer = true;
   return d;
 }

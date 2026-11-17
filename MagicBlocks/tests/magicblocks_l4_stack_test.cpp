@@ -924,7 +924,7 @@ PixelStats analyze(const std::vector<std::uint8_t>& rgba, int w, int h,
 
 
 // 测试侧的设备描述（l3_cli 里同名函数是文件内静态的，库外不可见）。
-// 要求软件光栅器：CI 无 GPU，且 SwiftShader 跨机器可复现，像素断言才有意义。
+// 要求软件光栅器：CI 无 GPU；本项目不提供回退，本机只有硬件 GPU 时这组就是红项。
 dev::DeviceDesc software_desc() {
   dev::DeviceDesc d;
   d.backend = dev::BackendType::Vulkan;
@@ -2773,7 +2773,7 @@ TEST(StackCellOrder, InnerBufferIsDistinctWhenOrdersDiffer) {
 // 改造前 upload_instances() 第一行是无条件 `slot->reset()`，在 L0 的 submit
 // 异步化之后会在"上一帧已提交、GPU 可能仍在读"时销毁 VkBuffer。
 // 由于 build_instances() 在所有调用点上都先于本帧 submit，这是**严格帧序**
-// 的必现 UAF，不是竞态；SwiftShader 太快所以此前从未崩出症状。
+// 的必现 UAF，不是竞态；此前用的驱动太快所以从未崩出症状。
 //
 // 修复后：实例缓冲按 in_flight_count() 建 N 格环，每帧用 slot_for_frame(frame_index())
 // 选格，并在绑定前 wait_slot(slot) 等该槽上一轮的提交完成。
@@ -3020,7 +3020,7 @@ TEST(StackInstanceSlotRing, NegativeControlDetectsDestroyWhileInFlight) {
   //      绑定给 GPU 的**缓冲的票据压进当前槽的退休栈，`~VulkanBuffer`
   //      （vulkan_buffer.cpp:106-112）据此**推迟** `vkDestroyBuffer`。
   //      所以判据应当是"退休栈里确实多了这个句柄"，而不是"有没有报错"——
-  //      SwiftShader 对已删除 VkBuffer 的读取不一定报 VUID（实测 0 条 ERROR），
+  //      软件光栅对已删除 VkBuffer 的读取不一定报 VUID（实测 0 条 ERROR），
   //      用报错数当判据在这台设备上是**恒假**的。
   //
   // 前置条件要补齐，否则报的是别的 VUID：binding 0（网格顶点）与 push constant
@@ -3090,7 +3090,7 @@ TEST(StackInstanceSlotRing, NegativeControlDetectsDestroyWhileInFlight) {
   const std::uint32_t after = device->validation_error_count();
   // 校验层报错数只作为**附加**观测，**不是**判据（判据是上面的退休栈断言）。
   //
-  // 实测：SwiftShader 对"销毁在飞缓冲"给出 0 条 ERROR（before=0 after=0）。
+  // 实测：软件光栅对"销毁在飞缓冲"给出 0 条 ERROR（before=0 after=0）。
   // 所以">=before"在本仓是**常态**，不是异常 —— 这里只在**真报了错**时提示一句
   // （说明这台设备比预期更能查，是好消息），其余情况保持安静，避免每次健康跑批
   // 都往 stderr 吐一行会被误当成失败的噪音。

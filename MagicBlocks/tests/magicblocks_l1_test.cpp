@@ -57,7 +57,7 @@ dev::DeviceDesc sw_desc() {
   return d;
 }
 
-// L1 用例统一入口:仍是软件光栅(SwiftShader 强筛,绝不回退物理 GPU)。
+// L1 用例统一入口:仍是软件光栅强筛(绝不回退物理 GPU;本项目不提供回退后端)。
 std::unique_ptr<dev::IRenderDevice> require_sw_device() {
   auto r = dev::create_render_device(sw_desc());
   if (!r.ok()) {
@@ -66,7 +66,8 @@ std::unique_ptr<dev::IRenderDevice> require_sw_device() {
   }
   std::unique_ptr<dev::IRenderDevice> d = r.take();
   if (!is_software_name(d->caps().device_name)) {
-    ADD_FAILURE() << "要求软件光栅设备,实际 deviceName=\"" << d->caps().device_name << "\"";
+    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << d->caps().device_name
+                  << "\"(本机只有硬件 GPU,不做软件光栅回退)";
     return nullptr;
   }
   return d;
@@ -75,7 +76,7 @@ std::unique_ptr<dev::IRenderDevice> require_sw_device() {
 // 一段最小的"合法图形管线描述"。
 //
 // SPIR-V 必须来自真实编译产物:凭手写"看起来像头"的字节骗 vkCreateShaderModule,
-// SwiftShader 会直接崩在测试进程里(实测 SEH 0xc0000005 / "Id is 0")。
+// 软件光栅当年会直接崩在测试进程里(实测 SEH 0xc0000005 / "Id is 0")。
 // 这里直接用 build 时由 shaders/embed_shaders.py 生成的引擎内嵌着色器(R6 的通路),
 // L1 只校验管线对象与光栅/深度状态映射,不重复验证着色器本身。
 res::PipelineDesc graphics_desc() {
@@ -102,7 +103,7 @@ res::PipelineDesc graphics_desc() {
   // 于是这份硬编码立刻变成两处违规：
   //     Input-08733: Location 0 是 R32G32B32_SFLOAT，shader 要 uint32；
   //     Input-07904: 缺 Location 1（v.gl_InstanceIndex）。
-  // 更要命的是 SwiftShader 在格式对不上时会去查 VK_FORMAT_UNDEFINED，
+  // 更要命的是软件光栅在格式对不上时会去查 VK_FORMAT_UNDEFINED，
   // 打一行 "UNSUPPORTED: Format: 0" 后**段错误** —— SELinux 上层只看到
   // SEH 0xc0000005，完全看不出跟"顶点布局"有关，排查代价极高。
   //
@@ -1478,7 +1479,7 @@ TEST(PipelineSampledTexture, RecordsIntoCommandStream) {  auto d = require_sw_de
 // 改造后:submit 只是把命令压进本槽队列就返回,GPU 可能还在跑。
 //         于是"我把这块缓冲/这一页丢掉"与"GPU 还在读它"之间**必须**
 //         有显式的在途保护,否则就是 use-after-free —— 而这种 UAF 在
-//         SwiftShader 上常常**不崩也不报 validation**,只是像素偶发错误。
+//         软件光栅上常常**不崩也不报 validation**,只是像素偶发错误。
 //
 // 这两条用例不测"能不能跑",测的是"保护到底有没有接线":
 //   1. BufferLifecycleAcrossFrameRing —— N+2 帧:同一块缓冲被连续 N+2 帧
@@ -1775,7 +1776,7 @@ TEST(SyncModel, UiAndSdkChannelsStayIndependent) {
   // 于是**必须**声明布局并绑缓冲,否则校验层报:
   //     Input-08733: Location 0 的格式不是 uint32
   //     Input-07904: 缺 Location 1(v.gl_InstanceIndex)
-  // 而 SwiftShader 在格式对不上时会去查 VK_FORMAT_UNDEFINED,打一行
+  // 而软件光栅在格式对不上时会去查 VK_FORMAT_UNDEFINED,打一行
   // "UNSUPPORTED: Format: 0" 然后**段错误** —— 进程直接消失,看不出跟布局有关。
   //
   // 布局不再手写:它来自 slang 反射,这样"期望形状"和"产物"共用同一个权威来源

@@ -60,7 +60,7 @@ enum class VertexFormat : std::uint8_t {
   // 单个无符号 32 位整数(R32_UINT)。
   //
   // 为规则 I 而加:GLSL 的 gl_VertexIndex / gl_InstanceIndex 在 Slang 里**不能**
-  // 落成 SV_VertexID/SV_InstanceID(会带上 OpCapability DrawParameters,SwiftShader
+  // 落成 SV_VertexID/SV_InstanceID(会带上 OpCapability DrawParameters,部分驱动
   // 直接拒收),也**不能**走 push constant(逐 draw 的容器装不下逐顶点的值)。
   // 唯一可行的载体是顶点属性,于是把这两个内建名原样注入成顶点输入,类型 uint。
   // 引擎侧喂一个内容为 0,1,2,… 的 uint32 缓冲即可,格式必须原样是 R32_UINT

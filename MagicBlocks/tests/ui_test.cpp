@@ -9,7 +9,7 @@
 //   Offscreen.*      spec §5.5 离屏路径 + §10 验收门 5(golden)
 //   UiApp.*          装配后的整链行为(G7 切后台、旋转)
 //
-// 纪律(与 L0 测试一致):缺 SwiftShader 时**失败**不 SKIP;不静默降级。
+// 纪律(与 L0 测试一致):缺软件光栅设备时**失败**不 SKIP;不静默降级。
 #include <gtest/gtest.h>
 
 #include <algorithm>

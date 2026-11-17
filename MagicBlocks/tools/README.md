@@ -12,8 +12,7 @@
 | `check_png_content.py` | PNG 内容检查 |
 | `verify_model_renders.py` | 模型渲染像素断言 |
 | `fetch-assets.ps1` | 资源获取 |
-| `register_swiftshader_icd.ps1` | 注册 SwiftShader ICD |
-| `vulkan_env.ps1` / `.sh` | Vulkan 环境变量 |
+| `vulkan_env.ps1` / `.sh` | 校验本机 Vulkan 硬件设备（无软件光栅回退） |
 
 ## 门禁脚本在哪
 

@@ -103,7 +103,7 @@ Idle → Acquire → Record → Submit → Presented → 推进帧号
 
 - 壳层的 Compose 合成与 SDK 的第二条上屏路径互相打架;
 - 要在 SDK 里模拟壳层的 frame pacing,做不对;
-- 平台差异(Windows 的 `vkQueuePresentKHR` 有,vulkan-swiftshader 没有)漏进 SDK。
+- 平台差异(Windows 的 `vkQueuePresentKHR` 有,当年的软件 ICD 没有)漏进 SDK。
 
 现在 SDK 只管"把这帧场景画到这块内存上",别的一概不管。
 
@@ -187,11 +187,11 @@ python tools\check_ui_single_submit.py --root MagicBlocks
 python -m unittest discover -s tools\tests -p "test_ui_check_scripts.py"
 ```
 
-测试纪律(与 L0 一致):**缺 SwiftShader 是 FAIL,不是 SKIP**;绝不回退物理 GPU。
+测试纪律(与 L0 一致):**缺软件光栅设备是 FAIL,不是 SKIP**;绝不回退物理 GPU。
 
 ## 9. 本轮验证结果
 
-`magicblocks-sink-verify` 用**真实 Vulkan(SwiftShader)** 把一帧场景渲染到
+`magicblocks-sink-verify` 用**真实 Vulkan(软件光栅，历史环境)** 把一帧场景渲染到
 一块外部 surface 上,断言:
 
 ```

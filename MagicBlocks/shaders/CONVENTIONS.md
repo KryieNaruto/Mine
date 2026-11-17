@@ -147,7 +147,7 @@ OpDecorate %gl_BaseVertex BuiltIn BaseVertex
 （因为 `gl_BaseVertex = gl_VertexIndex - vertexIndex`，它要还原顶点号就得减你传入的 base vertex；
 旧 push constant 方案里这个 `vertexIndex` 来自 push constant，现在来自顶点属性，结论不变）
 
-SwiftShader 报 `UNSUPPORTED: Unsupported capability 4427`，**整帧不渲染**。
+部分驱动报 `UNSUPPORTED: Unsupported capability 4427`，**整帧不渲染**。
 
 ### 无解的验证记录（不要重试这些）
 

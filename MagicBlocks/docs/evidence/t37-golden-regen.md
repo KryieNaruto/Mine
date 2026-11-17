@@ -80,7 +80,7 @@ mtime `2026-11-16 13:27–13:28`，`git status` 显示为 `??`（未跟踪）。
 **背景占比与颜色种数四项与 2026-11-11 首版完全一致** —— 这独立证明
 `81ff884` 的改动只换了行序、没有改内容（整数集合不变，只是行排列变了）。
 
-生成环境：Windows + SwiftShader（`$env:TEMP\t1-swiftshader` 下的 ICD），
+生成环境：Windows + SwiftShader（历史环境，`$env:TEMP\t1-swiftshader` 下的 ICD；本机已不再提供软件光栅），
 清屏色 `#0f121a`，CLI 为 `.probe-t37/wt/MagicBlocks/build-t37/magicblocks-l3-cli.exe`。
 
 ### 1.2 全绿原始输出（`--gtest_filter=StackGolden.*`）

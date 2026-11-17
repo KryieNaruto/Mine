@@ -60,16 +60,16 @@ tools/                          环境脚本
 
 ## 构建
 
-需要 CMake ≥ 3.22、Ninja、C++20 编译器、Vulkan SDK（含 `glslc`）、Python 3。
-第三方依赖从 `third_party/_install/` 取（`googletest`、`vma`、`swiftshader`）。
+需要 CMake ≥ 3.22、Ninja、C++20 编译器、Vulkan SDK（含 `glslc`）、Python 3，
+以及**一块硬件 Vulkan 设备**。第三方依赖从 `third_party/_install/` 取（`googletest`、`vma`）。
+
+本项目**不做软件光栅回退**：没有硬件 Vulkan 设备时 `tools/run_tests.ps1` 与
+`tools/vulkan_env.ps1` 直接报错「未找到硬件 Vulkan 设备，本项目不提供软件光栅回退」。
 
 ```powershell
-# 让 loader 能找到 SwiftShader（需要管理员；只写注册表指向 third_party 里的 ICD，不改动其内容）
-powershell -ExecutionPolicy Bypass -File tools\register_swiftshader_icd.ps1
-
 cmake -S MagicBlocks -B MagicBlocks\build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build MagicBlocks\build
-ctest --test-dir MagicBlocks\build --output-on-failure
+tools\run_tests.ps1 -BuildDir build
 ```
 
 ## CLI（无头离屏）
@@ -84,7 +84,11 @@ magicblocks-l0-cli render --width 320 --height 240 --frame-index 0 --output out.
 
 `--frame-index` 参与像素相位：`0` 与 `1` 的输出**不同**，同一 index 逐像素可复现。
 
-退出码：`0` 成功 · `1` 运行失败 · `2` 参数错误 · `3` 需要提权才能让 loader 看到 SwiftShader。
+> 上面两行 golden 是**在软件光栅上产出的历史基线**，与当前硬件 GPU 的像素输出
+> 不完全一致——这正是 `Offscreen.MatchesGolden` / `L2Golden.MatchesL2Baseline`
+> 等 golden 用例长期红的原因，属于已知既有红项，不在设备选择逻辑的修复范围内。
+
+退出码：`0` 成功 · `1` 运行失败 · `2` 参数错误。
 
 ## 测试
 
@@ -118,23 +122,32 @@ python tools/check_scene_no_clock.py     --root MagicBlocks   # L2 场景层不�
 - **读回行序**：`vkCmdCopyImageToBuffer` 产出的第 0 行是图像**底部**行，
   `readback_rgba8` 必须逐行翻转成「自左上角」，否则整幅图上下颠倒。
 
-## 设备选择与 SwiftShader
+## 设备选择
 
-本机枚举顺序为 `GPU0 = RTX 5060`、`GPU1 = SwiftShader`，且顺序不受保证。
-SDK **不做** `devices[0]`，而是强筛软件光栅（`VK_PHYSICAL_DEVICE_TYPE_CPU` 或
-`deviceName` 含 `SwiftShader`/`llvmpipe`/`lavapipe`）；`require_software_rasterizer=true`
+本机枚举顺序为 `GPU0 = RTX 5060`，且顺序不受保证。SDK **不做** `devices[0]`，
+而是强筛软件光栅（`VK_PHYSICAL_DEVICE_TYPE_CPU` 或 `deviceName` 含
+`SwiftShader`/`llvmpipe`/`lavapipe`）；`require_software_rasterizer=true`
 时找不到就返回 `Unsupported`，**绝不**回退到物理 GPU。
 
-`VK_EXT_memory_budget` 在 SwiftShader 上**不存在**（实测扩展共 83 个，无此项），
+> 本项目**不提供软件光栅后端**：`swiftshader` 依赖已从 `third_party/deps.yaml`
+> 移除，本机也不再注册它的 ICD。`require_software_rasterizer=true` 保留为
+> L0 设备层的**筛选契约**（强筛 CPU 设备、绝不静默降级），不是可用的运行模式。
+
+`VK_EXT_memory_budget` 在 CPU 型 ICD 上**不存在**（实测扩展共 83 个，无此项），
 因此 `DeviceCaps` 的内存预算双来源：有扩展时取 `heapBudget` 之和，
 否则取 `VkMemoryHeap.size` 之和，并由 `memory_budget_from_extension` 标明来源。
 
-### 提权下的 loader 行为
+### loader 的 ICD 发现
 
-以管理员运行时，Vulkan loader **忽略** `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`，
-只认注册表 `HKLM\SOFTWARE\Khronos\Vulkan\Drivers`。`tools/register_swiftshader_icd.ps1`
-就是按这条主路径注册（只写注册表，不碰 `third_party/` 内容）。非管理员环境改用
-`tools/vulkan_env.ps1` 设置 `VK_DRIVER_FILES`。
+Windows 上 Vulkan loader 的 ICD 来源有两条，本项目两条都不碰：
+
+- **驱动自带的 manifest**（`C:\Windows\System32\DriverStore\FileRepository\nvle.inf_*\nv-vk64.json`），
+  由显卡驱动安装器维护，与注册表无关；
+- 注册表 `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` 下显式登记的条目。
+
+`tools/vulkan_env.ps1` / `run_tests.ps1` **不设置** `VK_DRIVER_FILES` /
+`VK_ICD_FILENAMES`，也不写注册表：用哪块 GPU 交给 loader 的正常发现机制，
+脚本只负责校验「确实有硬件设备」，没有就失败退出。
 
 ## 图像朝向契约
 
@@ -150,10 +163,10 @@ SDK **不做** `devices[0]`，而是强筛软件光栅（`VK_PHYSICAL_DEVICE_TYP
 
 ## Linux
 
-`apt install mesa-vulkan-drivers`（提供 `lavapipe`，ICD 在
-`/usr/share/vulkan/icd.d/lvp_icd.*.json`），然后 `source tools/vulkan_env.sh`。
-golden 跨驱动共享同一份基线：lavapipe 与 SwiftShader 都必须比对通过
-（≤1% 像素差 + 上述结构化断言）。无 X11 时窗口用例由平台条件编译排除（GUI 通路由 Windows 覆盖）。
+`apt install mesa-vulkan-drivers`（提供 `lavapipe`），然后 `source tools/vulkan_env.sh`
+校验硬件设备。注意 `vulkan_env.sh` 只做校验、不设置 ICD 选择变量——本项目
+不把测试跑到 lavapipe 上。golden 基线跨驱动共享同一份（≤1% 像素差 + 上述结构化断言）。
+无 X11 时窗口用例由平台条件编译排除（GUI 通路由 Windows 覆盖）。
 
 ## 与 L3 的衔接
 

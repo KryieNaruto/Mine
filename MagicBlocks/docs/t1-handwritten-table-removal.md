@@ -250,7 +250,7 @@ DefaultPath_UiOffscreenRealSizeEdgeAntialiases}`。
 $env:VULKAN_SDK='E:\env\VulkanSDK\1.4.357.0'
 powershell -File MagicBlocks\tools\build.ps1 -BuildDir <wt>\build-t1
 
-# 2) 全量测试（SwiftShader ICD 只在 PATH 上，不设 VK_ICD_FILENAMES）
+# 2) 全量测试（当轮用 SwiftShader ICD 置于 PATH，未设 VK_ICD_FILENAMES；此环境已废弃）
 $env:PATH = "$env:TEMP\t1-swiftshader;$env:PATH"
 <wt>\build-t1\magicblocks_test.exe
 ```

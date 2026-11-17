@@ -413,8 +413,7 @@ dev::DeviceDesc software_desc() {
   dev::DeviceDesc d;
   d.backend = dev::BackendType::Vulkan;
   d.enable_validation = false;
-  // 要求软件光栅器:CI 无 GPU,且 SwiftShader 的行为跨机器可复现,
-  // golden 才有意义。
+  // 不做软件光栅回退:没有硬件 Vulkan 设备就失败,golden 才有意义。
   d.require_software_rasterizer = true;
   return d;
 }
@@ -3550,7 +3549,7 @@ int cmd_blocks_sim(const Args& args) {
     return 1;
   }
   // 第三个参数是 **MSAA 采样数**，必须与离屏目标的 samples 一致 ——
-  // 传错(比如写死 2)会和目标不匹配，SwiftShader 直接拒绝该采样数，
+  // 传错(比如写死 2)会和目标不匹配，驱动直接拒绝该采样数，
   // 表现是 fence 超时而不是一条清楚的报错。
   if (auto s = renderer->create(device, &meshes, static_cast<std::uint32_t>(args.msaa));
       !s.ok()) {

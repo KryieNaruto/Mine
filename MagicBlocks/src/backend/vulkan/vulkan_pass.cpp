@@ -107,7 +107,7 @@ VkRenderPass create_pass(VkDevice device, const PassShape& shape, std::string* e
   // subpass 依赖(2026-11-11 补全:原来只有 1 条 EXTERNAL→0,缺出口依赖与深度写 mask)。
   //
   // ⚠️ **入口依赖 EXTERNAL→0 只能补、不能删**:没有它,loadOp=CLEAR 与随后的着色写入
-  // 之间没有任何同步点,Vulkan 规范里这是"隐性竞争",SwiftShader 上表现为整片被清掉
+  // 之间没有任何同步点,Vulkan 规范里这是"隐性竞争",实测表现为整片被清掉
   // (画不出东西),而且**不会报错** —— 与"render pass 不兼容"同属最难查的一类。
   //
   // 三条依赖各管一件事:

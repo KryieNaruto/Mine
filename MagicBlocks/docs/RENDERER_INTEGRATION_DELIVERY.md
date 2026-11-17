@@ -54,7 +54,7 @@
 | `SceneRendererCubePipeline.CubeLayoutIsFortyEightBytePrimVertex` | 语句级 | 立方体布局 = 48B + 4 属性 + `offsetof` |
 | `SceneRendererModelPipeline.CubeAndModelShareIdenticalVertexLayout` | 语句级 | cube 与 model 布局**逐字段相同**（语义反转：旧断言要求"必须不同"） |
 | `SceneRendererPbrPipeline.InstanceStreamStartsAtLocation4NotShifted` | 语句级 | 实例流**绝对起点 = 4**（详见第四节） |
-| `SceneRendererSceneItem.ItemsCarryIndependentModelAndMaterial` | 设备（SwiftShader） | 2 模型 / 2 材质各自绑定不串台 |
+| `SceneRendererSceneItem.ItemsCarryIndependentModelAndMaterial` | 设备（软件光栅，历史环境） | 2 模型 / 2 材质各自绑定不串台 |
 | `SceneRendererSceneItem.InstanceAttribsCarryEachItemsOwnMaterial` | 设备 | 逐 item 断言**各自期望值**（红/蓝、粗糙度、金属度），不是"两者不同" |
 | `SceneRendererSceneItem.ChangingItemMaterialSwitchesLookWithoutRedraw` | 设备 | 改槽位即可换观感，不需要重建场景 |
 | `SceneRendererSceneItem.InvalidInputsFailWithLocatableMessages` | 设备 | 4 类非法输入各自报出**可定位**信息 |

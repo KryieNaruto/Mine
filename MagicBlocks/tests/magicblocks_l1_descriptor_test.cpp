@@ -397,7 +397,7 @@ TEST(DescriptorSlots, SoftPipelineExposesDeclaredCount) {
 // 只能在真设备上验证,而它恰恰是整套扩展最容易错的地方:
 //   * 命名表把 binding 号当成数组下标 → 描述符写进 0 号槽,PBR 采样全黑;
 //   * cube 与 2D 走错分支 → sampleCube 拿到一张 2D 视图,采样结果未定义。
-// 下面用软件光栅(SwiftShader,绝不回退物理 GPU)真建布局、真写描述符、真提交。
+// 下面用软件光栅强筛(绝不回退物理 GPU)真建布局、真写描述符、真提交。
 
 namespace {
 
@@ -406,7 +406,7 @@ bool is_software_name(const std::string& n) {
          n.find("lavapipe") != std::string::npos;
 }
 
-// 软件光栅设备(与 magicblocks_l1_test.cpp 的 require_sw_device 同口径)。
+// 软件光栅强筛(与 magicblocks_l1_test.cpp 的 require_sw_device 同口径)。
 std::unique_ptr<mb::device::IRenderDevice> require_sw_device() {
   mb::device::DeviceDesc d;
   d.app_name = "MagicBlocks L1 Descriptor Test";
@@ -418,7 +418,7 @@ std::unique_ptr<mb::device::IRenderDevice> require_sw_device() {
   }
   std::unique_ptr<mb::device::IRenderDevice> dev = r.take();
   if (!is_software_name(dev->caps().device_name)) {
-    ADD_FAILURE() << "要求软件光栅设备,实际 deviceName=\"" << dev->caps().device_name << "\"";
+    ADD_FAILURE() << "要求软件光栅设备(本机不做回退),实际 deviceName=\"" << dev->caps().device_name << "\"";
     return nullptr;
   }
   // C7:VMA 是**分页**分配器,每类桶要先 reserve_pages() 才能分配子块,

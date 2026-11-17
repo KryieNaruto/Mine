@@ -157,13 +157,13 @@ dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
 
 // 本机设备必须真的支持 >1 的采样数。不支持 → FAIL（不是 SKIP）。
 //
-// 全仓纪律是「缺能力是 FAIL 不是 SKIP」：软件光栅（SwiftShader）本次基线支持 4x，
+// 全仓纪律是「缺能力是 FAIL 不是 SKIP」：当年的软件光栅基线支持 4x，
 // 如果哪天退化成 1x，那是**能力探测/驱动部署**出了问题，必须在 CI 上响。
 dev::u32 require_msaa_level(dev::IRenderDevice& device) {
   const dev::u32 lvl = mb_msaa::best_msaa_level(device.caps().supported_msaa_levels);
   EXPECT_GT(lvl, 1u)
       << "设备 caps.supported_msaa_levels 里没有任何 >1 的等级，MSAA 用例无从判别。"
-         "\n  按纪律这是 FAIL：请修设备能力探测或部署 SwiftShader（tools/build-deps.py）。"
+         "\n  按纪律这是 FAIL：请修设备能力探测或检查显卡驱动。"
          "\n  supported_msaa_levels 实际内容见上方 --gtest_filter=Msaa.SupportedLevelsFromCaps 的输出。";
   return lvl;
 }
@@ -610,7 +610,7 @@ dev::Result<PixelRun> render_isolated(Scene scene, dev::u32 samples) {
 //   - 1x 与 Nx 的覆盖率都必须 > 0（场景必须真的画出来了，空图不算）。
 void expect_msaa_softens_pixels(Scene scene, const char* what) {
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备（缺能力是 FAIL，不是 SKIP）: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备（缺能力是 FAIL，不是 SKIP）: " << d.message();
   dev::IRenderDevice& device = *d.value();
   const dev::u32 msaa = require_msaa_level(device);
 
@@ -657,7 +657,7 @@ TEST(MsaaPixel, L1_OffscreenEdgeCoverageIsIdeal) {
   //
   // 也抓"根本没用 MS 图"：1x 光栅的覆盖率与理想值同样会差出几个点。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   const dev::u32 msaa = require_msaa_level(device);
 
@@ -703,7 +703,7 @@ TEST(MsaaPixel, L1_OffscreenIsDeterministic) {
   // MSAA 不能破坏"同参数产出同像素"这条 golden 前提。
   // 两次 1x 与两次 Nx 必须各自逐字节相同。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   const dev::u32 msaa = require_msaa_level(device);
 
@@ -737,7 +737,7 @@ TEST(MsaaPixel, L1_ResolveIsFinalImage) {
   //   - 若 resolve 没接上，Nx 读回拿到的是未 resolve 的内容；
   //   - 若 resolve 目标挂错（比如挂回 MS 图本身），这里一定崩。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   const dev::u32 msaa = require_msaa_level(device);
 
@@ -828,7 +828,7 @@ TEST(MsaaPixel, DefaultPath_FvxInnerPassIsSmoothAndDistinct) {
   //   A. 内面 pass **真的改变了像素**（否则 D-VX-4′ 的"看到盒子内部"根本不存在）；
   //   B. 打开 MSAA 后像素**真的变软**。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   const dev::u32 msaa = require_msaa_level(device);
   reserve_common_pages(device);
@@ -1441,7 +1441,7 @@ TEST(MsaaPixel, Swapchain_ResolveReachesPresentedImage) {
   // "管线 pass 与目标形状不兼容 → 回退 create_pass()" 是唯一能出图的走法；
   // 一旦 has_depth 被改成与目标一致，这里会因为附件的 resolve/finalLayout 立刻转红。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   const dev::u32 msaa = require_msaa_level(device);
 
@@ -1560,7 +1560,7 @@ TEST(MsaaPixel, Swapchain_PresentLayoutIsPresentSrc) {
   //
   // 判据：present 必须返回 Ok，且校验层不得产生 vkQueuePresentKHR 相关错误。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
 
   auto w = make_window();
@@ -1646,7 +1646,7 @@ TEST(MsaaPixel, Swapchain_SteadyStateNoVmaTraffic) {
   // 也就是：第二帧及以后，每帧只许复用已有页；任何一次新的 VMA 大块分配/退回
   // 都是热路径上的抖动（spec §6 M4/M5 的硬约束）。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   const dev::u32 msaa = require_msaa_level(device);
 
@@ -1741,7 +1741,7 @@ TEST(MsaaPixel, Pipeline_DeclaresDepthAttachment) {
   // 谁把 has_depth 接上，它就变绿。
 #if defined(_WIN32)
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   auto* vkd = dynamic_cast<backend::VulkanRenderDevice*>(&device);
   ASSERT_TRUE(vkd != nullptr) << "需要 VulkanRenderDevice";
@@ -1818,7 +1818,7 @@ TEST(MsaaPixel, Pipeline_DeclaresDepthAttachment) {
 // 或引擎哪天把它悄悄改成"假成功"，这里立刻红。
 TEST(MsaaPixel, WriteOnDevicePageBufferIsExplicitlyUnsupported) {
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
 
   res::IMemoryAllocator* alloc = device.memory_allocator();

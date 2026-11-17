@@ -257,7 +257,7 @@ class SceneRenderer {
   SceneRenderer(const SceneRenderer&) = delete;
   SceneRenderer& operator=(const SceneRenderer&) = delete;
 
-  // 建设备与资源。device 用 SwiftShader 之外的**真实 GPU**（pad 上的 Mali）。
+  // 建设备与资源。device 用**真实 GPU**（pad 上的 Mali）。
   bool init(std::string* err);
 
   // 壳层 Surface 就绪：建 swapchain。window 是 ANativeWindow*。

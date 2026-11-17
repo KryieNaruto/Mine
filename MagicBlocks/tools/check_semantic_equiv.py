@@ -88,11 +88,11 @@ def leaf_name(raw: str) -> str:
 
 # ---- push constant 的「追加字段」白名单
 # 迁移把 gl_VertexIndex / gl_InstanceIndex 换成了 push constant 字段
-# （Slang 的 SV_VertexID 会引入 DrawParameters 能力，SwiftShader 不支持）。
+# （Slang 的 SV_VertexID 会引入 DrawParameters 能力，并非所有驱动都支持）。
 # 这是**有意的接口扩展**，C++ 侧同步设置。只允许在这张表里登记过的字段名，
 # 未登记的新字段仍然报错 —— 否则将来的真差异会被这张表吃掉。
 PUSH_APPEND_WHITELIST = {
-    "vertexIndex": "替代 gl_VertexIndex（SV_VertexID 在 SwiftShader 上不可用）",
+    "vertexIndex": "替代 gl_VertexIndex（SV_VertexID 在部分驱动上不可用）",
     "instanceIndex": "替代 gl_InstanceIndex（同上）",
 }
 
@@ -549,7 +549,7 @@ def main() -> int:
         # 已知的有意差异：顶点/实例索引的来源。
         #   GLSL：内置 gl_VertexIndex / gl_InstanceIndex —— 零指令。
         #   Slang：改从 push constant 读 —— 因为 SV_VertexID 会引入
-        #          DrawParameters 能力，SwiftShader 直接拒绝（capability 4427）。
+        #          DrawParameters 能力，部分驱动直接拒绝（capability 4427）。
         #          代价是每个索引多一条 OpAccessChain + 一条 OpLoad。
         #
         # 只在**该入口确实声明了这些 push 字段**时才放宽，并且放宽量是紧的

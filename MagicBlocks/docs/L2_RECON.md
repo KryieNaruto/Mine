@@ -455,7 +455,7 @@ Presenter 自计数（`:213`）。
 
 | 事实 | 证据 |
 |---|---|
-| 退出码约定 `0` 成功 / `1` 运行失败 / `2` 参数错误 / `3` 需提权（loader 看不到 SwiftShader） | `MagicBlocks/src/cli/main.cpp:9`；`docs/ARCHITECTURE.md:316` |
+| 退出码约定 `0` 成功 / `1` 运行失败 / `2` 参数错误 | `MagicBlocks/src/cli/main.cpp:9`；`docs/ARCHITECTURE.md:316` |
 | 参数解析风格：手写 `for` 循环 + `next()` lambda 取下一 token；**未知参数直接 `return 2`** | `src/cli/main.cpp:81-110` |
 | UI CLI：`Args` 结构 + `--width/--height/--frames/--output/--feature`，未知参数 → 2 | `src/ui_cli/main.cpp:88-110,289-300` |
 | CTest 用 `WILL_FAIL TRUE` 断言"未知参数 = 非 0 退出" | `CMakeLists.txt:282-284` |
@@ -486,7 +486,7 @@ L2 计划里的 5 个子命令与退出码（`docs/superpowers/plans/2026-11-03-
 | 10 | 删 probe/临时文件后重跑门控 | :372 | **是（高）** | `MagicBlocks/` 根目录**现在就躺着 18 个 `probe*.obj`**（`probe.obj`、`probe2..17.obj`，实测 glob 18 个）；`.obj` 不在 G1 的 `CODE_EXTS`/`OTHER_EXTS` 里（`tools/check_no_geometry_shader.py:37-40`）所以当前不报错，但这是**历史遗留的脏文件**，L2 开工前应清理（删 .obj 不触发重建风险，它们不在 `build/` 里） |
 | 11 | `vmaBindImageMemory` 不能绑 `VkBuffer` | :373-376 | 否（但相关） | L2 不碰 VMA；回放读回若用新 `VkBuffer`，必须走 `bind_buffer_page` |
 | 12 | Ninja 依赖扫描关闭 → **改头文件不触发重编**，必须 `ninja -t clean` | :377-380 | **是（极高）** | L2 必然改 `scene_stub.h`（UI 公共头）+ 新增 `include/magicblocks/scene/*.h` → **每次改头后全量重建**，否则 `ui_test.cpp.obj` 会留在旧布局上（正是这条踩过的坑） |
-| 13 | `VMA_MEMORY_USAGE_AUTO_PREFER_*` 在 SwiftShader 必失败；`memoryTypeBits` 不能填 0 | :381-384 | 否 | L2 不碰 VMA |
+| 13 | `VMA_MEMORY_USAGE_AUTO_PREFER_*` 在软件光栅上必失败；`memoryTypeBits` 不能填 0 | :381-384 | 否 | L2 不碰 VMA |
 | 14 | 读回行序必须翻转；`fullscreen.vert` 的 `(kCols-1-cy)` 是另一回事 | :385-387 | **是（高）** | L2 golden 若自己读回，**必须复用** `readback_rgba8`（已翻转），不要另写 `vkCmdCopyImageToBuffer` |
 | 15 | `device::Result::message()` 是方法，`device::Status::message` 是字段 | :388-389 | **是（中）** | L2 大量用 `Result<T>`（`create_*`）；写错是高频编译错误 |
 

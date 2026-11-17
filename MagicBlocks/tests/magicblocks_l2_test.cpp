@@ -2,7 +2,7 @@
 //
 // 覆盖 spec §4 的 L2 范围 S1-S9 共 38 条用例(plans-l2 §6.1)。
 // 本文件**不 include 任何 backend/vulkan 头**(分层纯度 G3),设备一律经
-// `create_render_device` 拿软件光栅设备;拿不到就 ADD_FAILURE 而不是 skip
+// `create_render_device` 拿软件光栅强筛设备;拿不到就 ADD_FAILURE 而不是 skip
 // (测试门要求 0 跳过)。
 //
 // 注意:全目录有一条门控 `tools/check_ui_single_submit.py` 会 grep `submit\s*[<(]`,
@@ -52,7 +52,7 @@ bool bits_eq(float a, float b) {
 
 // ---------------------------------------------------------------- 设备
 
-// 软件光栅设备强筛。拿不到 → ADD_FAILURE(不是 GTEST_SKIP:测试门要求 0 跳过)。
+// 软件光栅强筛。拿不到 → ADD_FAILURE(不是 GTEST_SKIP:测试门要求 0 跳过)。
 dev::Result<std::unique_ptr<dev::IRenderDevice>> make_device() {
   dev::DeviceDesc d;
   d.app_name = "MagicBlocks L2 Test";
@@ -678,7 +678,7 @@ TEST(SubmitQueue, SortedReflectsLastSortAndClearResets) {
 TEST(RenderGraph, ValidateAcceptsExternalOutputChain) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   auto tgt_r = make_target(*device_r.value(), 64, 64);
@@ -740,7 +740,7 @@ TEST(RenderGraph, ValidateRejectsSelfReference) {
 TEST(RenderGraph, PassOutputResolvesThroughProducerTarget) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   auto a_r = make_target(*device_r.value(), 32, 32);
@@ -803,7 +803,7 @@ TEST(RenderGraph, AnalyzeEmptyGraphIsTriviallyAcyclic) {
 TEST(RenderGraph, AnalyzeRecordsReadAfterWriteEdge) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   auto a_r = make_target(*device_r.value(), 32, 32);
@@ -853,7 +853,7 @@ TEST(RenderGraph, AnalyzeCullsPassChainThatFeedsNothingExternal) {
   // 上一版实现把写外部目标的 pass 也当死代码剔,导致画面全黑。
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   auto t0_r = make_target(*device_r.value(), 16, 16);
@@ -899,7 +899,7 @@ TEST(RenderGraph, AnalyzeCullsPassChainThatFeedsNothingExternal) {
 TEST(RenderGraph, AnalyzeKeepsChainWhoseTailIsBackbuffer) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   auto t0_r = make_target(*device_r.value(), 16, 16);
@@ -936,7 +936,7 @@ TEST(RenderGraph, AnalyzeDetectsCycleAndReportsIt) {
   // validate() 抓"前向引用",analyze() 必须独立识别出环。
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   auto ta_r = make_target(*device_r.value(), 16, 16);
@@ -991,7 +991,7 @@ TEST(RenderGraph, AnalyzeIsDeterministicAcrossRuns) {
 TEST(RenderGraph, DumpGraphvizEmitsWellFormedDot) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   auto ta_r = make_target(*device_r.value(), 16, 16);
@@ -1226,7 +1226,7 @@ TEST(Recorder, StateMachineEnforcesOrder) {
   // 局部对象按声明的**逆序**销毁,所以 device 必须声明在 recorder 之前。
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
 
@@ -1276,7 +1276,7 @@ TEST(Recorder, StateMachineEnforcesOrder) {
 TEST(Recorder, RecordsAllElevenCommandTypes) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   dev::IRenderDevice* device = device_r.value().get();
@@ -1452,7 +1452,7 @@ TEST(Recorder, RecordsAllElevenCommandTypes) {
 TEST(Recorder, L1RejectionVoidsWholeFrame) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   dev::IRenderDevice* device = device_r.value().get();
@@ -1484,7 +1484,7 @@ TEST(Recorder, L1RejectionVoidsWholeFrame) {
 TEST(Recorder, CaptureRequiresNoSubmitAndResetsState) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   dev::IRenderDevice* device = device_r.value().get();
@@ -1529,7 +1529,7 @@ TEST(Recorder, CaptureRequiresNoSubmitAndResetsState) {
 TEST(Recorder, ReplayRejectsMissingPipelineHash) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   dev::IRenderDevice* device = device_r.value().get();
@@ -1556,7 +1556,7 @@ TEST(Recorder, ReplayRejectsMissingPipelineHash) {
 TEST(Recorder, ReplayReproducesSameCommandCount) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   dev::IRenderDevice* device = device_r.value().get();
@@ -1678,7 +1678,7 @@ TEST(Recorder, ReproduceDetectsDivergence) {
 TEST(Recorder, PipelineTableMissListsRegisteredHashes) {
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
 
@@ -1822,7 +1822,7 @@ TEST(L2Golden, MatchesL2Baseline) {
   // 把 golden 换成 L0 那套时断言 1 必然失败 —— 两套基线互不冒充。
   auto device_r = make_device();
   if (!device_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << device_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << device_r.message();
     return;
   }
   dev::IRenderDevice* device = device_r.value().get();
@@ -1885,7 +1885,7 @@ TEST(L2Golden, MatchesL2Baseline) {
     EXPECT_GT(b, r) << "背景应偏蓝";
   }
 
-  // 若仓库里有 golden_l2.png 基线,再逐像素比一次(软件光栅确定性 → 0 容差)
+  // 若仓库里有 golden_l2.png 基线,再逐像素比一次(历史基线在软件光栅上生成 → 0 容差)
   const std::string golden = std::string(MB_TEST_DATA_DIR) + "/golden_l2.png";
   std::FILE* f = std::fopen(golden.c_str(), "rb");
   if (f == nullptr) {

@@ -275,7 +275,7 @@ TEST(Msaa, SupportedLevelsFromCaps) {
   // 没有这条，后面的 --msaa 校验与 target 的采样数校验都无从谈起。
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   const dev::DeviceCaps& caps = dev_r.value()->caps();
@@ -293,7 +293,7 @@ TEST(Msaa, RejectsNonPowerOfTwo) {
   // 非 2 的幂必须在 target 创建阶段就被拒，而不是静默降级。
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();
@@ -311,7 +311,7 @@ TEST(Msaa, RejectsUnsupportedLevel) {
   // caps 里没有的等级必须明确报错，不静默降级成 1。
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();
@@ -376,7 +376,7 @@ TEST(Msaa, EdgesActuallySmooth) {
   // 断点 A（光栅化采样数）或断点 B（resolve 附件）任何一处没接上，这条都会失败。
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();
@@ -390,7 +390,7 @@ TEST(Msaa, EdgesActuallySmooth) {
                             : 1u;
   ASSERT_GT(msaa, 1u)
       << "设备 caps.supported_msaa_levels 里没有任何 >1 的等级 —— MSAA 无从判别。"
-         "按纪律这是 FAIL（不是 SKIP）：请检查设备能力探测 / SwiftShader 部署。";
+         "按纪律这是 FAIL（不是 SKIP）：请检查设备能力探测 / 显卡驱动部署。";
 
   auto px1 = render_slanted(*device, 1);
   ASSERT_TRUE(px1.ok()) << "samples=1 渲染失败: " << px1.message();
@@ -406,7 +406,7 @@ TEST(Msaa, EdgesActuallySmooth) {
 
   // 判据刻意**只用相对关系**，不设绝对下界。
   //
-  // 为什么不写 `EXPECT_LT(t1, 8)`：某些驱动（含 SwiftShader）可能对 1 采样路径
+  // 为什么不写 `EXPECT_LT(t1, 8)`：某些驱动可能对 1 采样路径
   // 也开着隐式 AA/走样抑制，那会让 t1 不是 0 而是几十。一旦把 t1 钉在绝对数字上，
   // 这条测试就变成了"驱动实现指纹"，换驱动就红，而我们真正关心的从来不是
   // "1x 恰好有多少过渡像素"，而是"4x 比 1x 明显更平滑"这个**关系**。
@@ -494,12 +494,12 @@ dev::NativeSurface msaa_test_surface(const MsaaTestWindow& w) {
 TEST(MsaaSwapchain, PerImageMsaaBuffers) {
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();
   // 2026-11-11：这里原来是 `GTEST_SKIP() << "该驱动不支持 4x"`。
-  // 全仓纪律是「缺能力是 FAIL 不是 SKIP」—— 而且"设备不支持 4x"在 SwiftShader 上
+  // 全仓纪律是「缺能力是 FAIL 不是 SKIP」—— 而且"设备不支持 4x"在软件光栅上
   // 是部署出了问题，必须在 CI 上响，不能静默跳过。
   const dev::u32 msaa = best_msaa_in_caps(device->caps());
   ASSERT_GT(msaa, 1u)
@@ -555,7 +555,7 @@ TEST(MsaaSwapchain, PerImageMsaaBuffers) {
 TEST(MsaaSwapchain, MsaaPagesReleasedOnRebuild) {
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();
@@ -641,7 +641,7 @@ TEST(MsaaSwapchain, MsaaPagesReleasedOnRebuild) {
 TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();
@@ -833,7 +833,7 @@ TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
   // 非 0 索引分支：真实窗口驱动会轮换索引，无窗口的离屏 surface 不轮换。
   //
   // 曾经这里要求"索引必须出现非 0"，理由是"恒 0 说明 present 没生效"。这个推理
-  // 在离屏 CI 上**不成立**：SwiftShader 在没有真实显示 surface 时始终交回 0 号图，
+  // 在离屏 CI 上**不成立**：软件光栅在没有真实显示 surface 时始终交回 0 号图，
   // 即使 present 每一轮都成功、布局也正确。把环境特性当缺陷断言，会让这条用例
   // 永远红着，反而掩盖真正的回归。
   //
@@ -855,7 +855,7 @@ TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
 
 // ---------------------------------------------------------------- 8x 静默降级的守门人
 //
-// 背景：SwiftShader 的全局 framebufferColorSampleCounts 含 8，但 B8G8R8A8_UNORM
+// 背景：软件光栅的全局 framebufferColorSampleCounts 含 8，但 B8G8R8A8_UNORM
 // 实际只支持 1|4。旧 collect_msaa 只看全局限制，于是 caps 报 8 可用；用户点 8x
 // 后 vkCreateImage 返回 VK_SUCCESS 但拿到的是一张无效图，棱边照旧锯齿且无日志 ——
 // 和用户报的「开了 MSAA 没效果」是同一个病，只是从 1x 搬到了 8x。
@@ -867,7 +867,7 @@ TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
 TEST(MsaaSwapchain, UnsupportedLevelRejectedAtSwapchain) {
   auto dev_r = make_device();
   if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要软件光栅设备: " << dev_r.message();
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
     return;
   }
   dev::IRenderDevice* device = dev_r.value().get();

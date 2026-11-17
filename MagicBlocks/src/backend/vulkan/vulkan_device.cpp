@@ -87,7 +87,7 @@ bool has_color_attachment(VkPhysicalDevice phys, VkFormat fmt) {
 // 取并集等于换个位置重犯同一个错。
 //
 // ⚠️ 诚实交代本轮验证覆盖面(别让后来人以为它被证明过):
-//   本机(Windows + SwiftShader)的全局 framebufferColorSampleCounts & ...Depth 里
+//   当年软件开发机(Windows + 软件光栅)的全局 framebufferColorSampleCounts & ...Depth 里
 //   **本来就不含 8x**(实测旧实现与修复后实现都输出 "caps levels: 1 4")。
 //   所以:**本层在本机零行为变化、零判别力**,针对它的注入自检在本机不可能变红,
 //   这一点已向团队负责人明确报告,没有用假注入充数。

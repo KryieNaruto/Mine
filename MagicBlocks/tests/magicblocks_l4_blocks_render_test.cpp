@@ -5,10 +5,10 @@
 //
 //   ① **纯逻辑**（不需要设备）：外形 → 网格（A6）、Brick 缩放、地面尺寸换算（§5.2）、
 //      网格线端点、镜像的差量性（只 spawn 变化的那一块）。
-//   ② **设备相关**（要软件光栅器）：一帧能出图、draw 预算、稳态零 VMA（A11）。
+//   ② **设备相关**（要能建出 Vulkan 设备）：一帧能出图、draw 预算、稳态零 VMA（A11）。
 //   ③ **端到端**：CLI 两次出图逐字节一致（A10）。
 //
-// ②③ 缺设备时**跳过**（SwiftShader 是硬依赖，见 tools/register_swiftshader_icd.ps1），
+// ②③ 缺硬件 Vulkan 设备时**跳过**（本项目不提供软件光栅回退），
 // ① 恒跑 —— 这样"没装驱动"不会让逻辑判据一起消失。
 //
 // ============================ 为什么 A6 要断言索引范围 ============================
@@ -537,8 +537,7 @@ bool has_software_device() {
 
 #define MBL_SKIP_IF_NO_DEVICE()                                                    \
   if (!has_software_device()) {                                                    \
-    GTEST_SKIP() << "没有可用的软件光栅设备（SwiftShader ICD 未注册？见 "              \
-                    "tools/register_swiftshader_icd.ps1）";                         \
+    GTEST_SKIP() << "没有可用的 Vulkan 设备（本项目不提供软件光栅回退）";               \
   }
 
 // 一帧完整的"渲染 + 读回"的结果。保留成结构是因为阶段 6 的 golden 用例

@@ -75,7 +75,7 @@ bool shape_equal(const SkyTargetShape& a, const SkyTargetShape& b) {
 // 规则 I 的结论（改过一次载体,这里记全过程）：
 //   GLSL 的 gl_VertexIndex 在 Slang 里有三条候选载体,只有第三条能用。
 //   1. `SV_VertexID` —— 语法最自然,但 Slang 会额外发
-//      `OpCapability DrawParameters`。SwiftShader 直接拒收
+//      `OpCapability DrawParameters`。部分驱动直接拒收
 //      ("Unsupported capability 4427"),Android 模拟器整条管线建不起来。
 //   2. push constant —— 编译能过、布局自洽,但语义上装不下:push 是**逐 draw**
 //      的,而顶点序号是**逐顶点**的。一条 draw 塞一个值,三个顶点拿到同一个序号,

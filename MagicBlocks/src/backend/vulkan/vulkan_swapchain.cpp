@@ -329,7 +329,7 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
     }
     // 第二层防线:建图前先按**本交换链真实颜色格式**复核一次采样数支持。
     //
-    // 为什么不能只靠 vkCreateImage 的返回值:SwiftShader 这类驱动在
+    // 为什么不能只靠 vkCreateImage 的返回值:部分驱动在
     // "格式不支持该采样数"时会**返回 VK_SUCCESS 并给出一个无效图像**,只有验证层
     // 会打印错误 —— 而验证层在正式版和手机上是关闭的。也就是说,光看返回值会在
     // 用户设备上静默降级:UI 显示 8x,实际 MS 图不能用,棱边依旧锯齿且零日志。

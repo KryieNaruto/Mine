@@ -175,7 +175,7 @@ class VulkanSampler final : public ISampler {
   static device::Status validate_desc(const SamplerDesc& desc);
   // 析构钩子:设备在已知采样器表里存的是**裸指针**,对象析构时必须把自己摘掉,
   // 否则下一个用例/下一帧会通过悬垂指针读到已销毁的 VkSampler(校验层表现为
-  // "invalid VkSampler ... or has been destroyed",SwiftShader 下直接 SEH 崩溃)。
+  // "invalid VkSampler ... or has been destroyed",随后直接 SEH 崩溃)。
   void set_destroy_hook(std::function<void(VulkanSampler*)> hook) {
     destroy_hook_ = std::move(hook);
   }

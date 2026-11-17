@@ -571,7 +571,7 @@ Status VulkanTexture::readback_device(std::uint8_t* out, std::size_t size_bytes)
 
   // 页级临时 VkBuffer 必须活到 submit 执行完毕之后:vkCmdCopyImageToBuffer 只把
   // 命令记进命令缓冲区,真正执行在 submit 时。若在录制 lambda 内销毁,GPU 会读到
-  // 已释放的 buffer(SwiftShader 上表现为偶发 0xC0000409 / 0xC0000005)。
+  // 已释放的 buffer(实测表现为偶发 0xC0000409 / 0xC0000005)。
   // 因此把 handle 提到外面,由 submit 返回后再销毁。
   VkBuffer page_buf = VK_NULL_HANDLE;
 
@@ -789,7 +789,7 @@ struct CubeSamplerEntry {
   // 若命中同一条(desc 相同)就会拿到**已销毁的句柄**,表现为
   //   vkUpdateDescriptorSets: invalid VkSampler ...
   //   vkCmdDraw: variable "uSkyCube" is using sampler VkSampler 0x0
-  // 以及 SwiftShader 下的 SEH 0xc0000005。实测:单条 Sky.* 用例跑绿,
+  // 以及 SEH 0xc0000005。实测:单条 Sky.* 用例跑绿,
   // 串跑时第二条必崩。按 device 分桶即根治。
   VkDevice device = VK_NULL_HANDLE;
   SamplerDesc desc{};
@@ -835,9 +835,9 @@ Status cube_sampler_for(const VulkanContext& ctx, const SamplerDesc& desc, VkSam
   // vulkan_cubemap.cpp),取样器是否走 cube 路径由**视图类型**决定。
   //
   // 历史:这里一度设 flags=0x10 —— 规范里那是
-  // VK_SAMPLER_CREATE_IMAGE_PROCESSING_BIT_QCOM(一个 ARM 专有位),SwiftShader
-  // 直接报 "UNSUPPORTED: pCreateInfo->flags 0x00000010"。本仓的 Vulkan 头来自
-  // SwiftShader 裁剪版,缺 VK_SAMPLER_CREATE_FLAG_CUBE_COMPATIBLE_BIT 正是因为
+  // VK_SAMPLER_CREATE_IMAGE_PROCESSING_BIT_QCOM(一个 ARM 专有位),驱动
+  // 直接报 "UNSUPPORTED: pCreateInfo->flags 0x00000010"。Vulkan 头里也没有
+  // VK_SAMPLER_CREATE_FLAG_CUBE_COMPATIBLE_BIT,正是因为
   // **规范里根本没有这个枚举**。结论:flags 恒 0,cube 语义完全由视图承担。
   sci.flags = 0;
   sci.magFilter = to_vk_filter(desc.mag_filter);

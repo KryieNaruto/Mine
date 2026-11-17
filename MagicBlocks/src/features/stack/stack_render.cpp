@@ -177,7 +177,7 @@ class StackRenderer final : public IStackRenderer {
   // 但 t19 把 submit 改成异步之后它就是 UAF，且不是竞态而是**严格帧序**：
   //   `build_instances()` 在全部调用点上都先于本帧的 `submit_command_list`，
   //   所以第 2 帧一进来就销毁"第 1 帧已提交、GPU 可能仍在读"的缓冲 —— 100% 必现。
-  //   SwiftShader 太快，所以此前一直没崩出可观测症状，只是静默读已释放显存。
+  //   此前用的驱动太快，所以一直没崩出可观测症状，只是静默读已释放显存。
   //
   // 现在：`reset()` 已删除。写 `slot` 格时，被覆盖的那个旧 unique_ptr 自然析构，
   // 而**调用方在 `record_frame` 里已经先 `wait_slot(slot)` 过** —— 销毁点从

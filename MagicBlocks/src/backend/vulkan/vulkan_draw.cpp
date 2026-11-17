@@ -56,7 +56,7 @@ VkShaderModule make_module(VkDevice device, const std::uint32_t* code, std::size
 // 【为什么需要真数据：规则 I】
 //
 // `gl_VertexIndex` / `gl_InstanceIndex` 在 Slang 里**不能**落成 SV_VertexID /
-// SV_InstanceID —— 那会带上 `OpCapability DrawParameters`，SwiftShader 直接拒收
+// SV_InstanceID —— 那会带上 `OpCapability DrawParameters`，部分驱动直接拒收
 // （`Unsupported capability 4427`）。唯一可行的载体是**顶点属性**，于是生成器把
 // 这两个内建名原样注入成顶点输入：
 //
@@ -469,7 +469,7 @@ Status draw_selftest_grid(const VulkanContext& ctx, OffscreenTarget* target, u64
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     // 绑定索引载体缓冲：管线声明了 binding 0 就必须真绑一块（VUID-vkCmdDraw-None-04007），
-    // 否则 SwiftShader 读到无效顶点数据 —— 画面静默全黑，一句话都不报。
+    // 否则驱动读到无效顶点数据 —— 画面静默全黑，一句话都不报。
     // stride 已由反射契约决定为 8，与 SelftestIndexVertex 逐字节一致。
     const VkDeviceSize vb_offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vb_offset);

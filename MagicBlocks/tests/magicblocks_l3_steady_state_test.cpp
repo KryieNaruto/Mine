@@ -399,7 +399,7 @@ dev::Status run_one_frame(dev::IRenderDevice& device, FrameRig* rig) {
 
 TEST(SteadyState, InstancedDrawDoesNotAllocateAfterWarmup) {
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   {
   // ⚠️ 作用域块：rig 持有 target/buffer/pipeline/mesh，必须比 device **先**析构。
@@ -468,7 +468,7 @@ TEST(SteadyState, InstanceBufferGrowsOnlyWhenCapacityExceeded) {
   // 容量纪律：从 32 条起步，逐步加大到 200 条 —— 只在跨过容量时扩容，
   // 且扩容后稳态继续跑必须零增长。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
 
   FrameRig rig;
@@ -511,7 +511,7 @@ TEST(SteadyState, UnsupportedCallsFailLoudly) {
   // 失败即报错，禁止静默降级：这是"零分配"可信的前提 ——
   // 如果入口会在测不到的地方偷偷新建资源，用例就没有判别力。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
 
   FrameRig rig;
@@ -567,7 +567,7 @@ TEST(SteadyState, MutationEveryFrameCreateBufferIsDetected) {
   // 结果记录在 docs/superpowers/specs/ 的对照表里；本用例只是把"计数器有判别力"
   // 固化下来，**不会**在生产代码里留下变异痕迹。
   auto d = make_device();
-  ASSERT_TRUE(d.ok()) << "需要软件光栅设备: " << d.message();
+  ASSERT_TRUE(d.ok()) << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << d.message();
   dev::IRenderDevice& device = *d.value();
   res::IMemoryAllocator* alloc = device.memory_allocator();
   for (res::MemoryKind kind :
