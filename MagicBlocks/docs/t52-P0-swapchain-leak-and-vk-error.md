@@ -164,11 +164,13 @@ adb -s <serial> shell "dumpsys meminfo com.magicblocks.pad | grep Graphics:"
 | `check_no_geometry_shader.py`（G1） | OK（287 文件） |
 | `check_l3_no_alloc_in_hotpath.py`（G6） | OK（42 文件） |
 | `check_ui_single_submit.py` / `check_ui_no_readback.py` | OK |
-| gtest 全量（排除 `SceneRenderer*Pipeline.*`） | 29 失败，**较基线 30 少 1、零新增** |
+| gtest 全量（排除 `SceneRenderer*Pipeline.*`） | 27 失败，**较基线 30 少 3、零新增** |
 
 ---
 
 ## 七、遗留（不在本批范围）
+
+> `MsaaSwapchain.*` 两条原遗留已在本批收口（见 §7.2），不再计入遗留。
 
 ### 7.1 两条"假绿"的差异化证据（补，审阅要求）
 
@@ -227,11 +229,13 @@ D12-A 修掉 MUTABLE_EXT 缺口后，07990 的供体消失，它们的"绿"随�
 请求 16x 建交换链失败: [vk] vkCreateSwapchainKHR: VkResult(-1000000001)
 ```
 
-用例自己的 `ASSERT_TRUE(bad.ok())` 就挂了。这是"一个窗口同一时刻只能有一个交换链"的正常 Vulkan 约束，用例没先释放前两个。**基线 HEAD 上的失败签名与此完全一致**，属既有失败，本批未动。
+用例自己的 `ASSERT_TRUE(bad.ok())` 就挂了。这是"一个窗口同一时刻只能有一个交换链"的正常 Vulkan 约束，用例没先释放前两个。**基线 HEAD 上的失败签名与此完全一致**，属既有失败。**已在本批收窄修复**：删掉 `:1017-1029` 这段冗余分支（见 §7.3），用例主体保留，现转绿。
 
-- `MsaaSwapchain.MsaaPagesReleasedOnRebuild` 同样在基线 HEAD 即失败（`chain->msaa_samples()` 期望 4 实得 1），既有失败，本批未动。
+- `MsaaSwapchain.MsaaPagesReleasedOnRebuild` 在基线 HEAD 即失败，但**原因不是"设备能力不符"**（此处最早写错了，已更正）：`:562` 的 `msaa = best_msaa_in_caps(...)` 与 `:579` 都用变量，只有 `:605` 硬编码 `4u`。同一文件相隔 43 行两种口径 —— 这就是 **t52 报告 §六 D10** 的原文记载。**属 D10，已在本批顺手修正**（改用变量 `msaa`）。
 
-> 这两条要继续留作遗留，但原因要写清楚：`MsaaPagesReleasedOnRebuild` 是**断言与设备能力不符**；`UnsupportedLevelRejectedAtSwapchain` 是**夹具自身占用冲突**，与它原本要验的"非法采样数退回 1x"契约无关（该契约在 `:996-1005` 已通过）。两者都应在后续批次里各自修正，而不是删除。
+> 两条的处置结论：`MsaaPagesReleasedOnRebuild` 是**用例自身口径不一致**（D10，已修，现绿）；`UnsupportedLevelRejectedAtSwapchain` 是**冗余分支撞上 WSI 占用约束**（已删该分支，现绿）。二者都不是引擎回归，也都不是"待后续修正"的遗留 —— 本批已一并收口。
+>
+> 实测佐证（本机）：`best_msaa_in_caps()=8`，`supported_msaa_levels=[1,2,4,8]`。设备**支持 4x**，所以原来的失败恰恰不是"不支持 4x 导致期望落空"，而是请求 8x 后 `:605` 拿 `4u` 去比。改判据后立即转绿。
 
 ### 7.3 其它
 

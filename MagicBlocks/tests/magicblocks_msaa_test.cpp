@@ -601,8 +601,10 @@ TEST(MsaaSwapchain, MsaaPagesReleasedOnRebuild) {
   }
 
   // 重建后 msaa_samples_ 会被 destroy_msaa_images() 重置为 1，再按 requested_msaa_ 重建，
-  // 所以这里应仍是 4x、图数仍是 N、且依然互异。
-  EXPECT_EQ(chain->msaa_samples(), 4u) << "rebuild 后 MSAA 被降级了";
+  // 所以这里应仍等于请求的 msaa、图数仍是 N、且依然互异。
+  // 2026-11-17(t52 D10)：原为硬编码 `4u`，与上面 :562/:579 用变量 msaa 的口径不一致，
+  // 设备最佳档位不是 4x 时会假红。改用变量。
+  EXPECT_EQ(chain->msaa_samples(), msaa) << "rebuild 后 MSAA 被降级了";
   EXPECT_EQ(chain->swapchain_image_count(), img_n) << "rebuild 后交换链图数变了";
   EXPECT_EQ(chain->msaa_image_count(), img_n)
       << "rebuild 后 MS 图数量未按新图数重新分配";
