@@ -918,6 +918,19 @@ add_test(NAME magicblocks_gate_evidence_area_selftest
   COMMAND ${MB_PY} -m unittest discover -s ${MINE_ROOT}/tools/tests
           -p "test_evidence_area_gate.py")
 
+# --- 测试登记防漂移(2026-11-17 事故:81ff884 一边改读回语义、一边删掉用例登记) ---
+# 那次改动删掉了 `tests/magicblocks_l4_sketch_test.cpp` 在 magicblocks_test 里的登记,
+# 于是 SketchGolden 三条用例自那天起**从未被编译过一次**,而
+# `--gtest_filter=SketchGolden.*` 只会打印 `PASSED 0 tests` —— 一个完整的绿色。
+# 红是可见的,消失是不可见的。上一行那个证据区门禁防的是「证据文件被删」,
+# 这一道防的是「**用例登记**被删」:基线落盘在 tools/test_registry_baseline.json,
+# 判据见 tools/check_test_registry.py 顶部注释。
+add_test(NAME magicblocks_gate_test_registry
+  COMMAND ${MB_PY} ${MINE_ROOT}/tools/check_test_registry.py --root ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME magicblocks_gate_test_registry_selftest
+  COMMAND ${MB_PY} -m unittest discover -s ${MINE_ROOT}/tools/tests
+          -p "test_test_registry_gate.py")
+
 # --- UI 消费层门控(spec §5.4 / §10) ---
 add_test(NAME magicblocks_gate_uig1_no_readback
   COMMAND ${MB_PY} ${MINE_ROOT}/tools/check_ui_no_readback.py --root ${CMAKE_CURRENT_SOURCE_DIR})
