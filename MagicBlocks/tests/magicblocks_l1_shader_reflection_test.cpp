@@ -642,26 +642,57 @@ TEST(ShaderReflection, DescriptorTableMirrorsShaderDeclarations) {
   // 通过，把 `uPrefiltered[5]` 展开成 binding 1..5 写进了表里。结果是表和
   // 源对不上 —— 用实现倒推事实。现在表按源写（单 binding + count=5），
   // 消费侧的 DescriptorSlot 也用 count 承载数组长度，**两侧都不展开**。
+  //
+  // 【t34 B】pbrSceneFSpc 从 push constant 迁到 binding 7 的 UBO 之后本入口是 5 条。
+  // 表里的条目顺序**不是契约**（实测是 [0] 常量块(7) / [1] 辐照度(0) /
+  // [2] 预滤波数组(1) / [3] 高光预滤波(2) / [4] BRDF LUT(6)），
+  // 所以按 binding 号取，不按序号猜 —— 前几轮就是按序号猜错的。
   auto spec = rfl::find_descriptors(key_of("pbr_scene.frag"));
   ASSERT_TRUE(spec.ok()) << msg(spec);
   const auto& d = *spec.value();
-  ASSERT_EQ(d.binding_count, 3u) << "源里是 辐照度 + 预滤波数组 + BRDF LUT 三个声明";
+  ASSERT_EQ(d.binding_count, 4u)
+      << "源里是 辐照度 + 预滤波数组 + 高光预滤波 + BRDF LUT 四个采样声明"
+         "（常量块 pbrSceneFSpc 的 binding 7 用 find_uniform_block 单独验证）";
 
-  EXPECT_NAME_EQ(d.bindings[0].name, "uIrradiance");
-  EXPECT_EQ(d.bindings[0].binding, 0u);
-  EXPECT_EQ(d.bindings[0].count, 1u);
-  EXPECT_TRUE(d.bindings[0].is_cube);
+  auto by_binding = [&d](mbr::u32 b) -> const rfl::DescriptorBinding* {
+    for (mbr::u32 i = 0; i < d.binding_count; ++i) {
+      if (d.bindings[i].binding == b) return &d.bindings[i];
+    }
+    return nullptr;
+  };
+
+  const rfl::DescriptorBinding* irr = by_binding(0);
+  ASSERT_NE(irr, nullptr) << "辐照度应当在 binding 0";
+  EXPECT_NAME_EQ(irr->name, "uIrradiance");
+  EXPECT_EQ(irr->count, 1u);
+  EXPECT_TRUE(irr->is_cube);
 
   // 关键：单 binding + count=5，不是五个 binding。
-  EXPECT_NAME_EQ(d.bindings[1].name, "uPrefiltered");
-  EXPECT_EQ(d.bindings[1].binding, 1u);
-  EXPECT_EQ(d.bindings[1].count, 5u) << "uPrefiltered[5] 必须原样记成 count=5";
-  EXPECT_TRUE(d.bindings[1].is_cube);
+  const rfl::DescriptorBinding* pre = by_binding(1);
+  ASSERT_NE(pre, nullptr) << "预滤波数组应当在 binding 1";
+  EXPECT_NAME_EQ(pre->name, "uPrefiltered");
+  EXPECT_EQ(pre->count, 5u) << "uPrefiltered[5] 必须原样记成 count=5";
+  EXPECT_TRUE(pre->is_cube);
 
-  EXPECT_NAME_EQ(d.bindings[2].name, "uBrdfLut");
-  EXPECT_EQ(d.bindings[2].binding, 6u);
-  EXPECT_EQ(d.bindings[2].count, 1u);
-  EXPECT_FALSE(d.bindings[2].is_cube) << "BRDF LUT 是 2D 纹理";
+  const rfl::DescriptorBinding* lut = by_binding(6);
+  ASSERT_NE(lut, nullptr) << "BRDF LUT 应当在 binding 6";
+  EXPECT_NAME_EQ(lut->name, "uBrdfLut");
+  EXPECT_EQ(lut->count, 1u);
+  EXPECT_FALSE(lut->is_cube) << "BRDF LUT 是 2D 纹理";
+
+  // t34 B 迁过来的常量块：binding 7，UNIFORM_BUFFER，std140 下 112 字节。
+  // 7 不是随手挑的 —— 0..6 已被上面四组表占满，而 descriptor set layout 是
+  // 管线级的（VS 的 pbrSceneVSpc 还占 binding 0），两块必须错开。
+  const rfl::DescriptorBinding* fs_pc = by_binding(7);
+  ASSERT_NE(fs_pc, nullptr) << "pbrSceneFSpc 应当在 binding 7";
+  EXPECT_NAME_EQ(fs_pc->name, "pbrSceneFSpc");
+  EXPECT_EQ(fs_pc->descriptor_type, rfl::kUniformBuffer)
+      << "push constant 迁过来的是 UNIFORM_BUFFER(6)";
+  EXPECT_EQ(fs_pc->block_bytes, 112u) << "std140 下 PbrPushConstants 仍是 112 字节";
+
+  auto ubo = rfl::find_uniform_block(key_of("pbr_scene.frag"), 0, 7);
+  ASSERT_TRUE(ubo.ok()) << msg(ubo);
+  EXPECT_EQ(ubo.value()->block_bytes, 112u);
 }
 
 // ============================================================================
@@ -686,9 +717,10 @@ TEST(ShaderReflection, DescriptorSlotsKeepArrayLengthAsCount) {
   auto slots = rfl::make_descriptor_slots(key_of("pbr_scene.frag"));
   ASSERT_TRUE(slots.ok()) << msg(slots);
   const auto& s = slots.value();
-  // 三条声明 → 三个槽位。数字 3 来自 .frag 源里的三行 layout 声明，
-  // 不是"渲染器要绑几次"（那是 1 + 5 + 1 = 7 次，属于执行细节）。
-  ASSERT_EQ(s.size(), 3u) << "辐照度(0) + 预滤波数组(1,count=5) + BRDF LUT(6) = 3 条槽位";
+  // 四条声明 → 四个槽位。数字 4 来自 .frag 源里的四行 layout 声明，
+  // 不是"渲染器要绑几次"（那是 1 + 5 + 1 + 1 = 8 次，属于执行细节）。
+  ASSERT_EQ(s.size(), 4u)
+      << "辐照度(0) + 预滤波数组(1,count=5) + BRDF LUT(6) + 常量块(7) = 4 条槽位";
 
   auto irr = mbr::find_descriptor_slot_in_set(s, 0, 0);
   ASSERT_NE(irr, nullptr);
@@ -714,6 +746,15 @@ TEST(ShaderReflection, DescriptorSlotsKeepArrayLengthAsCount) {
   EXPECT_EQ(lut->kind, mbr::DescriptorKind::Texture2D);
   EXPECT_EQ(lut->count, 1u);
 
+  // t34 B：常量块也占一条槽位，kind 必须是 UniformBuffer、块大小必须带过来。
+  // uniform_block_bytes 填 0 不会报错，但后端 write_uniform_buffer 的 range
+  // 下限校验会整段跳过 —— 防线还在、永远不生效。
+  auto ubo = mbr::find_descriptor_slot_in_set(s, 0, 7);
+  ASSERT_NE(ubo, nullptr) << "pbrSceneFSpc 应当在 binding 7";
+  EXPECT_EQ(ubo->kind, mbr::DescriptorKind::UniformBuffer);
+  EXPECT_EQ(ubo->count, 1u);
+  EXPECT_EQ(ubo->uniform_block_bytes, 112u);
+
   std::string why;
   EXPECT_TRUE(mbr::validate_descriptor_slots(s, &why)) << "槽位表不合法: " << why;
 }
@@ -724,9 +765,32 @@ TEST(ShaderReflection, VertexStageTextureBindingIsNotMissed) {
   auto spec = rfl::find_descriptors(key_of("l3_scene_textured.vert"));
   ASSERT_TRUE(spec.ok()) << msg(spec);
   const auto& d = *spec.value();
-  ASSERT_EQ(d.binding_count, 1u) << "顶点阶段也有 uStampTex，不能是零描述符";
-  EXPECT_NAME_EQ(d.bindings[0].name, "uStampTex");
-  EXPECT_EQ(d.bindings[0].binding, 0u);
+  // 【t34 B 之后是 2 条】`l3SceneTexturedVSpc` 从 push constant 迁到了 binding 1。
+  ASSERT_EQ(d.binding_count, 2u) << "顶点阶段也有 uStampTex，不能是零描述符";
+  // ★ 顺序以实测为准：本入口是 [0]=l3SceneTexturedVSpc(binding 1) /
+  //   [1]=uStampTex(binding 0)。表里条目的先后是生成器内部次序，不是契约，
+  //   所以按 binding 号取，不按序号取。
+  auto slots = rfl::make_descriptor_slots(key_of("l3_scene_textured.vert"));
+  ASSERT_TRUE(slots.ok()) << msg(slots);
+  const mbr::DescriptorSlot* stamp = mbr::find_descriptor_slot_in_set(slots.value(), 0, 0);
+  ASSERT_NE(stamp, nullptr) << "uStampTex 在 binding 0";
+  EXPECT_EQ(stamp->kind, mbr::DescriptorKind::Texture2D);
+  const mbr::DescriptorSlot* pcs = mbr::find_descriptor_slot_in_set(slots.value(), 0, 1);
+  ASSERT_NE(pcs, nullptr) << "l3SceneTexturedVSpc 在 binding 1（与 uStampTex 错开）";
+  EXPECT_EQ(pcs->kind, mbr::DescriptorKind::UniformBuffer);
+  auto ubo = rfl::find_uniform_block(key_of("l3_scene_textured.vert"), 0, 1);
+  ASSERT_TRUE(ubo.ok()) << msg(ubo);
+  EXPECT_EQ(ubo.value()->block_bytes, 128u)
+      << "std140 下 view_proj + normal_matrix 仍是 128 字节";
+
+  // stage_flags 断言（原样保留）：顶点阶段确实有采样这件事由 binding 0 的槽位守住。
+  const rfl::DescriptorBinding* stamp_b = nullptr;
+  for (mbr::u32 i = 0; i < d.binding_count; ++i) {
+    if (d.bindings[i].binding == 0u) stamp_b = &d.bindings[i];
+  }
+  ASSERT_NE(stamp_b, nullptr) << "binding 0 上必须有 uStampTex";
+  EXPECT_NAME_EQ(stamp_b->name, "uStampTex");
+  EXPECT_EQ(stamp_b->stage_flags, 0x11u);
   // 0x11 = 顶点(0x01) + 片段(0x10)。
   //
   // 【t26 修正】原断言写的是 == 0x01，注释说"写成 0x10(片段) 就错了"。
@@ -738,10 +802,9 @@ TEST(ShaderReflection, VertexStageTextureBindingIsNotMissed) {
   // 而 Vulkan 要求 stageFlags 覆盖所有会读这个描述符的阶段，
   // 少写就是 VUID-VkGraphicsPipelineCreateInfo-layout-07988（校验层报，
   // vkCreateGraphicsPipelines 却照样返回成功）—— t26 加 UBO 时正是被这条撞上。
-  // 顶点阶段确实有采样这件事仍然由上面的 binding_count==1 守住。
-  EXPECT_EQ(d.bindings[0].stage_flags, 0x11u)
-      << "uStampTex 在 .vert 和 .frag 里都声明了，stage 必须是顶点+片段(0x11)；"
-         "只写 0x01 会漏掉片段阶段，触发 07988";
+  // （stage_flags 断言已上移到按 binding 取槽位的位置。）
+  // "uStampTex 在 .vert 和 .frag 里都声明了，stage 必须是顶点+片段(0x11)；
+  //  只写 0x01 会漏掉片段阶段，触发 07988"
 }
 
 TEST(ShaderReflection, UiOverlayHasStorageBufferBinding) {
@@ -760,47 +823,103 @@ TEST(ShaderReflection, UiOverlayHasStorageBufferBinding) {
   auto spec = rfl::find_descriptors(key_of("ui_overlay.vert"));
   ASSERT_TRUE(spec.ok()) << msg(spec);
   const auto& d = *spec.value();
-  ASSERT_EQ(d.binding_count, 1u) << "UI 实例数据走 SSBO，不能是零描述符";
-  EXPECT_NAME_EQ(d.bindings[0].name, "kInstances");
-  EXPECT_EQ(d.bindings[0].descriptor_type, rfl::kDescriptorStorageBuffer);
-  EXPECT_EQ(d.bindings[0].stage_flags, 0x01u);
+  // 【t34 B 之后是 2 条】旧版 uiOverlayVSpc 是 8 字节 push constant（float2 viewport），
+  // 现在是 binding 1 上的 UNIFORM_BUFFER。注意 std430 push 是 8 字节、std140 的块
+  // 要按 16 对齐 —— **16 字节**，block_bytes 报的就是这个 16。
+  ASSERT_EQ(d.binding_count, 2u) << "UI 实例数据走 SSBO + 常量块走 UBO，不能是零描述符";
+
+  // ★ 顺序以**实测**为准，不要按 binding 升序去猜：本入口的反射表是
+  //   [0]=uiOverlayVSpc(binding 1) / [1]=kInstances(binding 0)。
+  //   表里条目的先后是生成器的内部次序，**不是契约**；契约是 set/binding/kind/count。
+  //   所以下面按 binding 号用 find_descriptor_slot_in_set 取，不按序号取。
+  auto slots = rfl::make_descriptor_slots(key_of("ui_overlay.vert"));
+  ASSERT_TRUE(slots.ok()) << msg(slots);
+  const auto& s = slots.value();
+  ASSERT_EQ(s.size(), 2u);
+
+  const mbr::DescriptorSlot* inst = mbr::find_descriptor_slot_in_set(s, 0, 0);
+  ASSERT_NE(inst, nullptr) << "UI 实例数据在 binding 0";
+  EXPECT_EQ(inst->kind, mbr::DescriptorKind::StorageBuffer);
+  EXPECT_EQ(inst->count, 1u);
+  EXPECT_EQ(inst->stage_mask, 0x01u);
+
+  const mbr::DescriptorSlot* pc = mbr::find_descriptor_slot_in_set(s, 0, 1);
+  ASSERT_NE(pc, nullptr) << "uiOverlayVSpc 在 binding 1";
+  EXPECT_EQ(pc->kind, mbr::DescriptorKind::UniformBuffer);
+  EXPECT_EQ(pc->count, 1u);
+  auto ubo = rfl::find_uniform_block(key_of("ui_overlay.vert"), 0, 1);
+  ASSERT_TRUE(ubo.ok()) << msg(ubo);
+  EXPECT_EQ(ubo.value()->block_bytes, 16u)
+      << "vec2 在 std140 下按 16 对齐：push 时代是 8 字节，迁 UBO 之后必须是 16";
 }
 
+// ============================================================================
+// ★★ t34 B：这 10 个块**不再是 push constant**。
+//
+// 用户裁定「全量修改，不留例外」：参数类常量禁止放 push constant，一律改成
+// `[[vk::binding(N,0)]] ConstantBuffer<T>`。所以下面这两条用例守的契约变了：
+//
+//   旧契约：入口的 push 块大小 / stage_flags（== 128 / 0x01 ...）
+//   新契约：① 该入口 push 块为 0（= 不再声明 push）；
+//           ② 同一份数据落在 **指定 binding** 上的 UNIFORM_BUFFER 块，
+//              块大小是该 binding 的 **std140** 大小。
+//
+// 只断言 ① 是不够的 —— 块**被删掉**同样满足"push 为 0"。必须成对断言 ②，
+// 而且 ② 里的 binding 号写死：binding 是布局的一部分，串号就是 07988。
+// ============================================================================
+
 TEST(ShaderReflection, PushConstantsAreReflected) {
-  // push constant 曾经被整片漏填成空 {}。它决定管线创建时的 push constant 范围，
-  // 漏了不会崩，但 check_push_constants 就失去了意义。
+  // 本用例原名如此（守的是"push 尺寸别被漏填成 0"）。t34 B 之后它守的是
+  // **迁移的完整性**：10 个块，每一个都必须"push 归零 + UBO 在位 + 大小正确"。
+  //
+  // 关于 10 与 12：`.slang` 里曾经有 12 个 `[[vk::push_constant]]`，但其中
+  // `l3SceneFS` 等 2 个是**空块**（0 字节，只为了占位）。12 与 10 的差额就是
+  // 它们，空的 push 块迁不迁都没有载体，所以实际迁移的是 10 块。
   struct Case {
     const char* entry;
-    std::uint32_t bytes;
-    std::uint32_t stages;
+    std::uint32_t ubo_binding;  // 迁移后落在 binding 几（set 恒为 0）
+    std::uint32_t ubo_bytes;    // std140 下的块大小
   };
   const Case cases[] = {
-      {"l3_scene.vert", 128, 0x01},            // view_proj + normal_matrix
-      {"l3_scene_textured.vert", 128, 0x01},   // 同上
-      {"pbr_scene.vert", 112, 0x01},           // view_proj + viewport + misc + lighting
-      {"pbr_scene.frag", 112, 0x10},           // 必须与 VS 逐字段一致
-      {"cube.vert", 128, 0x01},                // view_proj + world
-      {"sky.frag", 64, 0x10},                  // inv_proj_rot
-      // 规则 I（2026-11-14 定稿）：用到 gl_VertexIndex / gl_InstanceIndex 的顶点入口
-      // **不再**把它们塞进推送常量。SV_VertexID 会逼出 OpCapability DrawParameters
-      // （SwiftShader 直接报 Unsupported capability 4427），而推送常量是"每 draw 单值"，
-      // 给不了"每顶点序号"。最终载体是**注入的 uint 顶点属性**：
-      //   uint gl_VertexIndex : VERTEXID   → Location 0，4 字节，R32_UINT
-      //   uint gl_InstanceIndex : INSTANCEID → Location 1，4 字节，R32_UINT
-      // 所以下面这些入口的 push 尺寸就是"纯业务字段"的大小，序号不再占字节：
-      {"sky.vert", 0, 0x00},                   // 无推送常量（序号走属性）
-      {"overlay2d.vert", 8, 0x01},             // viewport_size
-      {"ui_overlay.vert", 8, 0x01},            // viewport
-      {"stroke_ribbon.vert", 16, 0x01},        // viewport_size + pad
-      {"solid.vert", 64, 0x01},                // view_proj
-      {"fullscreen.vert", 0, 0x00},            // 无推送常量（序号走属性）
-      {"l2_scene.vert", 0, 0x00},              // 无推送常量（序号走属性）
+      {"l3_scene.vert", 0, 128},           // view_proj + normal_matrix
+      {"l3_scene_textured.vert", 1, 128},  // 与 uStampTex(binding 0) 错开
+      {"pbr_scene.vert", 0, 112},          // view_proj + viewport + misc + lighting
+      {"pbr_scene.frag", 7, 112},          // 0..6 已被 IBL 占满，必须错开
+      {"cube.vert", 0, 128},               // view_proj + world
+      {"sky.frag", 1, 64},                 // inv_proj_rot；binding 0 是 sky cube
+      {"solid.vert", 0, 64},               // view_proj
+      // 下面三块的块大小**大于**老 push 尺寸：vec2 在 std430 里是 8 字节，
+      // 在 std140 下必须按 16 对齐，所以 8 → 16。
+      // 这条差异是"迁移不只是换个载体"的直接证据，写进断言以免被当成笔误改回去。
+      {"overlay2d.vert", 0, 16},           // viewport_size（push 时代 8）
+      {"ui_overlay.vert", 1, 16},          // viewport（push 时代 8）
+      {"stroke_ribbon.vert", 0, 16},       // viewport_size + pad（push 时代也是 16）
   };
+  std::uint32_t checked = 0;
   for (const auto& c : cases) {
-    auto pc = rfl::find_push_constants(key_of(c.entry));
+    const auto key = key_of(c.entry);
+    // ① push 必须归零。
+    auto pc = rfl::find_push_constants(key);
     ASSERT_TRUE(pc.ok()) << c.entry << ": " << msg(pc);
-    EXPECT_EQ(pc.value()->size_bytes, c.bytes) << c.entry << " 的 push constant 大小不对";
-    EXPECT_EQ(pc.value()->stage_flags, c.stages) << c.entry << " 的 push constant stage 不对";
+    EXPECT_EQ(pc.value()->size_bytes, 0u)
+        << c.entry << " 的 push 块必须为 0 —— 该块已经迁成 UBO，还留 push 就是"
+                       "两份数据、两份真相";
+
+    // ② 同一份数据必须落在指定的 binding 上，且大小是 std140 大小。
+    auto ubo = rfl::find_uniform_block(key, 0, c.ubo_binding);
+    ASSERT_TRUE(ubo.ok()) << c.entry << ": " << msg(ubo);
+    EXPECT_EQ(ubo.value()->block_bytes, c.ubo_bytes)
+        << c.entry << " 在 binding " << c.ubo_binding << " 上的块大小不对";
+    ++checked;
+  }
+  EXPECT_EQ(checked, 10u) << "push constant 全量迁移一共 10 块，少一块就是漏改";
+
+  // 从未有过 push 块、也不该凭空长出一个的入口：这里只守 push 仍为 0。
+  // （几何由顶点序号程序化生成，序号走注入的顶点属性而不是推送常量。）
+  for (const char* e : {"sky.vert", "fullscreen.vert", "l2_scene.vert"}) {
+    auto pc = rfl::find_push_constants(key_of(e));
+    ASSERT_TRUE(pc.ok()) << e << ": " << msg(pc);
+    EXPECT_EQ(pc.value()->size_bytes, 0u) << e << " 不该有 push 块";
   }
 }
 
@@ -811,17 +930,30 @@ TEST(ShaderReflection, PbrPushConstantSizeMatchesPipelineContract) {
   // 2026-11-14 从 96 涨到 112：新增 `lighting`（x = 环境光强度，y = 方向光强度，
   // zw 预留），用来把 set_env_intensity() 这个此前没有消费者的"假 API"接通。
   // misc 的四个分量已经占满（xyz 相机位置 + w 曝光），塞不下。
-  // **128 是 Vulkan 规范保证的下限，现在只剩 16 字节余量**。
+  //
+  // t34 B：这个块从 push constant 迁到了 binding 7 的 UBO。112 这个数**没变**，
+  // 但不能再拿 push 尺寸来断言了 —— 现在真值在 UBO 的 std140 block_bytes 上。
+  // （std430 的 push 与 std140 的块在这里恰好同为 112：最后一个成员是 vec4，
+  //  96+16=112 本身就 16 对齐。别的块没这么巧，见 PushConstantsAreReflected。）
+  auto ubo = rfl::find_uniform_block(key_of("pbr_scene.frag"), 0, 7);
+  ASSERT_TRUE(ubo.ok()) << msg(ubo);
+  EXPECT_EQ(ubo.value()->block_bytes, 112u);
+
+  // VS 侧同尺寸、不同 binding（0）。两块是**两个不同结构体**却必须逐字段同构，
+  // descriptor set layout 是管线级的，所以它们不能共用 binding。
+  auto ubo_vs = rfl::find_uniform_block(key_of("pbr_scene.vert"), 0, 0);
+  ASSERT_TRUE(ubo_vs.ok()) << msg(ubo_vs);
+  EXPECT_EQ(ubo_vs.value()->block_bytes, 112u);
+
+  // push 侧必须已经归零 —— 否则就是"另起一份数据"，两边迟早漂移。
   auto pc = rfl::find_push_constants(key_of("pbr_scene.frag"));
   ASSERT_TRUE(pc.ok()) << msg(pc);
-  EXPECT_EQ(pc.value()->size_bytes, 112u);
+  EXPECT_EQ(pc.value()->size_bytes, 0u);
 
-  auto st = rfl::check_push_constants(key_of("pbr_scene.frag"), 112);
-  EXPECT_TRUE(st.ok()) << msg(st);
-  // 传错大小必须报错。用旧的 96 做反例：它正是这次改动前的值，
-  // 如果有人把布局改回去或漏改一处，这条会立刻红。
+  // 旧契约（check_push_constants 对一个不存在的 push 块核对大小）现在必须
+  // 以失败告终：拿"已经迁走的块"的尺寸去对账是错的口径。
   auto bad = rfl::check_push_constants(key_of("pbr_scene.frag"), 96);
-  EXPECT_FALSE(bad.ok()) << "push constant 大小不符必须 fail-loud";
+  EXPECT_FALSE(bad.ok()) << "push 块已经是 0 字节，任何非零期望都必须 fail-loud";
 }
 
 TEST(ShaderReflection, ZeroDescriptorShadersProduceEmptySlots) {
