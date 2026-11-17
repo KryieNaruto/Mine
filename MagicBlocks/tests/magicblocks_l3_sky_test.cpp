@@ -752,6 +752,19 @@ TEST(Sky, RendersIntoDepthAttachedPass) {
   auto sub = d.value()->submit_command_list(*cmd.value());
   EXPECT_TRUE(sub.ok()) << "天空盒管线必须能提交进带深度附件的 pass;实际: "
                         << sub.message;
+
+  // ★ 提交之后必须排空再让对象析构（t52 D12）。
+  //
+  //   提交是**异步**的：submit_command_list 返回时 GPU 可能还在跑这一批命令，
+  //   而下面离开作用域会依次析构 cmd（VkCommandBuffer）、syn（天空盒 cube 的
+  //   VkBuffer）、tgt（离屏目标与它的深度图）。带着在飞命令析构的后果实测是
+  //     vkDestroyBuffer(): can't be called on VkBuffer 0x... that is currently
+  //     in use by VkDescriptorSet 0x... which is in use by VkCommandBuffer 0x...
+  //   —— 这一条与本用例要验的东西（天空盒能不能录进带深度的 pass）毫无关系，
+  //   是本用例自己没有收尾。用户裁定"waits 只在销毁路径出现"正是指这里：
+  //   销毁路径上等它是正当的，别的地方不该等。
+  ASSERT_TRUE(d.value()->wait_idle().code == dev::StatusCode::Ok)
+      << "提交后排空失败 —— 下面要销毁的缓冲/命令缓冲可能仍被 GPU 使用";
 }
 
 // 失败即报错:六面 PNG 缺失。

@@ -285,9 +285,22 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
   // MAILBOX 虽被 surface 声明支持，个别驱动仍会拒绝它。此时回退 FIFO 重建一次，
   // 而不是让整个 Surface 初始化失败(那样用户看到的是黑屏，比 60fps 严重得多)。
   if (r != VK_SUCCESS && scci.presentMode != VK_PRESENT_MODE_FIFO_KHR) {
+    // ★ 失败的 vkCreateSwapchainKHR 会把**无效句柄**写进 swapchain_（实测
+    //   VK_ERROR_NATIVE_WINDOW_IN_USE_KHR 后它是 0x1de021314d0 这种非空值）。
+    //   必须先置空再重试，否则：
+    //     · 重试成功 → 那个无效句柄被覆盖，;但它不影响后续；
+    //     · 重试**也**失败 → 下面 return 时 swapchain_ 仍是非空无效值，
+    //       析构与 destroy_swapchain() 各自对它再调一次 vkDestroySwapchainKHR，
+    //       于是校验层连报三条（t52 D12 实测）：
+    //         "swapchain Invalid VkSwapchainKHR Object 0x..."
+    //         "Couldn't find VkSwapchainKHR Object 0x..."（两次）
+    //       驱动侧则是踩已释放的句柄。
+    //   先置空是唯一安全的写法：无效句柄既不属于本对象，也不允许被销毁。
+    swapchain_ = VK_NULL_HANDLE;
     scci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     present_mode_ = PresentMode::Fifo;
     r = vkCreateSwapchainKHR(ctx_.device, &scci, nullptr, &swapchain_);
+    if (r != VK_SUCCESS) swapchain_ = VK_NULL_HANDLE;
   }
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkCreateSwapchainKHR", r));
 

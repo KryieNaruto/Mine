@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -210,6 +211,87 @@ bool find_symbol_for_entry(const char* entry_name, ShaderStage& stage_out, std::
   return false;
 }
 
+// ---------------------------------------------------------------- mutable binding
+// 槽位表 → 描述符类型。映射必须与 create_descriptor_objects 里的 switch 逐项一致。
+bool descriptor_type_of(DescriptorKind kind, VkDescriptorType& out) {
+  switch (kind) {
+    case DescriptorKind::Texture2D:
+    case DescriptorKind::Cube:
+      out = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      return true;
+    case DescriptorKind::StorageBuffer:
+      out = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      return true;
+    case DescriptorKind::UniformBuffer:
+      out = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      return true;
+  }
+  return false;
+}
+
+// 逐阶段问一次反射，找出**同一个 (set,binding) 上被不同阶段用不同类型声明**的那几条。
+//
+// 为什么不能从 descriptor_slots_ 反推：那张表按"一种 kind 一条"合并过，同号的
+// 第二种类型已经被丢掉了（见 reflect_declared_pipeline_slots 的注释）。pbr 的
+// binding 0 在表里只剩 UniformBuffer，而 FS 的 pbrSceneFSuIrradiance 是
+// COMBINED_IMAGE_SAMPLER —— 这个事实只能从各阶段的反射里读回来。
+//
+// 候选类型**必须来自反射**，不能在这里按 binding 号写死：Material 参数由 Slang
+// 反射 + CPU 侧手动绑定提供（用户裁定），binding 号与类型的对应关系是资源侧的事实。
+//
+// 返回的 map 只包含**真的有 ≥2 种类型**的 binding；顺序固定成
+// UBO / SSBO / 采样器（按首次出现的顺序累积后排序），保证同一份形态在任意机器上
+// 建出同一份 layout —— 顺序不稳会让 vkCreateDescriptorSetLayout 的参数不可复现。
+device::Result<std::map<u32, std::vector<VkDescriptorType>>> collect_mutable_binding_types(
+    const resources::PipelineDesc& desc, const std::string& module_name) {
+  std::map<u32, std::vector<VkDescriptorType>> by_binding;
+  const char* mod = module_name.c_str();
+  for (const resources::ShaderModule& e : desc.stages) {
+    // ShaderModule.entry_point -> 反射的 (module, entry, stage) 三元组。
+    if (e.entry_point == nullptr || e.entry_point[0] == '\0') continue;
+    const char* stage = nullptr;
+    switch (e.stage) {
+      case ShaderStage::Vertex:
+        stage = "vertex";
+        break;
+      case ShaderStage::Fragment:
+        stage = "fragment";
+        break;
+      case ShaderStage::Compute:
+        stage = "compute";
+        break;
+    }
+    if (stage == nullptr) continue;
+    auto slots = resources::reflect::make_descriptor_slots(
+        resources::reflect::EntryKey{mod, e.entry_point, stage});
+    if (!slots.ok()) {
+      // 反射查不到这个入口是**上游**的问题（validate 已保证入口来自反射表），
+      // 但这里不能静默当成"没有 mutable"—— 那正好会退回 07990。
+      return device::Status(slots.status().code,
+                            std::string("VulkanShaderPipeline: 反射 ") + mod + "/" +
+                                e.entry_point + "/" + stage + " 失败: " +
+                                slots.status().message);
+    }
+    for (const DescriptorSlot& s : slots.value()) {
+      if (s.set != 0) continue;  // 只建 set=0，其它 set 由上面的检查拒绝
+      VkDescriptorType dt = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+      if (!descriptor_type_of(s.kind, dt)) continue;
+      std::vector<VkDescriptorType>& v = by_binding[s.binding];
+      if (std::find(v.begin(), v.end(), dt) == v.end()) v.push_back(dt);
+    }
+  }
+  // 只剩一种类型的 binding 不是 mutable，去掉（避免挂空的 mutable 列表）。
+  for (auto it = by_binding.begin(); it != by_binding.end();) {
+    if (it->second.size() < 2) {
+      it = by_binding.erase(it);
+    } else {
+      std::sort(it->second.begin(), it->second.end());
+      ++it;
+    }
+  }
+  return by_binding;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -218,8 +300,13 @@ bool find_symbol_for_entry(const char* entry_name, ShaderStage& stage_out, std::
 class VulkanShaderPipeline final : public resources::IPipeline {
  public:
   VulkanShaderPipeline(const VulkanContext& ctx, const resources::PipelineDesc& desc,
-                       const resources::AttachmentShape& shape, u32 ring_slots)
-      : ctx_(ctx), desc_(desc), shape_(shape), ring_slots_(ring_slots) {}
+                       const resources::AttachmentShape& shape, u32 ring_slots,
+                       std::string module_name)
+      : ctx_(ctx),
+        desc_(desc),
+        shape_(shape),
+        ring_slots_(ring_slots),
+        module_name_(std::move(module_name)) {}
 
   ~VulkanShaderPipeline() override {
     // ---- 销毁路径(R1 的唯一豁免) ----
@@ -356,8 +443,57 @@ class VulkanShaderPipeline final : public resources::IPipeline {
       }
       groups.push_back(Group{s.binding, static_cast<u32>(s.kind), s.stage_mask, s.count, type});
     }
+    // ---- 同号 binding 上的"不同类型"要登记成 mutable ----
+    //
+    // 槽位表本身**表达不了**这个事实：reflect_declared_pipeline_slots 把
+    // (set,binding) 合成**一条**，kind 取 UniformBuffer（常量块是 range 下限校验
+    // 的对象）。于是 pbr 的 binding 0 在表里只有 UNIFORM_BUFFER 一种类型 ——
+    // 而着色器里还住着 FS 的 Cube 采样器 pbrSceneFSuIrradiance。
+    //
+    // 直接按表建 layout 的后果（实测 2026-11-14，11 条 vk-ERROR）：
+    //   VUID-VkGraphicsPipelineCreateInfo-layout-07990
+    //   "pStages[1] shader [VK_SHADER_STAGE_FRAGMENT_BIT] uses descriptor
+    //    [Set 0, Binding 0, variable "pbrSceneFSuIrradiance"] which has a
+    //    VkDescriptorType mismatch."
+    // 而 vkCreateGraphicsPipelines **照样返回成功** —— 运行时那块 cube 采样读到
+    // 未定义值，IBL 只是黑了一点，没有别的症状。
+    //
+    // 正解只有一个：把那条 binding 声明成 VK_DESCRIPTOR_TYPE_MUTABLE_EXT 并列出
+    // 候选类型。候选类型**必须来自反射**（用户裁定：Material 参数由 Slang 反射 +
+    // CPU 侧手动绑定提供），不能在这里写死"binding 0 一定是 UBO+Cube"。
+    //
+    // 这一步要重新问反射：槽位表为了"一种 kind 一条"已经把同号的第二种类型丢掉了，
+    // 从它身上问不出"这条 binding 上还有别的类型吗"。
+    std::map<u32, std::vector<VkDescriptorType>> mutable_types;
+    {
+      auto per_entry = collect_mutable_binding_types(desc_, module_name_);
+      if (!per_entry.ok()) return per_entry.status();
+      mutable_types = per_entry.take();
+      for (const auto& kv : mutable_types) {
+        if (ctx_.mutable_descriptor_type) continue;
+        // 设备没启用 VK_EXT_mutable_descriptor_type 时**不静默降级**：那种情况下
+        // 无论挑哪种类型都是错的，只能硬失败并把两边的类型都说出来。
+        // 与 VulkanPipeline 里的同一判断保持同一条口径（见 vulkan_pipeline.cpp）。
+        std::string types;
+        for (VkDescriptorType t : kv.second) {
+          types += (types.empty() ? "" : " / ") + std::to_string(static_cast<int>(t));
+        }
+        return Status::InitFailed(
+            "VulkanShaderPipeline: set=0 binding=" + std::to_string(kv.first) +
+            " 被不同阶段用不同描述符类型声明（" + types +
+            "），只能声明成 VK_DESCRIPTOR_TYPE_MUTABLE_EXT，但本设备没有启用 "
+            "VK_EXT_mutable_descriptor_type。普通类型必报 07990 且建管线仍返回成功 —— "
+            "拒绝以「管线建成了但那个描述符类型不对」的状态继续");
+      }
+    }
+
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     bindings.reserve(groups.size());
+    // mutable 列表按 binding 顺序排好，供 pMutableDescriptorTypeLists 一一对应。
+    std::vector<std::vector<VkDescriptorType>> mutable_lists;
+    std::vector<bool> binding_is_mutable;
+    mutable_lists.reserve(groups.size());
+    binding_is_mutable.reserve(groups.size());
     for (const Group& g : groups) {
       VkDescriptorSetLayoutBinding b{};
       b.binding = g.binding;
@@ -365,10 +501,40 @@ class VulkanShaderPipeline final : public resources::IPipeline {
       b.descriptorCount = g.count;  // ★ 数组长度,不是 1
       b.stageFlags = g.stage_mask;
       b.pImmutableSamplers = nullptr;
+      std::vector<VkDescriptorType> types;
+      auto mi = mutable_types.find(g.binding);
+      if (mi != mutable_types.end() && mi->second.size() >= 2) {
+        b.descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+        types = mi->second;
+      }
       bindings.push_back(b);
+      mutable_lists.push_back(std::move(types));
+      binding_is_mutable.push_back(!mutable_lists.back().empty());
     }
+
+    // pMutableDescriptorTypeLists[i] 与 bindings[i] 一一对应，非 mutable 的行给
+    // {0, nullptr}（VUID-VkMutableDescriptorTypeCreateInfoEXT 要求逐条对应）。
+    std::vector<VkMutableDescriptorTypeListEXT> mut_ci_lists(bindings.size());
+    bool has_mutable_binding = false;
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+      mut_ci_lists[i].descriptorTypeCount = 0;
+      mut_ci_lists[i].pDescriptorTypes = nullptr;
+      if (!binding_is_mutable[i]) continue;
+      has_mutable_binding = true;
+      mut_ci_lists[i].descriptorTypeCount = static_cast<u32>(mutable_lists[i].size());
+      mut_ci_lists[i].pDescriptorTypes = mutable_lists[i].data();
+    }
+    VkMutableDescriptorTypeCreateInfoEXT mut_ci{};
+    mut_ci.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+    mut_ci.mutableDescriptorTypeListCount = static_cast<u32>(mut_ci_lists.size());
+    mut_ci.pMutableDescriptorTypeLists = mut_ci_lists.empty() ? nullptr : mut_ci_lists.data();
+
     VkDescriptorSetLayoutCreateInfo slci{};
     slci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    // ★ 只在**真的有** MUTABLE binding 时挂 pNext：挂着它却没有 MUTABLE binding
+    //   本身就是一条 vk-ERROR（"mutableDescriptorTypeListCount is not equal to the
+    //   number of bindings with VK_DESCRIPTOR_TYPE_MUTABLE_EXT"）。
+    slci.pNext = has_mutable_binding ? &mut_ci : nullptr;
     slci.bindingCount = static_cast<u32>(bindings.size());
     slci.pBindings = bindings.data();
     VkResult r = vkCreateDescriptorSetLayout(ctx_.device, &slci, nullptr, &set_layout_);
@@ -388,6 +554,10 @@ class VulkanShaderPipeline final : public resources::IPipeline {
     u32 storage_elements = 0;
     u32 uniform_elements = 0;
     for (const Group& g : groups) {
+      // MUTABLE binding 的池子按**每种候选类型各留一份**(见下面的 mutable 分支),
+      // 不能计入下面这三类 —— 一枚 MUTABLE 元素在池里要能装成任意一种候选类型。
+      auto mi = mutable_types.find(g.binding);
+      if (mi != mutable_types.end() && mi->second.size() >= 2) continue;
       if (g.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
         storage_elements += g.count;
       } else if (g.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
@@ -396,28 +566,61 @@ class VulkanShaderPipeline final : public resources::IPipeline {
         sampler_elements += g.count;
       }
     }
-    VkDescriptorPoolSize pss[3]{};
+    // 三条普通行 + MUTABLE 的候选类型行(最多 3 种 × 每条 binding 一行,按需扩容)。
+    std::vector<VkDescriptorPoolSize> pss;
+    pss.reserve(8);
     u32 ps_count = 0;
     if (sampler_elements != 0) {
-      pss[ps_count].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-      pss[ps_count].descriptorCount = sampler_elements * count;
-      ++ps_count;
+      VkDescriptorPoolSize ps{};
+      ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      ps.descriptorCount = sampler_elements * count;
+      pss.push_back(ps);
     }
     if (storage_elements != 0) {
-      pss[ps_count].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      pss[ps_count].descriptorCount = storage_elements * count;
-      ++ps_count;
+      VkDescriptorPoolSize ps{};
+      ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      ps.descriptorCount = storage_elements * count;
+      pss.push_back(ps);
     }
     if (uniform_elements != 0) {
-      pss[ps_count].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-      pss[ps_count].descriptorCount = uniform_elements * count;
-      ++ps_count;
+      VkDescriptorPoolSize ps{};
+      ps.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      ps.descriptorCount = uniform_elements * count;
+      pss.push_back(ps);
     }
+    // MUTABLE binding：池里必须有一行 **VK_DESCRIPTOR_TYPE_MUTABLE_EXT**。
+    //
+    // 这一行是硬要求，不是可选优化：VkDescriptorSetLayout 里那条 binding 的类型
+    // 就是 MUTABLE_EXT，vkAllocateDescriptorSets 按 layout 的类型去池里要 ——
+    // 池里只有 UBO / SAMPLER 而没有 MUTABLE_EXT 这一行时，校验层报
+    //   "pSetLayouts[0] binding 0 was created with VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+    //    but VkDescriptorPool ... was not created with any VkDescriptorPoolSize::type
+    //    with VK_DESCRIPTOR_TYPE_MUTABLE_EXT"
+    // 并**分配失败**（主维护 1 下驱动会返回 OUT_OF_POOL_MEMORY，但"某些实现不会"）。
+    // 只加各候选类型那几行是不够的 —— 那几行描述的是"这一枚 MUTABLE 元素可以装成
+    // 哪些类型"，而不是"池里有多少枚 MUTABLE 元素"。
+    for (const Group& g : groups) {
+      auto mi = mutable_types.find(g.binding);
+      if (mi == mutable_types.end() || mi->second.size() < 2) continue;
+      VkDescriptorPoolSize ps{};
+      ps.type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+      ps.descriptorCount = g.count * count;
+      pss.push_back(ps);
+      // 候选类型行同样要留：写入侧按实际类型（UBO / 采样器）核账，
+      // 少了哪一行，那次 vkUpdateDescriptorSets 就会 OUT_OF_POOL_MEMORY。
+      for (VkDescriptorType t : mi->second) {
+        VkDescriptorPoolSize one{};
+        one.type = t;
+        one.descriptorCount = g.count * count;
+        pss.push_back(one);
+      }
+    }
+    ps_count = static_cast<u32>(pss.size());
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.maxSets = count;
     dpci.poolSizeCount = ps_count;
-    dpci.pPoolSizes = pss;
+    dpci.pPoolSizes = pss.empty() ? nullptr : pss.data();
     r = vkCreateDescriptorPool(ctx_.device, &dpci, nullptr, &descriptor_pool_);
     if (r != VK_SUCCESS) {
       descriptor_pool_ = VK_NULL_HANDLE;
@@ -680,6 +883,10 @@ class VulkanShaderPipeline final : public resources::IPipeline {
   u32 push_stage_mask_ = 0;
   u64 hash_ = 0;
   std::vector<DescriptorSlot> descriptor_slots_;
+  // 模块名("scene"/"pbr"/"overlay"/...)：反射表按 (module, entry, stage) 索引，
+  // mutable binding 的候选类型要回反射里问，就必须带上它。PipelineDesc 本身不带
+  // 模块名（那是 ShaderProgramDesc 的字段），所以由构造函数显式传进来。
+  std::string module_name_;
 
   VkPipeline vk_pipeline_ = VK_NULL_HANDLE;
   VkPipelineLayout vk_layout_ = VK_NULL_HANDLE;
@@ -1016,7 +1223,8 @@ device::Result<std::unique_ptr<resources::IShaderProgram>> VulkanRenderDevice::c
   Status s = translate_desc(desc, again.value(), raw);
   if (!s.ok()) return s;
 
-  auto pipe = std::make_unique<VulkanShaderPipeline>(ctx_, raw, desc.attachments, ring);
+  auto pipe = std::make_unique<VulkanShaderPipeline>(ctx_, raw, desc.attachments, ring,
+                                                    desc.name);
   s = pipe->init(again.value());
   if (!s.ok()) return s;
 

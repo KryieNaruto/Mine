@@ -147,17 +147,39 @@ NEGATIVE_CONTROLS = [
             "=true 故意把 buffer 的类型写错,证明『descriptorType 必须匹配』这道约束真的在起作用。"),
     },
     {
-        "test": "L1ShaderProgramDevice.ExpandedArrayShapeReproducesLayout07991",
+        "test": "L1ShaderProgramDevice.NoDescriptorProgramReportsZeroSets",
         "patterns": [
-            r"uses descriptor \[Set 0, Binding 0, variable \"pbrSceneFSuIrradiance\"\]",
+            r"uses descriptor \[Set 0, Binding 0, variable \"l3SceneVSpc\"\] but the "
+            r"binding was not declared",
+        ],
+        "expected": (1, 1),
+        "why": (
+            "阴性对照(magicblocks_l1_shader_program_test.cpp 的 NoDescriptorProgramReportsZeroSets)。"
+            "它证明的是『descriptor_set_count==0 这个结论是验证过的,不是碰巧』——做法是"
+            "**故意**清空反射给出的槽位表,让 l3SceneVS 的 l3SceneVSpc 常量块在 layout 里"
+            "真的不存在。Vulkan 必须报 07988(『uses descriptor ... but the binding was not "
+            "declared』),而 vkCreateGraphicsPipelines 照样返回成功 —— 这条错误正是该用例要"
+            "展示的『无描述符形态的代价』。没有它,那条『0 个集合』的断言就没有判别力。"
+            "t52 D12 之前 l3Scene 的**每一条**用例都报同一条错误(共 9 条),现在只有这一条故意报。"),
+    },
+    {
+        "test": "Command.RejectsInvalidRecordingOrder",
+        "patterns": [
+            # 故意在"开了 pass 但没 end_pass"的状态下提交。
+            r"vkQueueSubmit\(\): pSubmits\[0\]\.pCommandBuffers\[0\] VkCommandBuffer \S+ "
+            r"is unrecorded and contains no commands",
+            # 同一状态被收尾/析构时撞上的第二面：缓冲已不可能再录制。
+            r"vkEndCommandBuffer\(\): was called in VkCommandBuffer \S+ which is now in an "
+            r"invalid state",
         ],
         "expected": (2, 2),
         "why": (
-            "阴性对照(magicblocks_l1_shader_program_test.cpp:1317)。手工造出『数组被展开成 5 条"
-            "标量 binding』的旧形状,复现修复前的 07991,用来证明同组另一条用例的『计数没涨』"
-            "是真的 0 而不是探针坏了。⚠️ 注:该用例在参数类常数迁到 UBO 之后的今天,"
-            "07⁹⁹¹没了、退化成了 binding-0 的 descriptorType 不匹配 —— 防线还在(计数确实涨了),"
-            "但**验的不再是它名字里那个 07991**。这是既有债,已在 t46 报告里登记。"),
+            "阴性对照(magicblocks_l1_test.cpp 的 Command.RejectsInvalidRecordingOrder)。"
+            "它证明『未 end_pass 就提交必须被拒绝(InvalidArgument)』这条录制期校验真的在起作用"
+            "—— 做法是**故意**提交半个 pass。校验层随之报的这两条(缓冲仍是 unrecorded 态 / "
+            "已不可能再录制)正是那次故意违规的直接后果，不是被测系统的缺陷："
+            "被测系统**确实拒绝了**那次提交，用例本身断言了返回值。"
+            "用例结尾补一次 end_pass 收尾，所以不会自留额外的 00060/00070。"),
     },
 ]
 

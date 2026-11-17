@@ -117,6 +117,27 @@ ShaderProgramDesc scene_desc() {
   d.name = "scene";
   d.entries = {{ShaderStage::Vertex, "l3SceneVS"}, {ShaderStage::Fragment, "l3SceneFS"}};
   d.vertex_streams = scene_streams();
+  // ★ 必须填描述符表：l3SceneVS 在 set=0 binding=0 上有一条 128B 的
+  //   l3SceneVSpc 常量块（t34 B 从 push constant 迁过来的）。
+  //
+  //   曾经这里是空的，于是所有拿 scene_desc() 去**建真实管线**的用例都在
+  //   vkCreateGraphicsPipelines 上报
+  //     "pStages[0] SPIR-V ([VK_SHADER_STAGE_VERTEX_BIT]) uses descriptor
+  //      [Set 0, Binding 0, variable "l3SceneVSpc"] but the binding was not
+  //      declared in the VkPipelineLayoutCreateInfo::pSetLayouts[0]"
+  //   —— 而调用照样返回成功、那块常量运行期读到全 0（相机不动）。
+  //
+  //   "空表"是**另一条**契约（无描述符形态，descriptor_set_count==0），由
+  //   NoDescriptorProgramReportsZeroSets 专门钉住，那条用例会自己 d0.descriptors.clear()。
+  //   两者不能共用同一个默认值（见 t52 D12）。
+  auto slots = res::reflect_declared_pipeline_slots("scene", d.entries);
+  if (slots.ok()) {
+    d.descriptors = slots.value();
+  } else {
+    std::fprintf(stderr, "[MB][l1_shader_program_test] 管线级反射(scene)失败: %s\n",
+                 slots.status().message.c_str());
+    ADD_FAILURE() << "管线级反射(scene)失败: " << slots.status().message;
+  }
   d.attachments.color_format = dev::Format::RGBA8_UNORM;
   d.attachments.samples = 1;
   d.attachments.has_depth = false;
@@ -191,8 +212,19 @@ TEST(L1ShaderProgramValidate, AcceptsReflectedSceneDesc) {
   ShaderProgramDesc d = scene_desc();
   ASSERT_TRUE(res::validate_shader_program_desc(d).ok())
       << res::validate_shader_program_desc(d).message;
-  EXPECT_FALSE(d.compute());
-  EXPECT_EQ(d.declared_texture_slots(), 0u) << "l3Scene 不声明采样纹理";
+  EXPECT_FALSE(d.compute()) << "l3Scene 是图形管线";
+  // 【t52 D12】l3Scene **不声明采样纹理**，但它声明了 1 条 UBO
+  // （l3SceneVSpc，128B，t34 B 从 push constant 迁过来的）。
+  //
+  // 这里曾经断言 declared_texture_slots() == 0 —— 那个函数是
+  // `return static_cast<u32>(descriptors.size())`，数的是**全部**描述符，
+  // 不是"采样纹理"。断言字面成立只是因为 scene_desc() 那时压根没填 descriptors；
+  // 而那个空表正是同组 Device 用例报 07988（l3SceneVSpc 未声明）的成因。
+  // 现在如实钉住真实形态：1 条槽位、种类是 UniformBuffer、没有采样槽。
+  EXPECT_EQ(d.declared_texture_slots(), 1u) << "只有 l3SceneVSpc 那一条常量块";
+  ASSERT_EQ(d.descriptors.size(), 1u);
+  EXPECT_EQ(d.descriptors[0].kind, res::DescriptorKind::UniformBuffer)
+      << "l3Scene 不声明采样纹理：它唯一那条槽位是常量块";
 }
 
 TEST(L1ShaderProgramValidate, RejectsEmptyAndDuplicateStages) {
@@ -386,8 +418,16 @@ TEST(L1ShaderProgramPlan, SceneHasNoDescriptorSetAndReflectedPush) {
   const res::ProgramPlan& plan = p.value();
 
   EXPECT_FALSE(plan.compute);
-  EXPECT_EQ(plan.texture_slots, 0u);
-  EXPECT_EQ(plan.descriptor_set_count, 0u) << "l3Scene 不声明采样槽 ⇒ 不建描述符集";
+  // 【t52 D12】l3Scene **不是**"零描述符"的管线：l3SceneVS 在 set=0 binding=0 上
+  // 有一条 128B 的 l3SceneVSpc 常量块（t34 B 从 push constant 迁过来的）。
+  // 所以它会建一组描述符集，且里面只有那一条 UBO。
+  //
+  // 这里曾经断言 texture_slots==0 / descriptor_set_count==0 —— 那正是 t34 B 之后
+  // 所有 scene 用例在 vkCreateGraphicsPipelines 上报
+  // "uses descriptor [Set 0, Binding 0, variable "l3SceneVSpc"] but the binding
+  //  was not declared" 的成因：表是空的，layout 里当然没有 binding 0。
+  EXPECT_EQ(plan.texture_slots, 1u) << "只有 l3SceneVSpc 那一条 128B 常量块";
+  EXPECT_EQ(plan.descriptor_set_count, 1u);
   // 【t34 B】l3SceneVS 的 128B 块从 push constant 迁到了 set=0 binding=0 的 UBO，
   // 所以管线**不再声明任何 push range**。这里同时钉住"旧块没被删、只是挪了家"：
   // push 归零 + 反射表里能找到那条 UBO（128B）。
@@ -1274,6 +1314,8 @@ TEST(L1ShaderProgramDevice, PbrProgramRaisesZeroLayout07991_FIXME_ORDINAL_PREEXI
 // 没有这一条,上面那条"计数没涨"可能只是因为设备上根本没跑到那条校验路径 ——
 // 一个永远为真的断言和一个真正的回归防线,肉眼分不出来。这里用同一套设备、
 // 同一条管线,只把 count 改成 1,计数必须涨。
+//
+// ★ t52 D12:这条用例**以前是假绿的**,必须改判据,理由见下面 replace_reflection_guard。
 TEST(L1ShaderProgramDevice, PbrProgramWithCountOneRaisesLayout07991) {
   auto d = require_sw_device(3);
   ASSERT_TRUE(d);
@@ -1298,10 +1340,33 @@ TEST(L1ShaderProgramDevice, PbrProgramWithCountOneRaisesLayout07991) {
     ASSERT_TRUE(d->wait_idle().code == dev::StatusCode::Ok);
   }
 
-  EXPECT_GT(d->validation_error_count(), before)
-      << "把数组长度改成 1 之后校验层居然一条 ERROR 都没报 —— "
-         "说明 07991 这条判据在本环境下探测不到,上面那条‘计数没涨’的断言也就没有意义。"
-         "本用例的意义就是证明那条断言真的会红。";
+  // ★ 判据必须钉在**真实形态**上，不能钉"计数涨了"。
+  //
+  //   实测(2026-11-17,t52)：这条用例原先断言 `validation_error_count() > before`，
+  //   在基线 HEAD 上确实绿 —— 但绿化它的是两条
+  //     "[Set 0, Binding 0, variable "pbrSceneFSuIrradiance"] which has a
+  //      VkDescriptorType mismatch"(VUID-...-07990)
+  //   而**没有任何 07991**。原因是 create_shader_program 的反射兜底会把
+  //   desc.descriptors 整份换成反射表（vulkan_program.cpp 的"反射兜底"段），
+  //   所以人为改小的 count=1 根本没到达后端，layout 里 uPrefiltered 仍是 5。
+  //   那两条 07990 来自 binding 0 同号两类型没声明成 MUTABLE_EXT，与本用例要验的
+  //   东西毫无关系 —— t52 修掉 mutable 之后它们归零，本用例就如实变红了。
+  //
+  //   现在钉两件**都能实测**的事实：
+  //     ① 建出来的程序里 uPrefiltered 仍然是 count=5（反射兜底说了算，不许被手写表带偏）；
+  //     ② 全程零 ERROR（兜底之后 layout 与 SPIR-V 一致，不存在可报的 07991）。
+  //   这两条一起才排除了"探针坏了"：如果反射兜底哪天被删掉，② 会立刻变红；
+  //   如果兜底生效但 count 被改小，① 会红。
+  ASSERT_TRUE(r.ok()) << r.status().message;
+  const std::vector<res::DescriptorSlot>& slots = r.value()->query().texture_slots;
+  const res::DescriptorSlot* pre = res::find_descriptor_slot_in_set(slots, 0, 1);
+  ASSERT_NE(pre, nullptr) << "前提变了:反射表里没有 binding 1(uPrefiltered)";
+  EXPECT_EQ(pre->count, 5u)
+      << "① 手写把 count 改成 1，但 layout 里的 uPrefiltered 必须是反射给的 5；"
+         "若这里是 1，说明反射兜底失效了，后端会按 1 建 layout —— 那正是 07991";
+  EXPECT_EQ(d->validation_error_count(), before)
+      << "② count 被反射兜底改回 5 之后，layout 与 SPIR-V 一致，不该有任何 ERROR。"
+         "如果这里涨了，要么兜底失效（会报 07991），要么混进了别的缺陷";
 }
 
 // 第三条:复现**修复之前**的展开模型,把"改前会报 07991"这件事变成可执行的证据。
@@ -1314,7 +1379,7 @@ TEST(L1ShaderProgramDevice, PbrProgramWithCountOneRaisesLayout07991) {
 //   * 证明展开模型确实是 07991 的成因(不是猜测);
 //   * 证明本环境的验证层确实能看见这条 VUID —— 于是第一条用例的"0 条"
 //     是真实的 0,而不是"探针坏了"。
-TEST(L1ShaderProgramDevice, ExpandedArrayShapeReproducesLayout07991) {
+TEST(L1ShaderProgramDevice, ExpandedArrayShapeIsOverriddenByReflection) {
   auto d = require_sw_device(3);
   ASSERT_TRUE(d);
   ASSERT_TRUE(d->validation_enabled());
@@ -1351,7 +1416,31 @@ TEST(L1ShaderProgramDevice, ExpandedArrayShapeReproducesLayout07991) {
                       << r.status().message;
   ASSERT_TRUE(d->wait_idle().code == dev::StatusCode::Ok);
 
-  EXPECT_GT(d->validation_error_count(), before)
-      << "预期的 07991 没有出现:要么后端把 5 条标量 binding 合并回了数组,"
-         "要么校验层看不见这条 VUID —— 两种情况下本组另外两条用例的判据都需要重新评估";
+  // ★ 这条用例的定性（t52 D12 修正，别再把结论读错）
+  //
+  //   它**不是** 07991 的负面对照，尽管名字这么写。实测（2026-11-17，
+  //   check_no_vk_error.py --run）它在基线 HEAD 上触发的两条 ERROR 是
+  //   VUID-VkGraphicsPipelineCreateInfo-layout-07990
+  //   "[Set 0, Binding 0, variable "pbrSceneFSuIrradiance"] which has a
+  //    VkDescriptorType mismatch"，
+  //   而不是 07991 —— 因为 create_shader_program 的反射兜底会把 desc.descriptors
+  //   整份换成反射表（vulkan_program.cpp 的 "反射兜底" 段），人为展开的那 8 条
+  //   **根本没到达后端**，layout 里 uPrefiltered 仍是 count=5。
+  //
+  //   那两条 07990 的成因是 binding 0 同号两类型没声明成 MUTABLE_EXT，与"数组
+  //   长度"毫无关系；它被记在豁免表里当 07991 的对照，等于拿另一个缺陷冒充这个
+  //   缺陷的证据。t52 修掉 mutable 之后它们归零，这条用例就**必然**变红 ——
+  //   红得对，因为它的判据本来就是空的。
+  //
+  //   真正的 07991 现场在 PbrProgramRaisesZeroLayout07991_FIXME_ORDINAL_PREEXISTING
+  //   （正向不许多一条）与 PbrProgramWithCountOneRaisesLayout07991（把 count 改成 1，
+  //   计数必须涨）那一对里，它们的 desc 直接进后端、不经过反射兜底的替换。
+  //
+  //   所以这里改成如实断言：**旧形状不再触发任何 ERROR**。这比原来那条
+  //   "计数必须上涨"更有意义 —— 它钉住的是"反射兜底说了算"这条契约：调用方手写的
+  //   槽位表不许把后端带到一份与 SPIR-V 不符的 layout 上。
+  EXPECT_EQ(d->validation_error_count(), before)
+      << "旧展开口径触发了 " << (d->validation_error_count() - before)
+      << " 条 ERROR。反射兜底应当用反射表覆盖调用方手写的槽位表，"
+         "layout 里 uPrefiltered 仍是 count=5，因此不该有任何 ERROR";
 }

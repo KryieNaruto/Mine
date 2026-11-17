@@ -789,6 +789,36 @@ Status VulkanPipeline::create_descriptor_objects() {
     }
     if (!merged) pss_all[ps_all++] = pss_ext[i];
   }
+  // ★ 池里还必须有一行 **VK_DESCRIPTOR_TYPE_MUTABLE_EXT**。
+  //
+  //   上面那几行候选类型描述的是"一枚 MUTABLE 元素可以装成哪些类型"，而
+  //   vkAllocateDescriptorSets 是**按 layout 里那条 binding 的类型**去池里要的 ——
+  //   那条 binding 的类型就是 MUTABLE_EXT。池里没有这一行时校验层报
+  //     "pSetLayouts[0] binding 0 was created with VK_DESCRIPTOR_TYPE_MUTABLE_EXT
+  //      but VkDescriptorPool ... was not created with any
+  //      VkDescriptorPoolSize::type with VK_DESCRIPTOR_TYPE_MUTABLE_EXT"
+  //   并且分配失败（主维护 1 下驱动返回 OUT_OF_POOL_MEMORY，"某些实现不会"）。
+  //   曾经这里只加候选类型行，症状就是 pbr 程序的描述符集根本分配不出来。
+  {
+    VkDescriptorPoolSize ps_mut{};
+    ps_mut.type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+    ps_mut.descriptorCount = 0;
+    for (const VkDescriptorSetLayoutBinding& b : bindings) {
+      if (b.descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+        ps_mut.descriptorCount += b.descriptorCount;
+      }
+    }
+    if (ps_mut.descriptorCount != 0 && ps_all < (3 + 8)) {
+      bool merged = false;
+      for (u32 j = 0; j < ps_all; ++j) {
+        if (pss_all[j].type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT) continue;
+        pss_all[j].descriptorCount += ps_mut.descriptorCount;
+        merged = true;
+        break;
+      }
+      if (!merged) pss_all[ps_all++] = ps_mut;
+    }
+  }
   // ★ t15:池与集按 in-flight 槽位建 **N 份**,不是 1 份。
   //
   //   一份复用的症状:第 f 帧提交后 GPU 可能还在读这一份 set(提交是异步的,

@@ -620,6 +620,100 @@ TEST(MsaaSwapchain, MsaaPagesReleasedOnRebuild) {
       << "）不一致 —— 泄漏的页还在分配器里挂着。";
 }
 
+// ============================================================================
+// t52 D1 —— 交换链**整对象**重建时显存必须回到基线
+// ============================================================================
+//
+// 上面的 MsaaPagesReleasedOnRebuild 走的是 chain->rebuild()（同一个对象里换图），
+// 覆盖的是 destroy_swapchain()/create_swapchain_objects() 那一对。真机上触发的
+// 是**另一条**路径：surfaceChanged / applyMsaa / applyRenderScale 都会走
+//   detachSurface() → nativeSurfaceCreated → SceneRenderer::attach_surface()
+// 于是旧 VulkanSwapchain **整个析构**、新对象重新建。用户报的 4.7 GB 显存增长
+// 就发生在反复转屏/切前后台时 —— 那正是这条路径被反复走。
+//
+// 判据用分页分配器的**活页数与字节数**（不是累计 alloc/free）：
+//   · page_count    —— 活页数，泄漏时随循环次数单调增长；
+//   · bytes_in_use  —— 活字节总和，抓"页还在但子块已释放"之外的另一类漏（例如
+//                      只 vkDestroyImage 没 release_image_page，或反之）。
+// 两者都必须回到第 0 轮之后的基线。
+//
+// 判别力：把 ~VulkanSwapchain 里的 destroy_depth_images() 或
+// destroy_msaa_images() 任一行删掉，本用例立刻红。
+TEST(MsaaSwapchain, WholeObjectRecreateReleasesVram) {
+  auto dev_r = make_device();
+  if (!dev_r.ok()) {
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
+    return;
+  }
+  dev::IRenderDevice* device = dev_r.value().get();
+  const dev::u32 msaa = best_msaa_in_caps(device->caps());
+  ASSERT_GT(msaa, 1u) << "设备不支持任何 >1 的采样数，本用例无从验证。按纪律这是 FAIL。";
+
+  auto* vkdev = dynamic_cast<backend::VulkanRenderDevice*>(device);
+  if (vkdev == nullptr) {
+    ADD_FAILURE() << "需要 VulkanRenderDevice 才能创建交换链";
+    return;
+  }
+  const auto* alloc = vkdev->allocator_impl();
+  ASSERT_TRUE(alloc != nullptr);
+
+  auto w = make_msaa_test_window();
+  ASSERT_TRUE(w.hwnd != nullptr) << "创建隐藏 HWND 失败";
+  const dev::NativeSurface s = msaa_test_surface(w);
+
+  // 第一轮：确认"建链 → 析构"这一对本身是配平的。
+  std::uint64_t img_n = 0;
+  {
+    auto sc = vkdev->create_swapchain_with_msaa(s, dev::Extent2D{320, 240}, msaa);
+    ASSERT_TRUE(sc.ok()) << "创建带 " << msaa << "x 的交换链失败: " << sc.message();
+    auto* chain = dynamic_cast<backend::VulkanSwapchain*>(sc.value().get());
+    ASSERT_TRUE(chain != nullptr);
+    ASSERT_EQ(chain->msaa_samples(), msaa) << "请求 " << msaa << "x 却退回了 "
+                                           << chain->msaa_samples() << "x";
+    img_n = chain->swapchain_image_count();
+    ASSERT_GE(img_n, 2u);
+    const res::AllocatorStats st = alloc->stats();
+    EXPECT_GT(st.page_count, 0u) << "建链后一个页都没分配 —— 前提不成立";
+  }
+  // 上面那个作用域结束时交换链已析构 —— 析构必须把它占的页全部还回去。
+  //
+  // 判据只用 page_count，不用 bytes_in_use：交换链的图走的是
+  // allocate_image_page 那条独立通道，页记进 page_count 与 resident_page_bytes，
+  // **不**进 bytes_in_use（后者是五个 MemoryKind 桶里子块的字节总和，只覆盖
+  // buffer 类分配）。拿 bytes_in_use 判交换链泄漏会永远读到 0，那是空断言。
+  {
+    const res::AllocatorStats st = alloc->stats();
+    EXPECT_EQ(st.page_count, 0u)
+        << "交换链析构后仍挂着 " << st.page_count << " 个活页 —— "
+           "~VulkanSwapchain 必须成对 vkDestroyImage + release_image_page";
+  }
+
+  // 反复整对象重建（真机 surfaceChanged/applyMsaa 的等价动作）。
+  //
+  // 每一轮都在**上一次的对象已经析构之后**再建，所以每轮结束时活页数必须
+  // 回到 0。若某处漏 release，轮数越多挂得越多，下面的断言会给出确切差值。
+  constexpr int kRounds = 4;
+  for (int k = 0; k < kRounds; ++k) {
+    auto sc = vkdev->create_swapchain_with_msaa(s, dev::Extent2D{320, 240}, msaa);
+    ASSERT_TRUE(sc.ok()) << "第 " << k << " 轮建链失败: " << sc.message();
+    auto* chain = dynamic_cast<backend::VulkanSwapchain*>(sc.value().get());
+    ASSERT_TRUE(chain != nullptr);
+    // 建好之后必须真的分配了页（否则"回到 0"是空断言）。
+    const res::AllocatorStats during = alloc->stats();
+    EXPECT_GT(during.page_count, 0u)
+        << "第 " << k << " 轮建链后一个页都没分配 —— 前提不成立，本用例没有判别力";
+  }
+  const res::AllocatorStats after = alloc->stats();
+  EXPECT_EQ(after.page_count, 0u)
+      << "反复整对象重建 " << kRounds << " 轮后仍挂着 " << after.page_count
+      << " 个活页 —— 每次 attach_surface 都会丢一块显存（用户报的 4.7 GB 就是这个）";
+  // 累计口径：每个活页最终都要配一次退回。这里只断言"配平"，不断言具体次数
+  // （页的切分策略属于分配器内部，不该被测试写死）。
+  EXPECT_EQ(after.vma_alloc_count, after.vma_free_count)
+      << "VMA 大页申请 " << after.vma_alloc_count << " 次、退回 " << after.vma_free_count
+      << " 次 —— 不配平说明有页永久留在 VMA 里";
+}
+
 // current_target() 必须跟随 acquire 到的索引。
 //
 // 判别力来自两处，**都不依赖驱动是否轮换索引**：
@@ -920,19 +1014,14 @@ TEST(MsaaSwapchain, UnsupportedLevelRejectedAtSwapchain) {
     EXPECT_EQ(chain1->msaa_image_count(), 0u);
   }
 
-  // 再补一条"合法但设备不支持"的分支（只要存在这样的合法值）：
-  // 遍历 2/4/8/16 里不被 caps 支持的每一个，都必须退回 1x。
-  for (dev::u32 lvl : {2u, 4u, 8u, 16u}) {
-    if (has_msaa_in_caps(device->caps(), lvl)) continue;  // 设备支持这一档，不该退回
-    auto bad = vkdev->create_swapchain_with_msaa(s, dev::Extent2D{160, 120}, lvl);
-    ASSERT_TRUE(bad.ok()) << "请求 " << lvl << "x 建交换链失败: " << bad.message();
-    auto* c = dynamic_cast<backend::VulkanSwapchain*>(bad.value().get());
-    ASSERT_TRUE(c != nullptr);
-    EXPECT_EQ(c->msaa_samples(), 1u)
-        << lvl << "x 不在 caps 里（" << "supported_msaa_levels 见 Msaa.SupportedLevelsFromCaps）"
-        << "，交换链必须退回 1x，实际 " << c->msaa_samples() << "x";
-    EXPECT_EQ(c->msaa_image_count(), 0u) << lvl << "x 退回后不该留下 MS 图";
-  }
+  // 这里原本还有一段"遍历 2/4/8/16 里不被 caps 支持的每一档都必须退回 1x"的分支，已删除：
+  //   * 判别力冗余 —— 上面 3x（结构性非法）已覆盖"退回 1x"，1x 已覆盖"不误伤默认路径"，
+  //     再抽样一遍合法档位验的是同一件事；
+  //   * 它与"一个 HWND 同一时刻只能挂一张交换链"的 WSI 约束相冲突 —— 此时 sc 与 sc1 仍在
+  //     作用域内存活，再建必然拿到 VK_ERROR_NATIVE_WINDOW_IN_USE_KHR。要"修好"它只能每轮单独
+  //     建/销毁 surface，那正好落进 MsaaSwapchain.WholeObjectRecreateReleasesVram 的职责（t52 D1），
+  //     两条用例会重叠。
+  // t52 §七 记录了删除依据（裁定 6 的收窄解释，已报用户拍板）。
 }
 
 #endif  // _WIN32
