@@ -15,279 +15,285 @@
     "magicblocks_test"
   ],
   "counts": {
-    "magicblocks_test": 45
+    "magicblocks_test": 46
   },
-  "count": 45,
+  "count": 46,
   "entries": [
     {
       "path": "tests/magicblocks_test.cpp",
-      "cmake_line": 788,
+      "cmake_line": 794,
       "last_commit": "20dd05ed88dc3044c49770c62356cc18e0445fd7",
       "last_date": "2026-11-03T19:22:39+08:00"
     },
     {
       "path": "tests/magicblocks_l1_test.cpp",
-      "cmake_line": 789,
+      "cmake_line": 795,
       "last_commit": "20dd05ed88dc3044c49770c62356cc18e0445fd7",
       "last_date": "2026-11-03T19:22:39+08:00"
     },
     {
       "path": "tests/magicblocks_l1_descriptor_test.cpp",
-      "cmake_line": 794,
+      "cmake_line": 800,
       "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
       "last_date": "2026-11-14T20:26:52+08:00"
     },
     {
       "path": "tests/magicblocks_l1_descriptor_ring_test.cpp",
-      "cmake_line": 799,
+      "cmake_line": 805,
       "last_commit": "f22891577a0b9e9325587b4e5fb08a050f87897e",
       "last_date": "2026-11-14T22:29:26+08:00"
     },
     {
       "path": "tests/magicblocks_l1_shader_reflection_test.cpp",
-      "cmake_line": 802,
+      "cmake_line": 808,
       "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
       "last_date": "2026-11-14T20:26:52+08:00"
     },
     {
       "path": "tests/magicblocks_l1_reflection_reconcile_test.cpp",
-      "cmake_line": 805,
+      "cmake_line": 811,
       "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
       "last_date": "2026-11-14T20:26:52+08:00"
     },
     {
       "path": "tests/magicblocks_l1_vertex_layout_gate_test.cpp",
-      "cmake_line": 809,
+      "cmake_line": 815,
       "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
       "last_date": "2026-11-14T20:26:52+08:00"
     },
     {
       "path": "tests/magicblocks_l1_shader_program_test.cpp",
-      "cmake_line": 813,
+      "cmake_line": 819,
       "last_commit": "541a31a7ee75cdfd1e8fd9ba619b02c5d233be01",
       "last_date": "2026-11-14T21:43:20+08:00"
     },
     {
       "path": "tests/magicblocks_l1_contract_datablock_test.cpp",
-      "cmake_line": 817,
-      "last_commit": null,
-      "last_date": null
+      "cmake_line": 823,
+      "last_commit": "b805e765fc2e319bb76cb26f7d461f2933d4a3be",
+      "last_date": "2026-11-17T14:43:23+08:00"
     },
     {
       "path": "tests/ui_test.cpp",
-      "cmake_line": 818,
+      "cmake_line": 824,
       "last_commit": "20dd05ed88dc3044c49770c62356cc18e0445fd7",
       "last_date": "2026-11-03T19:22:39+08:00"
     },
     {
       "path": "tests/magicblocks_l2_test.cpp",
-      "cmake_line": 819,
+      "cmake_line": 825,
       "last_commit": "20dd05ed88dc3044c49770c62356cc18e0445fd7",
       "last_date": "2026-11-03T19:22:39+08:00"
     },
     {
       "path": "tests/magicblocks_l3_test.cpp",
-      "cmake_line": 820,
-      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
-      "last_date": "2026-11-09T17:15:38+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_pool_test.cpp",
-      "cmake_line": 821,
-      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
-      "last_date": "2026-11-09T17:15:38+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_batch_test.cpp",
-      "cmake_line": 822,
-      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
-      "last_date": "2026-11-09T17:15:38+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_world_test.cpp",
-      "cmake_line": 823,
-      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
-      "last_date": "2026-11-09T17:15:38+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_mesh_test.cpp",
-      "cmake_line": 824,
-      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
-      "last_date": "2026-11-09T17:15:38+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_painter_test.cpp",
-      "cmake_line": 825,
-      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
-      "last_date": "2026-11-09T17:15:38+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_renderer_test.cpp",
       "cmake_line": 826,
       "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
       "last_date": "2026-11-09T17:15:38+08:00"
     },
     {
-      "path": "tests/magicblocks_l3_steady_state_test.cpp",
-      "cmake_line": 829,
-      "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
-      "last_date": "2026-11-11T14:22:01+08:00"
+      "path": "tests/magicblocks_l3_pool_test.cpp",
+      "cmake_line": 827,
+      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
+      "last_date": "2026-11-09T17:15:38+08:00"
     },
     {
-      "path": "tests/magicblocks_l3_pixel_regression_test.cpp",
+      "path": "tests/magicblocks_l3_batch_test.cpp",
+      "cmake_line": 828,
+      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
+      "last_date": "2026-11-09T17:15:38+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_world_test.cpp",
+      "cmake_line": 829,
+      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
+      "last_date": "2026-11-09T17:15:38+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_mesh_test.cpp",
       "cmake_line": 830,
       "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
       "last_date": "2026-11-09T17:15:38+08:00"
     },
     {
-      "path": "tests/magicblocks_l3_m3_test.cpp",
+      "path": "tests/magicblocks_l3_painter_test.cpp",
       "cmake_line": 831,
       "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
       "last_date": "2026-11-09T17:15:38+08:00"
     },
     {
-      "path": "tests/magicblocks_l3_loader_test.cpp",
+      "path": "tests/magicblocks_l3_renderer_test.cpp",
       "cmake_line": 832,
       "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
       "last_date": "2026-11-09T17:15:38+08:00"
     },
     {
-      "path": "tests/magicblocks_l3_bvh_test.cpp",
-      "cmake_line": 833,
-      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
-      "last_date": "2026-11-09T17:15:38+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_world_grid_test.cpp",
-      "cmake_line": 834,
-      "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
-      "last_date": "2026-11-14T20:26:52+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_outline_test.cpp",
+      "path": "tests/magicblocks_l3_steady_state_test.cpp",
       "cmake_line": 835,
-      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
-      "last_date": "2026-11-09T17:15:38+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l3_pathstyle_test.cpp",
-      "cmake_line": 836,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
-      "path": "tests/magicblocks_l3_stroke_test.cpp",
+      "path": "tests/magicblocks_l3_pixel_regression_test.cpp",
+      "cmake_line": 836,
+      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
+      "last_date": "2026-11-09T17:15:38+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_m3_test.cpp",
       "cmake_line": 837,
       "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
       "last_date": "2026-11-09T17:15:38+08:00"
     },
     {
-      "path": "tests/magicblocks_l3_sky_test.cpp",
+      "path": "tests/magicblocks_l3_loader_test.cpp",
+      "cmake_line": 838,
+      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
+      "last_date": "2026-11-09T17:15:38+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_bvh_test.cpp",
       "cmake_line": 839,
+      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
+      "last_date": "2026-11-09T17:15:38+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_world_grid_test.cpp",
+      "cmake_line": 840,
+      "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
+      "last_date": "2026-11-14T20:26:52+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_outline_test.cpp",
+      "cmake_line": 841,
+      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
+      "last_date": "2026-11-09T17:15:38+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_pathstyle_test.cpp",
+      "cmake_line": 842,
+      "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
+      "last_date": "2026-11-11T14:22:01+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_stroke_test.cpp",
+      "cmake_line": 843,
+      "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
+      "last_date": "2026-11-09T17:15:38+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l3_sky_test.cpp",
+      "cmake_line": 845,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
       "path": "tests/magicblocks_l3_model_catalog_test.cpp",
-      "cmake_line": 841,
+      "cmake_line": 847,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
       "path": "tests/magicblocks_l3_ibl_test.cpp",
-      "cmake_line": 843,
+      "cmake_line": 849,
       "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
       "last_date": "2026-11-14T20:26:52+08:00"
     },
     {
       "path": "tests/magicblocks_l3_material_presets_test.cpp",
-      "cmake_line": 845,
+      "cmake_line": 851,
       "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
       "last_date": "2026-11-14T20:26:52+08:00"
     },
     {
       "path": "tests/magicblocks_l4_sketch_canvas_test.cpp",
-      "cmake_line": 846,
+      "cmake_line": 852,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
       "path": "tests/magicblocks_l4_stack_test.cpp",
-      "cmake_line": 847,
+      "cmake_line": 853,
       "last_commit": "e13dc5cc98e7ee84775b5ce967ea59369bb22f53",
       "last_date": "2026-11-10T11:40:02+08:00"
     },
     {
       "path": "tests/magicblocks_l4_stack_session_test.cpp",
-      "cmake_line": 848,
+      "cmake_line": 854,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
       "path": "tests/magicblocks_l4_stack_golden_test.cpp",
-      "cmake_line": 849,
+      "cmake_line": 855,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
       "path": "tests/magicblocks_l4_stack_lock_camera_test.cpp",
-      "cmake_line": 850,
+      "cmake_line": 856,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
       "path": "tests/magicblocks_l4_stack_command_test.cpp",
-      "cmake_line": 851,
+      "cmake_line": 857,
       "last_commit": "e13dc5cc98e7ee84775b5ce967ea59369bb22f53",
       "last_date": "2026-11-10T11:40:02+08:00"
     },
     {
       "path": "tests/magicblocks_l4_blocks_test.cpp",
-      "cmake_line": 853,
-      "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
-      "last_date": "2026-11-14T20:26:52+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l4_blocks_placement_test.cpp",
-      "cmake_line": 855,
-      "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
-      "last_date": "2026-11-14T20:26:52+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l4_blocks_render_test.cpp",
-      "cmake_line": 857,
-      "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
-      "last_date": "2026-11-14T20:26:52+08:00"
-    },
-    {
-      "path": "tests/magicblocks_l4_blocks_session_test.cpp",
       "cmake_line": 859,
       "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
       "last_date": "2026-11-14T20:26:52+08:00"
     },
     {
+      "path": "tests/magicblocks_l4_blocks_placement_test.cpp",
+      "cmake_line": 861,
+      "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
+      "last_date": "2026-11-14T20:26:52+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l4_blocks_render_test.cpp",
+      "cmake_line": 863,
+      "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
+      "last_date": "2026-11-14T20:26:52+08:00"
+    },
+    {
+      "path": "tests/magicblocks_l4_blocks_session_test.cpp",
+      "cmake_line": 865,
+      "last_commit": "81ff8847fd0778083b8c7bf5953eef31de98cf78",
+      "last_date": "2026-11-14T20:26:52+08:00"
+    },
+    {
       "path": "tests/magicblocks_msaa_test.cpp",
-      "cmake_line": 860,
+      "cmake_line": 866,
       "last_commit": "b98a02f42aecb16b35b370e7e41c224a11c8c2f8",
       "last_date": "2026-11-09T17:15:38+08:00"
     },
     {
       "path": "tests/magicblocks_msaa_pixel_test.cpp",
-      "cmake_line": 863,
+      "cmake_line": 869,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
       "path": "src/backend/vulkan/msaa_render_pass_test.cpp",
-      "cmake_line": 867,
+      "cmake_line": 873,
       "last_commit": "2d9bbf1fb708d98cfbb21c348458071b47c7cb94",
       "last_date": "2026-11-11T14:22:01+08:00"
     },
     {
       "path": "tests/magicblocks_android_scene_renderer_test.cpp",
-      "cmake_line": 871,
+      "cmake_line": 877,
       "last_commit": "fa15b9ca71f91e01022019b8ed1319ee62134229",
       "last_date": "2026-11-12T14:20:57+08:00"
+    },
+    {
+      "path": "tests/magicblocks_android_scene_offscreen_test.cpp",
+      "cmake_line": 891,
+      "last_commit": null,
+      "last_date": null
     }
   ]
 }

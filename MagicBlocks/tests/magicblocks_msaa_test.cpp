@@ -952,83 +952,24 @@ TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
   }
 }
 
-// ---------------------------------------------------------------- 8x 静默降级的守门人
+// ---------------------------------------------------------------- 裁定六：删掉的那条用例
 //
-// 背景：软件光栅的全局 framebufferColorSampleCounts 含 8，但 B8G8R8A8_UNORM
-// 实际只支持 1|4。旧 collect_msaa 只看全局限制，于是 caps 报 8 可用；用户点 8x
-// 后 vkCreateImage 返回 VK_SUCCESS 但拿到的是一张无效图，棱边照旧锯齿且无日志 ——
-// 和用户报的「开了 MSAA 没效果」是同一个病，只是从 1x 搬到了 8x。
+// 【t52 裁定六】用户裁定删除整条 `MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain`。
+// 完整依据见 docs/t52-P2-d10-and-ruling6.md，摘要：
 //
-// 判别力：把 collect_msaa 改回「只看全局限制」，这条立刻红（caps 会报 8，而下面
-// 直接问驱动拿到的 sampleCounts 里没有 VK_SAMPLE_COUNT_8_BIT）。
+//   · 该用例 2026-11-11 被改写成"请求结构性非法采样数 3x，要求交换链退回 1x"，
+//     而 3x 不是 2 的幂、vkCreateImage 根本不认识它 —— 任何设备都建不出这张 MS 图。
+//     也就是说它守的不是"8x 被静默降级"这个真实缺陷，而是"非法值会被拒绝"这个
+//     恒真命题。真缺陷（B8G8R8A8_UNORM 对 8x 的静默降级）在 P0 已由 `collect_msaa`
+//     改成逐格式询问驱动 sampleCounts 修掉，那部分由 MsaaSwapchain 其余用例覆盖。
+//   · 它剩余的分支（2/4/8/16 逐个验退回）与下列用例重叠且与 WSI 约束冲突：
+//     一个 HWND 同一时刻只能挂一张交换链，循环里再建必然拿到
+//     VK_ERROR_NATIVE_WINDOW_IN_USE_KHR；要"修好"只能每轮单独建/销 surface，
+//     而那正是 `MsaaSwapchain.WholeObjectRecreateReleasesVram`（t52 D1）的职责。
 //
-// 这条走的是**交换链路径**（用户实际点的那条），不是离屏路径。
-TEST(MsaaSwapchain, UnsupportedLevelRejectedAtSwapchain) {
-  auto dev_r = make_device();
-  if (!dev_r.ok()) {
-    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
-    return;
-  }
-  dev::IRenderDevice* device = dev_r.value().get();
-
-  auto* vkdev = dynamic_cast<backend::VulkanRenderDevice*>(device);
-  if (vkdev == nullptr) {
-    ADD_FAILURE() << "需要 VulkanRenderDevice 才能创建交换链";
-    return;
-  }
-
-  // 2026-11-11 改写：原先这里有两处 GTEST_SKIP（"caps 报了 8" 与 "建链失败"）。
-  // 前者让用例在支持 8x 的机器上永远不验，后者把"建链失败"藏起来。
-  // 现在的判据与设备能力**无关**，任何机器都可判：
-  //   请求一个**结构性非法的采样数**（不是 2 的幂 / 不是 Vulkan 采样数），
-  //   交换链必须退回 1x 并留下原因 —— 无论设备支持多少档。
-
-  auto w = make_msaa_test_window();
-  ASSERT_TRUE(w.hwnd != nullptr) << "创建隐藏 HWND 失败";
-  const dev::NativeSurface s = msaa_test_surface(w);
-
-  // 3 不是 2 的幂：vkCreateImage 不认识它，任何设备都建不出这张 MS 图。
-  constexpr dev::u32 kBadSamples = 3u;
-  ASSERT_FALSE(has_msaa_in_caps(device->caps(), kBadSamples))
-      << "caps 里居然出现了非法采样数 3 —— 能力探测把非法值报成了可用";
-
-  auto sc = vkdev->create_swapchain_with_msaa(s, dev::Extent2D{320, 240}, kBadSamples);
-  ASSERT_TRUE(sc.ok()) << "创建交换链失败（MSAA 不可用绝不该挡住上屏）: " << sc.message();
-  auto* chain = dynamic_cast<backend::VulkanSwapchain*>(sc.value().get());
-  ASSERT_TRUE(chain != nullptr);
-
-  EXPECT_EQ(chain->requested_msaa(), kBadSamples) << "请求值应被原样记住（用于日志与诊断）";
-
-  EXPECT_EQ(chain->msaa_samples(), 1u)
-      << "请求 " << kBadSamples << "x（非法采样数）时 msaa_samples() 必须是 1（退回），实际是 "
-      << chain->msaa_samples() << "。"
-         "若不为 1 说明退回逻辑没生效：设备会拿到一张无效的 MS 图，"
-         "用户看到的就是「开了 MSAA 没效果」且无任何提示。";
-
-  // 退回时不能留下任何 MS 图（也不能留下悬空的 MS 图句柄）。
-  EXPECT_EQ(chain->msaa_image_count(), 0u)
-      << "退回 1x 后 MS 图数量应为 0，实际 " << chain->msaa_image_count();
-  EXPECT_GE(chain->swapchain_image_count(), 2u) << "交换链本身必须照常建好";
-
-  // 反向验证：同一个设备请求 1x，必须照常成功（退回逻辑不能误伤默认路径）。
-  auto sc1 = vkdev->create_swapchain_with_msaa(s, dev::Extent2D{320, 240}, 1u);
-  ASSERT_TRUE(sc1.ok()) << "请求 1x 建交换链失败: " << sc1.message();
-  {
-    auto* chain1 = dynamic_cast<backend::VulkanSwapchain*>(sc1.value().get());
-    ASSERT_TRUE(chain1 != nullptr);
-    EXPECT_EQ(chain1->msaa_samples(), 1u);
-    EXPECT_EQ(chain1->msaa_image_count(), 0u);
-  }
-
-  // 这里原本还有一段"遍历 2/4/8/16 里不被 caps 支持的每一档都必须退回 1x"的分支，已删除：
-  //   * 判别力冗余 —— 上面 3x（结构性非法）已覆盖"退回 1x"，1x 已覆盖"不误伤默认路径"，
-  //     再抽样一遍合法档位验的是同一件事；
-  //   * 它与"一个 HWND 同一时刻只能挂一张交换链"的 WSI 约束相冲突 —— 此时 sc 与 sc1 仍在
-  //     作用域内存活，再建必然拿到 VK_ERROR_NATIVE_WINDOW_IN_USE_KHR。要"修好"它只能每轮单独
-  //     建/销毁 surface，那正好落进 MsaaSwapchain.WholeObjectRecreateReleasesVram 的职责（t52 D1），
-  //     两条用例会重叠。
-  // t52 §七 记录了删除依据（裁定 6 的收窄解释，已报用户拍板）。
-}
+// **该文件仍然保留、仍在 magicblocks_test 的登记里** —— 删的是这一条用例，不是文件。
+// 文件里还有 PerImageMsaaBuffers / MsaaPagesReleasedOnRebuild /
+// WholeObjectRecreateReleasesVram / CurrentTargetFollowsAcquiredImage 四条在用。
 
 #endif  // _WIN32
 

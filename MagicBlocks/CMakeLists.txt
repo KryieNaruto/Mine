@@ -874,7 +874,21 @@ add_executable(magicblocks_test
   # 2026-11-12：Android 场景渲染器的两条顶点布局契约。
   # “36 字节步长读 48 字节模型数据 → 三角面片全炸”编译期看不出来、运行期
   # 也不报错，只能靠断言钉住（详见测试文件头注释）。
-  tests/magicblocks_android_scene_renderer_test.cpp)
+  tests/magicblocks_android_scene_renderer_test.cpp
+  # t52-D9「立方体渲染成一整块黄褐色实心方块」的数值取证（PbrFlatBlockD9.*）。
+  #
+  # 为什么需要单独一份：D9 的成因链跨了四处**互不相干**的数据 ——
+  # 相机初值（Kotlin 四元数 → camera_view_proj）、中性 IBL 辐照度表、
+  # 场景方向光、立方体顶点色。任何一处单独看都"正常"，只有把它们放在
+  # 同一张桌子上量，"只有一个面 / 六个面同色"才暴露出来。
+  #
+  # 这份用例**不渲离屏 PNG**：试过，并且验证了边界 —— SceneRenderer 的离屏
+  # 路径复用上屏录制/提交，而提交侧要求目标带 present 布局，普通 RGBA8 离屏图
+  # 混进那条通道会直接 0xC0000005。要出离屏图得给后端加一条
+  # from_swapchain=false 的独立提交通道，属渲染架构改动，不在 D9 范围。
+  # 所以这里量的是与目标无关的那部分（取景/IBL/光照/顶点色/顶点流契约）。
+  # 详见 docs/t52-P2-d9-flat-block.md。
+  tests/magicblocks_android_scene_offscreen_test.cpp)
 target_link_libraries(magicblocks_test PRIVATE magicblocks magicblocks_android_scene GTest::gtest GTest::gtest_main)
 target_include_directories(magicblocks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_BINARY_DIR})
 if(WIN32)
@@ -948,6 +962,17 @@ add_test(NAME magicblocks_gate_uig2_single_submit
   COMMAND ${MB_PY} ${MINE_ROOT}/tools/check_ui_single_submit.py --root ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME magicblocks_gate_ui_scripts_selftest
   COMMAND ${MB_PY} -m unittest discover -s ${MINE_ROOT}/tools/tests -p "test_ui_check_scripts.py")
+
+# --- t52-D7:拖动必须实时进引擎 ---
+# 报告 §六 D7 的原文是「拖动的时候没有实时变化」。根因是 MainActivity.kt 里
+#   onMaterialParamChange(...) { if (!commit) return; surfaceView.applyMaterialParam(...) }
+# 一句话：拖动中（commit=false）直接 return，整段拖动对引擎不可见，只有松手那一帧
+# 画面才变。这类缺陷 gtest 抓不到（在 Kotlin 侧），而工程里既没有 Kotlin 单测
+# 脚手架也没有 UI 自动化，所以把它固化成一道**静态形状**门控：
+# 凡是形参里带 `commit` 的函数，引擎调用必须无条件发生。
+# 判别力已在提交前实测：把 `if (!commit) return` 加回去，本门控立刻 exit 1。
+add_test(NAME magicblocks_gate_d7_drag_realtime
+  COMMAND ${MB_PY} ${MINE_ROOT}/tools/check_ui_drag_realtime.py --root ${CMAKE_CURRENT_SOURCE_DIR})
 
 # --- VUID 假绿门禁(用户 2026-11-14 裁定) ---
 # 规则:任何一次测试运行的 stderr 里 `[vk-ERROR]` 必须为 0 次,否则整体判失败。
