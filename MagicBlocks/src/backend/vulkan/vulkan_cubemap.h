@@ -18,9 +18,19 @@
 //
 // 内存账(1024² RGBA8):6 × 4 MiB = 24 MiB = 一张图像页。
 //
-// 上传:upload_face 把面数据 memcpy 进该页映射的第 i 层区间;flush() 用一次
-// vkCmdCopyBufferToImage(每个已上传面一个区域)+ 一次整图布局转换
-// (UNDEFINED/READ_ONLY → TRANSFER_DST → SHADER_READ_ONLY)。
+// 内存类型(t44 修正):图像页是 **DEVICE_LOCAL**,不是 HostVisible。
+//   原先写 `req.device_local = false`(理由"纹理一律 HostVisible")在 NVIDIA 上
+//   永远分配不出来:6 层 RGBA8 图的 memoryTypeBits=0x3 只接受 type0(flags=0x0)
+//   与 type1(flags=0x1),而 HOST_VISIBLE 分支要求 HOST_VISIBLE|HOST_COHERENT,
+//   两者交集为空 → VMA 的 FindMemoryTypeIndex 候选集为空 → VK_ERROR_FEATURE_NOT_PRESENT。
+//   VulkanTexture 之所以躲过这条死路,是因为它走桶内子分配、桶页用
+//   memoryTypeBits=0xFFFFFFFF,从不拿图像自己的 bits 去约束 VMA。
+//
+// 上传:upload_face 把单面像素写进 **Staging 桶**的一块 CPU 可写缓冲;
+//   flush() 为每个待上传面建一张临时 VkBuffer 绑到该块,用一次
+//   vkCmdCopyBufferToImage(每面一个区域)+ 一次整图布局转换
+//   (UNDEFINED/READ_ONLY → TRANSFER_DST → SHADER_READ_ONLY)把像素搬进图像,
+//   随后立刻销毁临时缓冲并退回暂存块。
 //
 // 没有 readback / mip / samples / 其它用途:这些在公共接口里根本不存在,
 // 所以这里也不需要任何"不支持"分支(能力边界是结构性的)。
@@ -106,6 +116,14 @@ class VulkanCubeMap final : public ICubeMap {
 
   bool face_dirty_[resources::kCubeFaceCount] = {false, false, false, false, false, false};
   std::vector<PendingFace> pending_;
+  // 设备态暂存:**单块**可复用 Scratch(Staging 桶,CPU 可写)。
+  // 图像页是 DEVICE_LOCAL、CPU 不可写,像素先落到这里再由 flush() 拷进图像。
+  // 只保留一块 —— 暂存占用恒为"一面",与立方体总面数无关(1024² 时一面 4 MiB,
+  // 六面各一块会让 8 MiB 的 Host 页装不下,逼调用方预留 4 张 Staging 页)。
+  ResourceId scratch_{};
+  std::uint8_t* scratch_mapped_ = nullptr;
+  CubeFace scratch_face_ = CubeFace::PositiveX;
+  bool scratch_dirty_ = false;
   // flush 是否成功跑过至少一次(决定后续 flush 的 oldLayout)。
   bool flushed_once_ = false;
   std::string flush_error_;

@@ -6,9 +6,10 @@
 // 三条必须守住的纪律:
 //   1. 不裸分配:内存一律经 L1 分页分配器的图像页 API(G4 / C7),
 //      本文件没有 vkAllocateMemory / vmaAllocateMemory。
+//      六面像素的 CPU 侧暂存走 Staging 桶(同样经分配器,R5)。
 //   2. 一次 flush 转整图:拷贝只针对已上传面,但布局转换覆盖六层
 //      (描述符写入固定 SHADER_READ_ONLY_OPTIMAL)。
-//   3. 失败即报错:描述非法 / 无映射 / 建图失败 / 绑定失败一律带原因返回,
+//   3. 失败即报错:描述非法 / 建图失败 / 绑定失败 / 暂存失败一律带原因返回,
 //      绝不退化成"画个纯色"或者"少一面也照用"。
 #include "backend/vulkan/vulkan_cubemap.h"
 
@@ -58,11 +59,16 @@ VulkanCubeMap::~VulkanCubeMap() {
   }
   vk_view_ = VK_NULL_HANDLE;
   vk_image_ = VK_NULL_HANDLE;
+  // 暂存块先退回(它在 Staging 桶里,属于分配器,与图像页无关)。
+  if (scratch_.valid()) (void)allocator_->free(scratch_);
+  scratch_ = ResourceId{};
+  scratch_mapped_ = nullptr;
+  scratch_dirty_ = false;
+  pending_.clear();
   // 图像页必须在 VkImage 销毁之后退回。这里每次都重新取分配器,不缓存裸指针 ——
   // VulkanPagingAllocator 的生命周期由设备掌握,缓存指针会把"析构顺序"变成隐性前提。
   if (image_page_ != ResourceId::kInvalidPage) {
     if (auto* paging = dynamic_cast<VulkanPagingAllocator*>(allocator_)) {
-      paging->unmap_image_page(image_page_);  // 与 create_image_object 的 map 成对
       (void)paging->release_image_page(image_page_);
     }
   }
@@ -168,10 +174,28 @@ Status VulkanCubeMap::create_image_object() {
   req.size = static_cast<u64>(mem.size);
   req.alignment = static_cast<u64>(mem.alignment);
   req.memory_type_bits = static_cast<u32>(mem.memoryTypeBits);
-  // 上传需要在 CPU 侧写像素,所以页必须是 HOST_VISIBLE|HOST_COHERENT ——
-  // 与 MemoryKind::Texture 桶的落点一致(裁定 2:纹理一律 HostVisible)。
-  // 这是"CPU 写、GPU 采样"的标准做法,不需要再额外要一块 DEVICE_LOCAL 做中转。
-  req.device_local = false;
+  // 立方体贴图的内存页必须是 DEVICE_LOCAL(裁定 2 的例外,理由见 t44 报告)。
+  //
+  // 以前这里是 `device_local = false`,注释写"与 MemoryKind::Texture 桶的落点一致
+  // (纹理一律 HostVisible)"。那条注释是错的,而且下面两个理由都足以推翻它:
+  //
+  //  1. **VMA 根本挑不出 HOST_VISIBLE 的落点。** 6 层 RGBA8 图在 NVIDIA 上的
+  //     VkMemoryRequirements::memoryTypeBits = 0x3,即只允许 type0(flags=0x0)与
+  //     type1(flags=0x1)。而 HOST_VISIBLE 分支要求 HOST_VISIBLE|HOST_COHERENT,
+  //     在 type0..4 里没有任何一个类型同时满足"在 bits 内"与"含 0x6",
+  //     于是 FindMemoryTypeIndex 的候选集为空 → vmaAllocateMemory 直接返回
+  //     VK_ERROR_FEATURE_NOT_PRESENT。这不是"分配失败",是"这个请求永远不可能成立"。
+  //  2. **纹理其实也不是"一律 HostVisible"。** VulkanTexture 走的是
+  //     allocate(MemoryKind::Texture) 的桶内子分配,桶页的
+  //     req.memoryTypeBits 恒为 0xFFFFFFFF(见 alloc_page_storage 的注释),
+  //     它**不**拿图像的 memoryTypeBits 去约束 VMA —— 所以 2D 纹理命中不了这条死路。
+  //     立方体贴图走 allocate_image_page 时把图像的 bits 传下去,才把它暴露出来。
+  //     (这也正是 t42 探针里"dl=1"那行来自 vulkan_target.cpp:82 的离屏附件、
+  //      而不是立方体贴图的原因:每个调用点传的 bits 与 dl 都不同。)
+  //
+  // 代价:DEVICE_LOCAL 页不能 CPU 映射,所以 upload_face 不再 memcpy 进映射,
+  // 而是写进 Staging 桶(CPU 可写、HOST_VISIBLE),由 flush() 拷进图像。
+  req.device_local = true;
   auto page = paging->allocate_image_page(req);
   if (!page.ok()) {
     vkDestroyImage(ctx_.device, vk_image_, nullptr);
@@ -193,17 +217,10 @@ Status VulkanCubeMap::create_image_object() {
   }
   // 图像页登记进后端页注册表(flush 时按 page_id 取 VkDeviceMemory 建临时读源缓冲)。
   sync_page_memory(allocator_, image_page_);
-  // 显式映射:HOST_VISIBLE 图像页默认不预映射(VMA 只在 MAPPED 标志下才映射),
-  // 而立方体贴图必须从 CPU 侧灌六面像素 —— 见 VulkanPagingAllocator::map_image_page。
-  mapped_ = static_cast<std::uint8_t*>(paging->map_image_page(image_page_));
-  if (mapped_ == nullptr) {
-    (void)paging->release_image_page(image_page_);
-    image_page_ = ResourceId::kInvalidPage;
-    vkDestroyImage(ctx_.device, vk_image_, nullptr);
-    vk_image_ = VK_NULL_HANDLE;
-    id_ = ResourceId{};
-    return Status::InitFailed("VulkanCubeMap: 图像页拿不到 CPU 映射(无法上传像素)");
-  }
+  // 注意:**不要**再 map_image_page。DEVICE_LOCAL 页按定义没有 CPU 可见映射,
+  // map_image_page 对非 HostVisible 页恒返回 nullptr。六面像素改走 Staging 桶
+  // (见 stage_face / upload_face),由 flush() 用 vkCmdCopyBufferToImage 拷进图像。
+  mapped_ = nullptr;
 
   VkImageViewCreateInfo vci{};
   vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -217,7 +234,6 @@ Status VulkanCubeMap::create_image_object() {
   vci.subresourceRange.layerCount = resources::kCubeFaceCount;
   const VkResult view_r = vkCreateImageView(ctx_.device, &vci, nullptr, &vk_view_);
   if (view_r != VK_SUCCESS) {
-    paging->unmap_image_page(image_page_);
     (void)paging->release_image_page(image_page_);
     image_page_ = ResourceId::kInvalidPage;
     vkDestroyImage(ctx_.device, vk_image_, nullptr);
@@ -244,14 +260,61 @@ Status VulkanCubeMap::upload_face(CubeFace face, const void* data, u64 size_byte
                            std::to_string(face_bytes_) + " 字节,得到 " +
                            std::to_string(size_bytes) + " 字节");
   }
-  if (mapped_ == nullptr) {
-    return Status::InitFailed("VulkanCubeMap::upload_face: 图像页没有常驻映射(CPU 侧无法上传)");
-  }
   const u32 layer = static_cast<u32>(face);
-  std::memcpy(mapped_ + static_cast<std::size_t>(layer) * face_bytes_, data,
-              static_cast<std::size_t>(face_bytes_));
+
+  if (!has_ctx_ || ctx_.device == VK_NULL_HANDLE) {
+    // 软件态:直接写自己持有的映射存储。
+    if (mapped_ == nullptr) {
+      return Status::InitFailed("VulkanCubeMap::upload_face: 软件态存储未建立");
+    }
+    std::memcpy(mapped_ + static_cast<std::size_t>(layer) * face_bytes_, data,
+                static_cast<std::size_t>(face_bytes_));
+    face_dirty_[layer] = true;
+    for (const PendingFace& p : pending_) {
+      if (p.face == face) return Status::Ok_();
+    }
+    pending_.push_back(PendingFace{face});
+    return Status::Ok_();
+  }
+
+  // 设备态:图像页是 DEVICE_LOCAL,CPU 写不进去 —— 先落到 Staging 桶的 CPU 可写
+  // 缓冲,由 flush() 的 vkCmdCopyBufferToImage 搬进图像(R5:CPU 可见缓冲一律走
+  // 分页分配器,不裸分配)。
+  //
+  // **一块缓冲反复用,不按面数累积。** 六面各要一块 face_bytes_ 的话,1024² 立方体
+  // (每面 4 MiB)就要 24 MiB 暂存,而 Host 页只有 8 MiB —— 调用方得为"上传一张
+  // 天空盒"预留 4 张 Staging 页。这里只保留**一块** scratch:新面进来时把待提交
+  // 的面先刷进图像(一次同步拷贝),于是任一时刻暂存占用恒为 ≤ 2 面,与面数无关。
+  //
+  // 代价是一次 upload_face 可能触发一次 flush(从而一次 fence 等待)。天空盒是
+  // 一次性上传的冷路径,这个代价换的是"暂存占用可预测"。
+  if (scratch_.valid() && scratch_face_ != face) {
+    const Status s = flush();
+    if (!s.ok()) {
+      return Status(s.code, std::string("VulkanCubeMap::upload_face: 刷出旧面失败: ") + s.message);
+    }
+  }
+  if (!scratch_.valid()) {
+    Result<resources::AllocResult> r =
+        allocator_->allocate(MemoryKind::Staging, face_bytes_, 4);
+    if (!r.ok()) {
+      return Status(r.status().code,
+                    std::string("VulkanCubeMap::upload_face: 暂存缓冲分配失败: ") +
+                        r.status().message);
+    }
+    if (r.value().mapped == nullptr) {
+      (void)allocator_->free(r.value().id);
+      return Status::InitFailed(
+          "VulkanCubeMap::upload_face: Staging 块没有常驻映射(HOST_VISIBLE 契约被破坏)");
+    }
+    scratch_ = r.value().id;
+    scratch_mapped_ = static_cast<std::uint8_t*>(r.value().mapped);
+  }
+  std::memcpy(scratch_mapped_, data, static_cast<std::size_t>(face_bytes_));
+  scratch_face_ = face;
+  scratch_dirty_ = true;
   face_dirty_[layer] = true;
-  // 同一面重复上传只保留一条待提交记录(最后一次写入生效)。
+
   for (const PendingFace& p : pending_) {
     if (p.face == face) return Status::Ok_();
   }
@@ -280,7 +343,11 @@ Status VulkanCubeMap::flush() {
   const u32 w = desc_.extent.width;
   const u32 h = desc_.extent.height;
   const bool old_is_read_only = flushed_once_;
-  std::vector<PendingFace> batch = pending_;
+  // 这一批要提交的面。scratch_ 里只躺着最后写进去的那一面,其余面在 upload_face
+  // 里已经被顺带刷上去了,所以实际待拷的可能只有 0 或 1 个区域。
+  const bool have_scratch = scratch_dirty_ && scratch_.valid();
+  const u32 scratch_layer = static_cast<u32>(scratch_face_);
+  const resources::ResourceId scratch_id = scratch_;
   // 临时 VkBuffer 必须活到提交执行完成,所以从 lambda 带出来、fence 等到后再销毁。
   VkBuffer src_buffer = VK_NULL_HANDLE;
 
@@ -309,47 +376,45 @@ Status VulkanCubeMap::flush() {
                                           : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
-    // 2) 上传源 = 立方体自己的图像页(CPU 已写好)。
+    // 2) 上传源 = scratch_(那块唯一的 CPU 可写 Staging 块,CPU 已写好,见 upload_face)。
     //    与 VulkanTexture::submit_pending 同法:临时建一张覆盖整页的 VkBuffer 并按
-    //    页绑定的 offset 绑定。这是 VkBuffer 对象,不是显存分配 ——
+    //    块在页内的 offset 绑定。这是 VkBuffer 对象,不是显存分配 ——
     //    不改变稳态帧的 VMA 计数。
-    resources::PageDesc pd{};
-    if (!allocator_->page_desc(image_page_, &pd)) {
-      return Status::Invalid("VulkanCubeMap::flush: 图像页不存在");
-    }
-    PageBinding pb{};
-    if (!page_binding(image_page_, &pb) || pb.memory == VK_NULL_HANDLE) {
-      return Status::Invalid("VulkanCubeMap::flush: 图像页未登记 VkDeviceMemory");
-    }
-    VkBufferCreateInfo bci{};
-    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = pd.page_size;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VkResult vr = vkCreateBuffer(ctx_.device, &bci, nullptr, &src_buffer);
-    if (vr != VK_SUCCESS) return Status::OOM(fmt_err("vkCreateBuffer(立方体贴图读源)", vr));
-    vr = vkBindBufferMemory(ctx_.device, src_buffer, pb.memory, pb.offset);
-    if (vr != VK_SUCCESS) {
-      return Status::InitFailed(fmt_err("vkBindBufferMemory(立方体贴图读源)", vr));
-    }
+    if (have_scratch) {
+      resources::PageDesc pd{};
+      if (!allocator_->page_desc(scratch_id.page_id, &pd)) {
+        return Status::Invalid("VulkanCubeMap::flush: 暂存块所在页不存在");
+      }
+      PageBinding pb{};
+      if (!page_binding(scratch_id.page_id, &pb) || pb.memory == VK_NULL_HANDLE) {
+        return Status::Invalid("VulkanCubeMap::flush: 暂存页未登记 VkDeviceMemory");
+      }
+      VkBufferCreateInfo bci{};
+      bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+      bci.size = pd.page_size;
+      bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+      bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+      VkResult vr = vkCreateBuffer(ctx_.device, &bci, nullptr, &src_buffer);
+      if (vr != VK_SUCCESS) return Status::OOM(fmt_err("vkCreateBuffer(立方体贴图读源)", vr));
+      vr = vkBindBufferMemory(ctx_.device, src_buffer, pb.memory,
+                              pb.offset + static_cast<VkDeviceSize>(scratch_id.offset));
+      if (vr != VK_SUCCESS) {
+        return Status::InitFailed(fmt_err("vkBindBufferMemory(立方体贴图读源)", vr));
+      }
 
-    std::vector<VkBufferImageCopy> regions;
-    regions.reserve(batch.size());
-    for (const PendingFace& p : batch) {
       VkBufferImageCopy region{};
-      region.bufferOffset = static_cast<VkDeviceSize>(static_cast<u32>(p.face)) * face_bytes_;
+      region.bufferOffset = 0;  // 缓冲起点已经是这一面的第一字节
       region.bufferRowLength = 0;
       region.bufferImageHeight = 0;
       region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
       region.imageSubresource.mipLevel = 0;
-      region.imageSubresource.baseArrayLayer = static_cast<u32>(p.face);
+      region.imageSubresource.baseArrayLayer = scratch_layer;
       region.imageSubresource.layerCount = 1;
       region.imageOffset = {0, 0, 0};
       region.imageExtent = {w, h, 1};
-      regions.push_back(region);
+      vkCmdCopyBufferToImage(cmd, src_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                             &region);
     }
-    vkCmdCopyBufferToImage(cmd, src_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           static_cast<u32>(regions.size()), regions.data());
 
     // 3) 全部六层 -> SHADER_READ_ONLY(描述符写入固定用这个布局)。
     VkImageMemoryBarrier to_read{};
@@ -370,7 +435,10 @@ Status VulkanCubeMap::flush() {
   });
 
   // submit_once_sync 已 fence 等待(或根本没提交),临时缓冲可以安全销毁。
+  // scratch_ 本身**保留**给下一批复用(只在析构时退回),这样六面依次上传
+  // 只占一块 Staging 块。
   if (src_buffer != VK_NULL_HANDLE) vkDestroyBuffer(ctx_.device, src_buffer, nullptr);
+  scratch_dirty_ = false;
 
   if (s.ok()) {
     flush_error_.clear();
@@ -378,8 +446,6 @@ Status VulkanCubeMap::flush() {
   } else {
     flush_error_ = s.message;
   }
-  // 失败也不重试(与 VulkanTexture::submit_pending 同口径);面数据仍在映射里,
-  // 调用方可以修好原因后再次 flush。
   pending_.clear();
   return s;
 }
