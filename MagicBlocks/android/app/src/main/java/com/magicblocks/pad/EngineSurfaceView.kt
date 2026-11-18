@@ -249,56 +249,155 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     override fun surfaceCreated(holder: SurfaceHolder) {
         Log.i(MbRenderer.TAG, "surfaceCreated")
         ensureEngine()
-        attach(holder)
+        surfaceWidth = 0
+        surfaceHeight = 0
+        rebuildSurface(holder, "surfaceCreated")
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         Log.i(MbRenderer.TAG, "surfaceChanged ${width}x$height")
-        // 首次 surfaceCreated 之后系统**总是**紧跟一次 surfaceChanged（同样的尺寸）。
-        // 那时交换链刚建好、渲染线程刚起，再走一遍 detach/attach 纯属白折腾 ——
-        // 而且正是这个窗口最容易撞上"旧线程还在 present、新线程已经起来"的竞态。
-        // 尺寸没变就直接返回。
-        if (width == surfaceWidth && height == surfaceHeight && renderThread != null) {
-            Log.i(MbRenderer.TAG, "surfaceChanged：尺寸未变，跳过重建")
-            return
-        }
+        // 【t52 P0'/D1+D13】这里原来有一个"尺寸未变就跳过"的分支：
+        //
+        //     if (width == surfaceWidth && height == surfaceHeight && renderThread != null) {
+        //         Log.i(..., "surfaceChanged：尺寸未变，跳过重建"); return
+        //     }
+        //
+        // 看起来是优化（首次 surfaceCreated 之后系统总会再跟一次同尺寸 surfaceChanged），
+        // 实际是 D1 的直接成因：**它只挡住了"尺寸未变"的那一种情况**，
+        // 尺寸一变就走到下面去重建，而下面又有一条"线程没停干净就 return"的死路——
+        // 两条路加起来的效果是：新 surface 上建了新交换链，旧的那条既没 detach、
+        // 也没人再管它。真机日志（2026-11-18，vc=1）是：
+        //     surfaceCreated  → [swapchain] 2160x1440 images=4  深度图 4 张
+        //     surfaceChanged  → [swapchain] 2160x1440 images=5  深度图 5 张   ← 中间零 detach
+        // 旧那 4 张颜色图 + 4 张 MS 图 + 4 张深度图全部悬空（GL mtrack 394MB → 4,600MB），
+        // 而它失效的 native_window_ 被 present_current() 拿去 vkQueuePresentKHR 就是 D13。
+        //
+        // 现在没有"跳过"这条路了：任何一次 surfaceChanged 都必须走 rebuildSurface()，
+        // 由它保证"先拆后建"，并且**幂等**——重复调用不会多建一条。
         surfaceWidth = width
         surfaceHeight = height
-        // 尺寸变了要重建交换链。
-        //
-        // 【必须先停渲染线程再 detach】detach 会把 swapchain 置空，而渲染线程
-        // 每一拍都在 render_frame。不停线程就 detach，会有一段窗口期让渲染线程
-        // 拿到空 swapchain —— 表现为 status 里反复出现 "surface=none"、
-        // 以及 acquire 一直超时（BufferQueue 里的图迟迟不 present）。
-        // stopRenderLoop() 会 join，保证 swapchain 换掉的过程中没有人碰它。
-        stopRenderLoop()
-        // 线程没停干净（见 stopRenderThread 的注释）→ **不能** detach：
-        // detach 会销毁交换链，而旧线程还可能在 present 它，那就是 use-after-free。
-        // 宁可这一帧尺寸不对，也不要崩。
-        if (renderThread != null) {
-            Log.e(MbRenderer.TAG, "surfaceChanged：渲染线程未退出，跳过本次 detach/attach")
-            return
-        }
-        session.detachSurface()
-        attach(holder)
+        rebuildSurface(holder, "surfaceChanged")
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         Log.i(MbRenderer.TAG, "surfaceDestroyed")
         stopMotion()
+        // 同一把闸：销毁也走单一入口的"拆"这一半，保证不会有人绕过它。
         stopRenderLoop()
         session.detachSurface()
+        surfaceLeftAttached = false
     }
 
-    private fun attach(holder: SurfaceHolder) {
+    // ================================================================ 交换链重建的唯一入口
+    //
+    // 【t52 P0'/D1+D13】把"重建交换链"收成**一个**函数。
+    //
+    // 收之前是什么样：下面三处各自抄了一遍同款流程
+    //     surfaceChanged / applyMsaa / applyRenderScale
+    // 每份都是 `stopRenderLoop(); if (renderThread != null) return; detach(); attach()`。
+    // 抄三遍本身还不是最要命的，要命的是每份都带一条"线程没停干净就当没发生"的
+    // 早退：**早退发生在 detach 之前，但新一轮的 surface 已经来了**。于是：
+    //   · attach() 照样被下一个人（或本次后续）调用 → 在新 surface 上建新链；
+    //   · 旧链没人 detach → 它的颜色图/MS 图/深度图**永不释放**（D1 的 4.6 GB）；
+    //   · 旧链的 native_window_ 随旧 surface 失效 → present_current() 取它就是
+    //     空指针 SIGSEGV（D13，崩溃点 present_current()+288，fault addr 0xc）。
+    //
+    // 现在的契约只有一句：**要么完整地拆了旧的再建新的，要么什么都不做。**
+    //   · 拆：停渲染线程（join 成功）→ detachSurface()（native 侧 swapchain_.reset()）
+    //   · 建：attach()
+    // 线程停不下来时**不建**——宁可这几帧沿用旧 surface 上的旧链（画面可能是旧的），
+    // 也绝不制造"两条链同时活着"。下一次 surface 事件会再来一次。
+    //
+    // 幂等性：同一个 surface、同一套参数、且当前确实挂着一条链时直接返回。
+    // 这条幂等正是父类必发的 surfaceCreated→surfaceChanged 连发序列所需要的：
+    // 第一次真正建链，第二次识别出"已经挂好了、参数没变"就不再折腾。
+    // 注意判据里**不含 renderThread**——用"是否已 attach"这个事实，而不是线程存不存在。
+    private var surfaceLeftAttached = false
+
+    private fun rebuildSurface(holder: SurfaceHolder, why: String) {
         val w = if (surfaceWidth > 0) surfaceWidth else width
         val h = if (surfaceHeight > 0) surfaceHeight else height
-        if (w <= 0 || h <= 0) return
+        if (w <= 0 || h <= 0) {
+            Log.w(MbRenderer.TAG, "rebuildSurface($why)：尺寸非法 ${w}x$h，跳过")
+            return
+        }
+        // 幂等：已经挂在这个 surface 上、尺寸与采样数都没变 → 不必重建。
+        // 这是唯一允许"什么都不做"的情形，且它与"线程在不在"无关。
+        if (surfaceLeftAttached && w == attachedWidth && h == attachedHeight &&
+            msaaSamples == attachedMsaa && renderScale == attachedScale
+        ) {
+            Log.i(MbRenderer.TAG, "rebuildSurface($why)：参数未变且已 attach，跳过重建")
+            return
+        }
+
+        Log.i(MbRenderer.TAG,
+              "rebuildSurface($why)：${w}x$h msaa=${msaaSamples}x scale=$renderScale")
+
+        // ---- 第一步：拆 ----
+        // stopRenderLoop() 内部会 join。join 不上时它会**保留** renderThread 引用，
+        // 于是这里能看出来"没拆成"。
+        stopMotion()
+        stopRenderLoop()
+        if (renderThread != null) {
+            // 线程还卡在 present 里（等 BufferQueue 的 fence，冷启动+MSAA4 高分辨率
+            // 时真能达到数秒）。此时 detach 就是 use-after-free，建新链就是双链。
+            // **两边都不做**，并记下"这次没搞定"，等下一次 surface 事件。
+            Log.e(MbRenderer.TAG,
+                  "rebuildSurface($why)：渲染线程未退出，本次不拆也不建（避免双交换链/UAF）")
+            return
+        }
+        session.detachSurface()
+        surfaceLeftAttached = false
+
+        // ---- 第二步：建 ----
+        val built = attach(holder)
+        // 以"真的建出来了"为准回填参数快照。建失败时不回填，
+        // 下一次 surface 事件会再试一遍（幂等判据因此不会误判成"已挂好"）。
+        if (built) {
+            attachedWidth = w
+            attachedHeight = h
+            attachedMsaa = msaaSamples
+            attachedScale = renderScale
+            surfaceLeftAttached = true
+        } else {
+            Log.e(MbRenderer.TAG, "rebuildSurface($why)：attach 失败，未建立交换链")
+        }
+    }
+
+    // 最近一次成功 attach 时的参数快照，供 rebuildSurface 的幂等判断使用。
+    // 与 surfaceWidth/surfaceHeight 分开存：后者是"系统告诉我们的尺寸"，
+    // 前者是"当前真的挂着一条链的尺寸"，两者在失败路径上会不一致。
+    private var attachedWidth = 0
+    private var attachedHeight = 0
+    private var attachedMsaa = -1
+    private var attachedScale = -1f
+
+    /**
+     * 在给定 surface 上建交换链并起渲染线程。
+     *
+     * 返回**是否真的建出了交换链**。调用方（[rebuildSurface]）用它决定要不要
+     * 更新"已挂好"的参数快照 —— 建失败时必须不回填，否则下一次 surface 事件
+     * 会被幂等判据误判成"已经挂好了"，于是永远不再重试。
+     */
+    private fun attach(holder: SurfaceHolder): Boolean {
+        val w = if (surfaceWidth > 0) surfaceWidth else width
+        val h = if (surfaceHeight > 0) surfaceHeight else height
+        if (w <= 0 || h <= 0) return false
         // 采样数必须在 attachSurface 之前送进引擎：交换链要按它决定建几张 MS 图。
         session.setMsaa(msaaSamples)
         // 缩放比同理：交换链按 scale × surface 尺寸建图。
         session.setRenderScale(renderScale)
-        session.attachSurface(holder.surface, w, h)
+        // 【t52 P0'/D1+D13】返回值以前是**丢掉**的。
+        //
+        // 丢掉之后，建链失败与建链成功在下游完全无法区分：照样起渲染线程、
+        // 照样回调 onEngineAttached，而 render_frame 每帧拿不到 swapchain、
+        // 反复失败。这对 D1/D13 尤其有害——失败时 rebuildSurface 会把
+        // "已挂好"记成真，于是下一次 surface 事件被幂等判据挡掉，再也不重试。
+        val built = session.attachSurface(holder.surface, w, h)
+        if (!built) {
+            Log.e(MbRenderer.TAG, "attachSurface ${w}x$h 失败: ${session.status()}")
+            return false
+        }
         // 记下**实际生效**的采样数（设备不支持时后端会退回 1x），UI 显示的是这个值。
         msaaEffective = session.msaaSamples()
         Log.i(MbRenderer.TAG, "MSAA 请求 ${msaaSamples}x → 实际 ${msaaEffective}x（支持: ${supportedMsaaLevels()}）")
@@ -316,6 +415,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         // 会让主线程在渲染线程刚起步的瞬间去抢同一把锁，把首帧卡在中间。
         // post 到下一轮消息队列即可：那时首帧已经走了，UI 也照样在首屏看到真值。
         post { onEngineAttached?.invoke() }
+        return true
     }
 
     /**
@@ -1532,6 +1632,12 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         stopMotion()
         stopRenderLoop()
         session.destroy()
+        // 会话已整体销毁，"有没有挂着交换链"这件事不再成立。
+        // 不复位的话，若之后还有一次 surfaceChanged 落到这个已销毁的 session 上，
+        // 幂等判据会以为"已经挂好了"而直接返回，把真正的重建吞掉。
+        surfaceLeftAttached = false
+        attachedMsaa = -1
+        attachedScale = -1f
     }
 
     // ------------------------------------------------------------ MSAA
@@ -1544,18 +1650,12 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
      * 调用方必须拿这个返回值去更新 UI，否则按钮上会显示一个假的 ×8。
      */
     fun applyMsaa(samples: Int): Int {
-        stopMotion()
         msaaSamples = if (samples <= 0) 1 else samples
         val holder = this.holder ?: return msaaEffective
-        // 与 surfaceChanged 同一条理由：detach 前必须先把渲染线程停干净，
-        // 否则它会在这段窗口里对着空 swapchain 出帧。
-        stopRenderLoop()
-        if (renderThread != null) {
-            Log.e(MbRenderer.TAG, "applyMsaa：渲染线程未退出，跳过本次重建")
-            return msaaEffective
-        }
-        session.detachSurface()
-        attach(holder)
+        // 【t52 P0'/D1+D13】这里原来抄了一份"停线程 → 查线程 → detach → attach"，
+        // 带同样的早退死路。现在统一交给 rebuildSurface()：它保证要么完整拆建、
+        // 要么一个字节都不动，绝不留下"旧链没销毁、新链又建了"的中间态。
+        rebuildSurface(holder, "applyMsaa")
         return msaaEffective
     }
 
@@ -1575,16 +1675,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
      * 返回**实际生效**的缩放比（引擎会把越界值夹回区间）。
      */
     fun applyRenderScale(scale: Float): Float {
-        stopMotion()
         renderScale = scale.coerceIn(MIN_RENDER_SCALE, 1f)
         val holder = this.holder ?: return renderScale
-        stopRenderLoop()
-        if (renderThread != null) {
-            Log.e(MbRenderer.TAG, "applyRenderScale：渲染线程未退出，跳过本次重建")
-            return renderScale
-        }
-        session.detachSurface()
-        attach(holder)
+        // 同 applyMsaa：唯一的重建入口，不再自带一份早退分支。
+        rebuildSurface(holder, "applyRenderScale")
         return renderScale
     }
 

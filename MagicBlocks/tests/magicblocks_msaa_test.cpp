@@ -724,6 +724,160 @@ TEST(MsaaSwapchain, WholeObjectRecreateReleasesVram) {
       << " 次 —— 不配平说明有页永久留在 VMA 里";
 }
 
+// ============================================================================
+// t52 P0'/D1 —— 任何时刻只允许有**一条**交换链活着
+// ============================================================================
+//
+// 【为什么上面的 WholeObjectRecreateReleasesVram 抓不到真机的 D1】
+//
+// 它每一轮都在作用域结束时**主动析构**交换链，于是测的是"析构函数里页放得干不干净"。
+// 那条断言一直是绿的 —— P0 就是拿它当"D1 已修"的证据。可真机上照样涨到 4.6 GB。
+//
+// 原因：真机上旧交换链**根本没有被析构**。
+//   EngineSurfaceView.surfaceChanged() 里有一句
+//       if (renderThread != null) { Log.e(...); return }   // 跳过 detachSurface
+//   于是 surfaceCreated 建的第 1 条交换链还被渲染线程用着，surfaceChanged 又建了
+//   第 2 条，两条同时活着；第 1 条的 native_window_ 随 surface 失效之后，
+//   present_current() 拿它去 vkQueuePresentKHR 就是空指针（D13 的 SIGSEGV）。
+//
+// 所以真正要断言的是**并发存活条数**，不是"析构时放得干不干净"。
+// 这条断言与"谁在什么时候建链"解耦：只要某条路建了新的却没销毁旧的，它就红。
+//
+// 判别力（变异验证见本批交付文档 §红绿证据）：
+//   · 把某轮建链后的对象 `release()`（不析构）→ 活页数与存活条数双双超 1，立刻红；
+//   · 把 ~VulkanSwapchain 的 destroy_msaa_images() 注掉 → 页数超基线，立刻红。
+TEST(MsaaSwapchain, OnlyOneSwapchainAliveAtATime) {
+  auto dev_r = make_device();
+  if (!dev_r.ok()) {
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
+    return;
+  }
+  dev::IRenderDevice* device = dev_r.value().get();
+  const dev::u32 msaa = best_msaa_in_caps(device->caps());
+  ASSERT_GT(msaa, 1u) << "设备不支持任何 >1 的采样数，本用例无从验证。按纪律这是 FAIL。";
+
+  auto* vkdev = dynamic_cast<backend::VulkanRenderDevice*>(device);
+  if (vkdev == nullptr) {
+    ADD_FAILURE() << "需要 VulkanRenderDevice 才能创建交换链";
+    return;
+  }
+  const auto* alloc = vkdev->allocator_impl();
+  ASSERT_TRUE(alloc != nullptr);
+
+  auto w = make_msaa_test_window();
+  ASSERT_TRUE(w.hwnd != nullptr) << "创建隐藏 HWND 失败";
+  const dev::NativeSurface s = msaa_test_surface(w);
+
+  // 【别在这里断言"起点必须是 0"】
+  //
+  // 第一版就是这么写的，结果全量跑时假红：存活计数是进程级的，
+  // 同进程里前面的用例（以及设备层自己可能缓存的一条）都会抬高这个数。
+  // 拿绝对值当起点，等于让本用例替别人背锅。
+  // 正确做法见下面 live_at_entry —— 只断言**增量**。
+
+  // 【为什么每轮要换一个新的 HWND】
+  //
+  // 同一个 native window 上同时挂两条交换链是非法的：Vulkan 会直接回
+  // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR。真机上之所以能"建出第二条"，是因为
+  // surfaceChanged 给的是**新 surface**——旧的随 SurfaceView 重建已经失效。
+  // 所以这里每轮新建一个窗口来复刻那个时序：旧窗口失效、新窗口建立。
+  //
+  // 这样断言才有意义：如果实现只建不销毁，存活条数会一路累积；
+  // 而在正确实现里，旧的必须在新一轮开始前被销毁，存活数恒为 1。
+  std::unique_ptr<dev::ISwapchain> current;
+  int max_live = 0;
+  std::uint64_t pages_one_chain = 0;   // 第 0 轮量出来的一条链的页数
+  // 【为什么用相对基线而不是绝对 0】
+  //
+  // 存活计数是**进程级**的。前面的用例（WholeObjectRecreateReleasesVram 等）
+  // 跑完时若有任何一条没析构干净，或者设备层自己缓存了一条，本用例就会在
+  // "起点非 0"上直接红 —— 而那与本用例要证明的事（本轮重建有没有先拆后建）
+  // 毫无关系。全量跑时确实撞上了这一幕。
+  //
+  // 所以基线取"进入本用例的那一刻"，之后只断言**增量**：
+  //   · 建新链之前，存活数必须回到基线（说明旧的被拆了）；
+  //   · 建完之后，存活数必须是基线 + 1（说明只多了一条）。
+  // 这样无论前面留下什么，本用例只对自己负责。
+  const int live_at_entry = backend::VulkanSwapchain::live_swapchain_count();
+  const res::AllocatorStats base = alloc->stats();
+  constexpr int kRounds = 5;
+  for (int k = 0; k < kRounds; ++k) {
+    // 每轮一个独立窗口 = 一次新的 surfaceCreated。
+    auto* hwnd = CreateWindowExW(0, L"MagicBlocksMsaaSwapchainTest", L"mb-msaa-k",
+                                 WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, nullptr, nullptr,
+                                 w.inst, nullptr);
+    ASSERT_TRUE(hwnd != nullptr) << "第 " << k << " 轮建窗口失败";
+    dev::NativeSurface sk = s;
+    sk.a = static_cast<void*>(hwnd);
+
+    // ★★ 决定性断言：**先拆后建**。
+    //
+    // 真机 D1/D13 的根因就是这个顺序反了：surfaceChanged 在 renderThread != null
+    // 时直接 return，既不 detach 旧的、又去建新的，于是
+    //   ① 旧链的整条图集合（颜色 + MS + 深度）一直挂着 → GL mtrack 涨到 GB 级；
+    //   ② 新链覆盖掉 swapchain_ 之后，旧链唯一的持有者变成"没人"，
+    //      它失效的 native_window_ 一旦被 present_current() 用到就是空指针 SIGSEGV。
+    //
+    // 所以断言的落点不是"跑完之后剩几条"，而是**建新链的那一刻旧的还在不在**。
+    // 先 reset 再建 —— 本用例显式按正确顺序写，再用存活数证明它确实是这个顺序。
+    current.reset();
+    EXPECT_EQ(backend::VulkanSwapchain::live_swapchain_count(), live_at_entry)
+        << "第 " << k << " 轮建新链之前，存活数没回到基线（基线 " << live_at_entry
+        << "，当前 " << backend::VulkanSwapchain::live_swapchain_count()
+        << "）—— 旧链未被销毁，这正是 D1：它的颜色图/MS 图/深度图永远不会被释放";
+
+    auto sc = vkdev->create_swapchain_with_msaa(sk, dev::Extent2D{320, 240}, msaa);
+    if (!sc.ok()) {
+      DestroyWindow(hwnd);
+      ASSERT_TRUE(false) << "第 " << k << " 轮建链失败: " << sc.message();
+    }
+    current = sc.take();
+    // 新链已经建好，旧窗口可以销毁了。
+    DestroyWindow(hwnd);
+
+    const int live = backend::VulkanSwapchain::live_swapchain_count();
+    if (live > max_live) max_live = live;
+
+    // ★ 决定性断言①：换掉旧的之后，只该比基线多一条。
+    EXPECT_EQ(live, live_at_entry + 1)
+        << "第 " << k << " 轮建成后存活交换链 = " << live << "（应为基线 " << live_at_entry
+        << " + 1）。多出来的那条就是 D1：旧链没被销毁，"
+           "它的颜色图 + MS 图 + 深度图全部悬空，在真机上表现为 GL mtrack 一路涨到 GB 级；"
+           "而它失效的 native_window_ 一旦被 present_current() 取用就是 D13 的空指针崩溃。";
+
+    // 页数必须始终等于"一条链"的量，不随轮数累积。
+    // 基准取第 0 轮的实测值，而不是写死一个数字：页的切分策略属于分配器内部，
+    // 换驱动/换档位都会变，写死会让用例在别的机器上假红。
+    const res::AllocatorStats st = alloc->stats();
+    if (k == 0) {
+      pages_one_chain = st.page_count - base.page_count;
+      ASSERT_GT(pages_one_chain, 0u)
+          << "建成一条交换链后一个页都没分到 —— 前提不成立，本用例没有判别力";
+    }
+    EXPECT_EQ(st.page_count, base.page_count + pages_one_chain)
+        << "第 " << k << " 轮后活页数 " << st.page_count << " ≠ 基线 " << base.page_count
+        << " + 一条链 " << pages_one_chain << " —— 页随轮数累积，说明旧链的图没释放";
+  }
+
+  EXPECT_LE(max_live, live_at_entry + 1)
+      << "全程峰值存活 " << max_live << " 条交换链，应为 ≤ " << live_at_entry + 1;
+
+  // 收尾：放掉最后一条，所有页必须回到基线。
+  current.reset();
+  const res::AllocatorStats end = alloc->stats();
+  EXPECT_EQ(backend::VulkanSwapchain::live_swapchain_count(), live_at_entry)
+      << "全部释放后存活数没回到基线（基线 " << live_at_entry << "，当前 "
+      << backend::VulkanSwapchain::live_swapchain_count() << "）";
+  EXPECT_EQ(end.page_count, base.page_count)
+      << "全部释放后活页数 " << end.page_count << " 没回到基线 " << base.page_count
+      << " —— 有链的析构没把页还回去";
+  EXPECT_EQ(end.vma_alloc_count - end.vma_free_count,
+            base.vma_alloc_count - base.vma_free_count)
+      << "VMA 未退回的大页数量相对基线变了（" << (end.vma_alloc_count - end.vma_free_count)
+      << " vs 基线 " << (base.vma_alloc_count - base.vma_free_count)
+      << "）—— 说明有页永久留在 VMA 里";
+}
+
 // current_target() 必须跟随 acquire 到的索引。
 //
 // 判别力来自两处，**都不依赖驱动是否轮换索引**：

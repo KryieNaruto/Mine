@@ -99,6 +99,19 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
   // 这件事只能靠"数量相等"和"句柄互不相同"两个可观测事实来断言。
   // 直接让测试去看 VkImage 会被 tools/check_layer_purity.py 挡下，所以在这里
   // 把它们投影成 std::size_t / std::uint64_t / bool。
+
+  // 【t52 P0'/D1】当前存活的 VulkanSwapchain 对象数（进程级）。
+  //
+  // 为什么必须能看见这个数：D1 的现场是「GL mtrack 从 394 MB 涨到 4,600 MB」，
+  // 而一条完整交换链集合（2160x1440 + 4x MSAA + 深度）只有约 267 MB，
+  // 差了 15 倍。已有的 WholeObjectRecreateReleasesVram 测的是
+  // 「作用域结束时对象析构 → 页全部还回去」，它一直是绿的，可真机照样漏——
+  // 因为真机上旧交换链**根本没有被析构**，从来没走到那个析构函数。
+  // 所以要抓的是"同时活着几条"，而不是"析构时放得干不干净"。
+  // 正常状态下任何时刻都只应有 0 或 1 条。
+  static int live_swapchain_count();
+  // 进程累计创建过多少条（只增）。与上一项相减即"漏着没析构的条数"。
+  static int created_swapchain_count();
   std::size_t swapchain_image_count() const { return views_.size(); }
   std::size_t msaa_image_count() const { return msaa_images_.size(); }
   // 越界返回 0（0 不是合法的 VkImage 句柄值）。

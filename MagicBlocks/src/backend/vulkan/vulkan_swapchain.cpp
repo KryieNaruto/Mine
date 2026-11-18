@@ -2,6 +2,7 @@
 #include "backend/vulkan/vulkan_swapchain.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -84,10 +85,45 @@ class SwapchainImageView final : public IRenderTarget, public IFrameTargetImage 
 
 }  // namespace
 
+namespace {
+// 【t52 P0' 诊断】交换链存活计数。
+//
+// 为什么需要它：D1 在真机上是"GL mtrack 从 394 MB 涨到 4,600 MB"，
+// 但一条 2160x1440/4x MSAA 的完整交换链集合只有约 267 MB —— 差了 15 倍。
+// 光看内存曲线无法区分下面两种完全不同的病因：
+//   (a) 创建了十几条交换链、旧的一条都没析构；
+//   (b) 只建了 1~2 条，但某处按帧重复分配图像。
+// 两者的修法完全不同，所以必须先把这个数字变成可观测的。
+//
+// 只读原子计数 + 一行日志，零分配、零锁，可长期留在正式版。
+std::atomic<int> g_live_swapchains{0};
+std::atomic<int> g_created_swapchains{0};
+}  // namespace
+
+int VulkanSwapchain::live_swapchain_count() { return g_live_swapchains.load(); }
+int VulkanSwapchain::created_swapchain_count() { return g_created_swapchains.load(); }
+
 VulkanSwapchain::VulkanSwapchain(const VulkanContext& ctx, const NativeSurface& surface)
-    : ctx_(ctx), native_(surface) {}
+    : ctx_(ctx), native_(surface) {
+  const int live = g_live_swapchains.fetch_add(1) + 1;
+  const int created = g_created_swapchains.fetch_add(1) + 1;
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                      "[swapchain] +ctor 存活=%d 累计创建=%d", live, created);
+#else
+  std::fprintf(stderr, "[swapchain] +ctor live=%d created=%d\n", live, created);
+#endif
+}
 
 VulkanSwapchain::~VulkanSwapchain() {
+  {
+    const int live = g_live_swapchains.fetch_sub(1) - 1;
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "[swapchain] -dtor 存活=%d", live);
+#else
+    std::fprintf(stderr, "[swapchain] -dtor live=%d\n", live);
+#endif
+  }
   // 【白名单第 2 处 / 全仓仅剩 2 处 vkDeviceWaitIdle 之一】
   //
   // present 只是把图交给显示队列,GPU 可能还在用它。规范要求销毁交换链前

@@ -17,7 +17,7 @@ APK：`0D670CC280A69EB952CC5FAC7DFED1CCD9C4406A7083F0AAB3E84E01AEC01A71`（19:42
 
 | # | 缺陷 | 严重度 | 影响 | 状态 | 凭据 |
 |---|---|---|---|---|---|
-| **D1** | swapchain 重复创建导致 4.7 GB 显存泄漏 | **致命** | App 数分钟内被系统杀死 / 启动即 SIGSEGV | **部分修** · 双重销毁与句柄失效已修，**重复创建本体未修，真机复现** | `af9fc8f`（修 D12-D 那条）+ 本次复测 |
+| **D1** | swapchain 重复创建导致 4.2 GB 显存泄漏 | **致命** | App 数分钟内被系统杀死 / 启动即 SIGSEGV | **已修（结构+离屏举证+AVD）** · 收敛为单一重建入口；**真机 60s 浸泡未做**（用户占用），见 §待补验 | `docs/t52-P0p-d1-d13-swapchain-rebuild.md` |
 | **D2** | `Material` 参数只有 7 个固定枚举，无自定义槽位 | **高（定性被推翻）** | 无法实现「自定义参数实时调」 | **已修** | `378667f` |
 | **D3** | 顶点格式编译期写死 48B，无 lambda 组装入口 | **高（定性被推翻）** | 无法新增自定义顶点格式 | **已修** | `378667f` |
 | **D4** | RenderGraph 不推导屏障，`render_graph_impl.cpp` 零 `vkCmdPipelineBarrier` | ~~高~~ | 同步靠 L0/L1 给出，本层负责依赖分析→录制序→按槽位拆分 | **非缺陷** · 裁定四：三方库不推导，我们也不推导；本轮只更正措辞并核对 `render_graph.h:41-46` 声明↔实现一致 | 裁定四 + `docs/t52-P3b-narrative-alignment.md`（本轮未改代码） |
@@ -32,7 +32,7 @@ APK：`0D670CC280A69EB952CC5FAC7DFED1CCD9C4406A7083F0AAB3E84E01AEC01A71`（19:42
 | **R3** | 「depth 不需要带上 MSAA」措辞之争 | — | — | **按意图已达成** · 裁定五 | 裁定五 |
 | **T1** | `MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain` 用例与造出的错误对不上 | 低 | 用例不稳定 | **已处置**：删冗余分支（`:1017-1029`），主体保留并转绿 | `af9fc8f` + `58c42e2` |
 | **G1** | golden 是否重录 | — | 物理 GPU 上「几乎什么都没画」 | **按裁定不重录**，本次未动任何 golden | 裁定七 |
-| **D13**（新） | 首次 `surfaceChanged` 前 `mb-render` 线程 SIGSEGV（`present_current()` 空指针） | **致命** | 启动约 15s 必崩 | **新发现，未修** | 本次复测真机 tombstone |
+| **D13**（新） | 首次 `surfaceChanged` 前 `mb-render` 线程 SIGSEGV（`present_current()` 空指针） | **致命** | 启动约 15s 必崩 | **已修（结构证据）** · 与 D1 同源，同一处修复根除；**AVD 未复现出该崩溃，故不以"AVD 没崩"为证据**；真机崩溃清零待补验 | `docs/t52-P0p-d1-d13-swapchain-rebuild.md` §2.1/§3.2/§5 |
 
 已修复（本轮）：
 
@@ -43,6 +43,17 @@ APK：`0D670CC280A69EB952CC5FAC7DFED1CCD9C4406A7083F0AAB3E84E01AEC01A71`（19:42
 | F3 | 立方体贴图 `device_local` 写死（14 条红） | `ed2d55c` |
 | F4 | 两道红门控（`check_no_vk_error` / `check_deps_tests`） | `ae78a0f` |
 | F5 | 2D 纹理绑定无视 `memoryTypeBits`（20 条 VUID-01047 → 0） | `4e84979` |
+
+> **P0' 批次（D1 + D13 根治）**：两项缺陷同源，已在 P3 收尾后由用户单独授权开批修复。
+> 完整记录见 [`t52-P0p-d1-d13-swapchain-rebuild.md`](t52-P0p-d1-d13-swapchain-rebuild.md)：
+> 根因是 `EngineSurfaceView` 三处手抄的重建流程各自带一条"线程没停就早退"的死路，
+> 早退发生在 detach **之前**而新 surface 已经来了，于是旧链没人销毁、新链照样建。
+> 修复把它收敛为唯一入口 `rebuildSurface()`（要么完整拆建、要么什么都不做），
+> 并新增运行时用例 `MsaaSwapchain.OnlyOneSwapchainAliveAtATime`（含变异验证）、
+> 静态门禁 `tools/check_swapchain_rebuild_single_entry.py`（R1~R4）、
+> 以及门禁判别力自检 `tools/verify_swapchain_gate_discriminates.py`。
+> **验证载体是 AVD `dsh-verify-api36`（swiftshader_indirect），不是真机**；
+> 真机数据待用户空闲后补验，见该文档 §5。
 
 ---
 
