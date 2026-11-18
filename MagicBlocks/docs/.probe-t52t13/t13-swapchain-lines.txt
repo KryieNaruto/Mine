@@ -1,0 +1,54 @@
+﻿11-19 06:01:04.648 27071 27071 I MagicBlocks: MainActivity.onCreate
+11-19 06:01:04.679 27071 27071 I MagicBlocks: display rotation=0 (ROTATE_90=false)
+11-19 06:01:04.679 27071 27071 W MagicBlocks: rebuildSurface(applyRenderScale)：尺寸非法 0x0，跳过
+11-19 06:01:04.747 27071 27071 I MagicBlocks: 屏幕朝向 rotation=1
+11-19 06:01:04.748 27071 27071 I MagicBlocks: display rotation=1 (ROTATE_90=true)
+11-19 06:01:05.456 27071 27071 I MagicBlocks: surfaceCreated
+11-19 06:01:17.490 27071 27071 I MagicBlocks: 使用内置中性默认 IBL（无天空盒）: 严格常量环境 0.180 线性灰, 辐照度 16², 预滤波 32²×5
+11-19 06:01:17.491 27071 27071 I MagicBlocks: 引擎句柄=0x-4bffff8483d72e00
+11-19 06:01:17.492 27071 27071 I MagicBlocks: 引擎就绪
+11-19 06:01:17.492 27071 27071 I MagicBlocks: rebuildSurface(surfaceCreated)：2160x1440 msaa=4x scale=1.0
+11-19 06:01:17.493 27071 27071 I MagicBlocks: [swapchain] +ctor 存活=1 累计创建=1
+11-19 06:01:17.526 27071 27071 I MagicBlocks: [swapchain] 2160x1440 images=4 preTransform=0x1
+11-19 06:01:17.616 27071 27071 I MagicBlocks: [swapchain] 深度图 4 张 @2160x1440 samples=4
+11-19 06:01:17.616 27071 27071 I MagicBlocks: [swapchain] 占用 2160x1440 images=4 samples=4 形状下限=291600 KB (MS 194400 KB 深度 97200 KB) | 分配器 活页=19 页字节=439374 KB 累计申请=21 累计归还=2 存活=1 倍数=150/100
+11-19 06:01:17.657 27071 27071 I MagicBlocks: attachSurface 2160x1440 -> true
+11-19 06:01:17.663 27071 27071 I MagicBlocks: MSAA 请求 4x → 实际 4x（支持: [1, 4, 8]）
+11-19 06:01:17.664 27071 27071 I MagicBlocks: 上屏分辨率 2160x1440 × 100% → 2160x1440
+11-19 06:01:17.664 27071 27071 I MagicBlocks: surfaceChanged 2160x1440
+11-19 06:01:17.664 27071 27071 I MagicBlocks: rebuildSurface(surfaceChanged)：同一 surface 且参数未变，跳过重建
+11-19 06:01:17.846 27071 27071 I MagicBlocks: 材质预设 16 个
+11-19 06:01:17.852 27071 27133 I MagicBlocks: 天空盒缓存失效（App 更新），重新解包
+11-19 06:01:17.854 27071 27132 I MagicBlocks: 模型缓存失效（App 更新），重新解包
+11-19 06:01:17.863 27071 27133 I MagicBlocks: 解包天空盒 ladybrand_heritage_house_1k_back.png（290762 字节）
+11-19 06:01:17.867 27071 27133 I MagicBlocks: 解包天空盒 ladybrand_heritage_house_1k_bottom.png（332389 字节）
+11-19 06:01:17.867 27071 27132 I MagicBlocks: 解包模型 bunny.obj（417256 字节）
+11-19 06:01:17.869 27071 27133 I MagicBlocks: 解包天空盒 ladybrand_heritage_house_1k_front.png（221099 字节）
+11-19 06:01:17.869 27071 27132 I MagicBlocks: 解包模型 cube.obj（717 字节）
+11-19 06:01:17.872 27071 27132 I MagicBlocks: 解包模型 panel.obj（350 字节）
+11-19 06:01:17.872 27071 27133 I MagicBlocks: 解包天空盒 ladybrand_heritage_house_1k_left.png（223517 字节）
+11-19 06:01:17.877 27071 27133 I MagicBlocks: 解包天空盒 ladybrand_heritage_house_1k_right.png（273015 字节）
+11-19 06:01:17.880 27071 27133 I MagicBlocks: 解包天空盒 ladybrand_heritage_house_1k_top.png（18259 字节）
+11-19 06:01:17.881 27071 27132 I MagicBlocks: 解包模型 sphere.obj（170493 字节）
+11-19 06:01:17.882 27071 27133 I MagicBlocks: 解包天空盒 qwantani_dusk_2_puresky_1k_back.png（81384 字节）
+11-19 06:01:17.885 27071 27133 I MagicBlocks: 解包天空盒 qwantani_dusk_2_puresky_1k_bottom.png（61480 字节）
+11-19 06:01:17.887 27071 27133 I MagicBlocks: 解包天空盒 qwantani_dusk_2_puresky_1k_front.png（50302 字节）
+11-19 06:01:17.888 27071 27133 I MagicBlocks: 解包天空盒 qwantani_dusk_2_puresky_1k_left.png（81356 字节）
+11-19 06:01:17.890 27071 27133 I MagicBlocks: 解包天空盒 qwantani_dusk_2_puresky_1k_right.png（32576 字节）
+11-19 06:01:17.892 27071 27133 I MagicBlocks: 解包天空盒 qwantani_dusk_2_puresky_1k_top.png（79877 字节）
+11-19 06:01:17.893 27071 27132 I MagicBlocks: 解包模型 teapot.obj（463325 字节）
+11-19 06:01:17.898 27071 27133 I MagicBlocks: 解包天空盒 river_alcove_1k_back.png（328628 字节）
+11-19 06:01:17.903 27071 27133 I MagicBlocks: 解包天空盒 river_alcove_1k_bottom.png（439271 字节）
+11-19 06:01:17.906 27071 27133 I MagicBlocks: 解包天空盒 river_alcove_1k_front.png（322372 字节）
+11-19 06:01:17.911 27071 27133 I MagicBlocks: 解包天空盒 river_alcove_1k_left.png（364213 字节）
+11-19 06:01:17.914 27071 27133 I MagicBlocks: 解包天空盒 river_alcove_1k_right.png（308978 字节）
+11-19 06:01:17.918 27071 27133 I MagicBlocks: 解包天空盒 river_alcove_1k_top.png（364307 字节）
+11-19 06:01:17.921 27071 27133 I MagicBlocks: 解包天空盒 tiber_2_1k_back.png（315275 字节）
+11-19 06:01:17.925 27071 27133 I MagicBlocks: 解包天空盒 tiber_2_1k_bottom.png（434515 字节）
+11-19 06:01:17.928 27071 27133 I MagicBlocks: 解包天空盒 tiber_2_1k_front.png（323780 字节）
+11-19 06:01:17.931 27071 27133 I MagicBlocks: 解包天空盒 tiber_2_1k_left.png（341266 字节）
+11-19 06:01:17.934 27071 27133 I MagicBlocks: 解包天空盒 tiber_2_1k_right.png（258030 字节）
+11-19 06:01:17.937 27071 27133 I MagicBlocks: 解包天空盒 tiber_2_1k_top.png（345486 字节）
+11-19 06:01:18.174 27071 27071 I MagicBlocks: 预设模型 5 个: bunny, cube, panel, sphere, teapot
+11-19 06:01:18.174 27071 27071 I MagicBlocks: 背景 4 个: [ladybrand_heritage_house_1k, qwantani_dusk_2_puresky_1k, river_alcove_1k, tiber_2_1k]
+11-19 06:01:18.748 27071 27125 I MagicBlocks: GPU 指标本机不可得（将显示 n/a）: dumpsys 里没有 GPU HISTOGRAM（输出 28 字节）：Can't find service: gfxinfo
