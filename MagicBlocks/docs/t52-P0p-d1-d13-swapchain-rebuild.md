@@ -202,6 +202,53 @@ R2 要求同一行既有尺寸比较又有 `return`。
 
 两条命中**精确对应**真机日志里的两个缺陷（`:261` 是跳过重建、`:301` 是丢弃返回值）。
 
+### 3.4b 打 APK 的两个致命陷阱（真机验证前必读）
+
+这两个坑都会让人**拿到一份不含修复的 APK 去测**，从而得出完全错误的结论。
+都是 captain 在 2026-11-18 真机验证时实测踩到的。
+
+**陷阱一：`assembleDebug` 报 `UP-TO-DATE`，产出的却是修复前的旧包。**
+
+实测经过：`EngineSurfaceView.kt` 的修改时间是 `15:04:46`（含 P0' 修复），
+而构建出的 `app-debug.apk` 时间戳是 `14:55:31`，Gradle 却把 `packageDebug`、
+`compileDebugKotlin` 全部判成 `UP-TO-DATE`，直接复用了旧产物。
+用这个包去测，测的是**没修复的代码**。
+
+判定方法（不要只看构建成功）：
+```powershell
+# 1) 比对源文件与 APK 的时间戳
+(Get-Item ...\EngineSurfaceView.kt).LastWriteTime   # 应早于 APK
+(Get-Item ...\app-debug.apk).LastWriteTime
+# 2) 直接查 dex 里有没有修复引入的符号（最终判据）
+#    解出 classes*.dex，ASCII 扫描 rebuildSurface / surfaceLeftAttached
+```
+本案只有 `classes3.dex` 命中这两个符号，确认修复确实进包。
+
+对策：**必须 `gradle clean assembleDebug`**，不能信任增量结果。
+
+**陷阱二：分支里选 `Release` / `RelWithDebInfo` 构建会直接失败。**
+
+AGP 默认 `RelWithDebInfo` → CMake `_variant=relwithdebinfo`
+→ 找 `third_party/_install/vma-v3.5.0/relwithdebinfo/include/vk_mem_alloc.h`
+→ 但 `third_party/deps.yaml` 只声明 `variants: [release, debug]`，
+构建期直接 `FATAL_ERROR: 缺少 VMA 头`。`tools/build-deps.py --variant`
+也只接受 `release|debug|all`，**没有** `relwithdebinfo` 可选。
+
+所以**当前唯一可用的 Android 构建路径是 Debug**：
+```
+gradle clean assembleDebug
+```
+（历史 Debug 缓存 `app/.cxx/Debug/67666or2/` 里确有成功产出的 `libmagicblocks.a`。）
+
+另外，`gradlew.bat` 本身在这台机器上是坏的：wrapper 反复把腾讯镜像的
+133.8 MB 发行包下成 989 B 残片并报 `zip END header not found`。
+可绕过：直接用已解压的
+`~/.gradle/wrapper/dists/gradle-9.5.0-bin/*/gradle-9.5.0/bin/gradle.bat`。
+
+**APK 身份不要混淆**：§3.4 的 AVD 验证用的是 `59B0D08B…883D`（RelWithDebInfo，
+回灌于成员当时的构建），真机复验用的是 `4CCF88E7…9373`（Debug）。
+两者是**同一份源码 a7d01aa 的不同构建配置**，不是不同修复。
+
 ### 3.4 AVD 端到端
 
 **载体**：AVD `dsh-verify-api36`
