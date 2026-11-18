@@ -85,7 +85,14 @@ VulkanSwapchain::present_current()+288
   <- nativeRenderFrame
 ```
 
-`fault addr 0xc` 是**取空指针结构体成员**的典型偏移（`this` 或其中某个指针为 null）。
+> **captain 更正（2026-11-18，距首次写此节后复核）**：
+> 上一行的判读**是错的**，不要据此定位。信号栈的 `#04 present_current()+288` 是**返回地址**，
+> 真实崩溃点在其下游：`present_current()+288` → `vkQueuePresentKHR+2076` → `Surface::queueBuffer+1256`
+> → `BufferQueueProducer::queueBuffer+3444` → `Fence::waitForever+44`。
+> 崩溃时寄存器 `x0=0x1`、`x1` 非空（堆指针），因此**不是** `this` 或成员指针为 null 的解引用，
+> 而是 present 时 `ANativeWindow`/surface 一侧已失效。
+> 另：本节下方「旧链未销毁 → 旧 native_window_ 失效 → present 空指针」这条因果，对 D13 只算
+> **必要条件之一**——P0' 之后孤儿链已不可达，17:51:07 仍以 42 s uptime 崩过一次，故不能单靠它解释。
 
 ---
 
