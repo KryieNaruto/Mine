@@ -245,7 +245,15 @@ object MbRenderer {
  */
 class EngineSession {
     private var handle: Long = 0L
+    // "现在挂着一块能上屏的 surface" —— 只用于 renderFrame 的前置判断。
     private var surfaceAttached = false
+    // 【t52 #3】"native 侧被碰过、可能有东西要拆" —— 与上面那个是**两个事实**。
+    //
+    // 为什么必须分开：attach 失败时会话里可能已经躺了半条链（native 侧建链成功、
+    // 建管线失败），而 surfaceAttached 是 false。以前 detachSurface() 的守卫直接看
+    // surfaceAttached，于是那条半成品链永远不会被拆，它的 MS/深度图页永久漏着。
+    // 现在只要 nativeSurfaceCreated 被调过（无论成败）就置 true，detach 一定会走到 native。
+    private var nativeTouched = false
 
     /** 引擎是否已经成功建好（设备 + 管线 + 缓冲）。 */
     var ready = false
@@ -269,6 +277,11 @@ class EngineSession {
             Log.e(MbRenderer.TAG, "拿不到 ANativeWindow（Surface 可能已失效）")
             return false
         }
+        // 【t52 #3】native 侧在这一刻已经动过状态了（可能建出链、可能建到一半失败），
+        // 所以"native 是否被碰过"必须**独立于**成败来记，不能只靠返回值。
+        // 以前 `surfaceAttached = ok` 把两件事压成一个事实，失败时两件都成了 false：
+        //   "这次没 attach 成功" + "native 侧没东西要拆" —— 后者是错的。
+        nativeTouched = true
         val ok = MbRenderer.nativeSurfaceCreated(handle, window, width, height)
         surfaceAttached = ok
         Log.i(MbRenderer.TAG, "attachSurface ${width}x$height -> $ok")
@@ -276,9 +289,10 @@ class EngineSession {
     }
 
     fun detachSurface() {
-        if (handle == 0L || !surfaceAttached) return
+        if (handle == 0L || !nativeTouched) return
         MbRenderer.nativeSurfaceDestroyed(handle)
         surfaceAttached = false
+        nativeTouched = false
     }
 
     /**
@@ -474,6 +488,7 @@ class EngineSession {
         MbRenderer.nativeDestroy(handle)
         handle = 0L
         surfaceAttached = false
+        nativeTouched = false
         ready = false
     }
 }

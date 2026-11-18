@@ -1179,6 +1179,19 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
 }
 
 SceneRenderer::~SceneRenderer() {
+  // 【t52 D13 窗口 A】detach 之前必须先把在飞的帧等干净。
+  //
+  // 原来这里是 detach_surface() → device_.reset()，中间**一次等待都没有**。
+  // 而 detach_surface() 一进去就 swapchain_.reset()，紧接着 release_window()
+  // 把 ANativeWindow 还掉；如果这时 `mb-render` 正卡在 QueuePresentKHR 里等
+  // BufferQueue 的 fence（真机冷启动 + MSAA4 + 2160x1440 能等数秒），它手上那张
+  // surface 就已经被我们自己释放了 —— 崩溃点正好落在
+  // Fence::waitForever ← BufferQueueProducer::queueBuffer ← Surface::queueBuffer
+  // ← QueuePresentKHR ← present_current（D13 的栈）。
+  //
+  // 宪法：waits 只在销毁路径出现 —— 这里正是销毁路径，允许等。
+  // 用设备自己的 drain（等在飞帧的 fence）而不是 vkDeviceWaitIdle：粒度更准。
+  if (device_) device_->wait_idle();
   detach_surface();
   device_.reset();
 }
@@ -1350,8 +1363,34 @@ bool SceneRenderer::attach_surface(void* window, int width, int height, std::str
           ? vkdev_sc->create_swapchain_with_msaa(ns, sc_extent, msaa_samples_, true)
           : device_->create_swapchain(ns, sc_extent);
   if (!sc.ok()) return fail("创建交换链失败: " + sc.message());
-  swapchain_ = sc.take();
+  // 【t52 #3：从这里往下，任何一步失败都必须回滚到"未 attach"的干净状态】
+  //
+  // 原来的写法把 `swapchain_ = sc.take()` 与 `native_window_ = window` 都放在
+  // rebuild_pipeline_for_swapchain **之前**，而它后面还有两个 return false。
+  // 失败时链和窗口都留在 native 侧，但 Kotlin 只拿到 `false`：
+  //   · EngineSurfaceView.attach() 据此判定"没建出链"，不回填幂等快照；
+  //   · MbRenderer.detachSurface() 的守卫 `!surfaceAttached` 又会直接 return；
+  // 于是 swapchain_.reset()（release_image_page 全在这里）**永远不会被执行**，
+  // 这一条链连同它的 MS/深度图页就永久漏在 native 里 —— 这是 D1 的一条独立缺口。
+  //
+  // 下面用一个作用域守卫保证：只要不是走到函数末尾的成功出口，就等价于
+  // detach_surface()（拆链 + 放窗口 + 作废按链形状建的管线）。
+  bool committed = false;
+  // 局部结构体里不能直接用外层的私有成员，所以走成员函数指针。
+  void (SceneRenderer::*const did_attach)() = &SceneRenderer::did_attach_;
+  struct AttachRollback {
+    SceneRenderer* self;
+    bool* committed;
+    void (SceneRenderer::*did_attach)();
+    ~AttachRollback() {
+      if (*committed) return;
+      (self->*did_attach)();
+    }
+  } rollback{this, &committed, did_attach};
   native_window_ = window;  // 引用由 JNI 层产生，归本对象持有
+  // 链也在这里落到成员上：下面那几段（采样数/尺寸/preTransform）都要读它。
+  // 放在滚动守卫之后 —— 一旦从这里往下任何一步失败，守卫会把它 reset 掉。
+  swapchain_ = sc.take();
 
   // 实际生效的采样数：设备不支持时后端会退回 1x（并已打日志）。
   // 后面建管线必须用**这个**值，否则管线按 4 采样建、pass 按 1 采样开，
@@ -1386,6 +1425,7 @@ bool SceneRenderer::attach_surface(void* window, int width, int height, std::str
   // 不匹配时 vkCmdDraw 被**静默丢弃** —— 屏幕上只剩清屏色，不报错。
   if (!rebuild_pipeline_for_swapchain(err)) return false;
 
+  committed = true;
   last_error_.clear();
   return true;
 }
@@ -1448,6 +1488,33 @@ bool SceneRenderer::rebuild_pipeline_for_swapchain(std::string* err) {
 }
 
 void SceneRenderer::release_window() {
+  // 【t52 #2/D13：这里必须是"整条链都不存在了"，不能只放掉窗口】
+  //
+  // 原来的实现只做 `ANativeWindow_release` + 置空，而**不动 swapchain_**。
+  // 于是出现一个状态自相矛盾的中间态：
+  //     native_window_ == nullptr（窗口已经还给了 BufferQueue）
+  //     swapchain_     != nullptr（VkSurfaceKHR 还在）
+  // 而 present 的守卫判的是 `swapchain_ == VK_NULL_HANDLE || !surface_`
+  // （见 vulkan_swapchain.cpp present_current 开头），它**看不到窗口已经没了**，
+  // 照样拿这张交换链去 vkQueuePresentKHR —— 崩溃点于是落在
+  // Surface::queueBuffer → BufferQueueProducer::queueBuffer → Fence::waitForever。
+  //
+  // 所以这里把"释放窗口"升级成"拆链"：先 swapchain_.reset()（它内部会等本设备
+  // 在飞帧、销毁 MS/深度图并 release_image_page），再放窗口。
+  // 顺序不能反：交换链析构要用到 native_（VkSurfaceKHR 由窗口创建），窗口先没了
+  // 就没有 surface 可留到析构里。
+  //
+  // 调用点只有三处（attach_surface 开头、detach_surface、本类析构经 detach_surface），
+  // 三处要的都是"把链和窗口一起干净地拆掉"，所以放这里最安全。
+  // 不接受"只在 present 里补一个 is-null 检查"那种补法：那只把崩溃点挪走，
+  // 状态本身仍然是自相矛盾的（窗口没了链还在，下一帧继续拿它取图）。
+  if (swapchain_) {
+    // 让设备自己的在飞帧先跑完：swapchain_.reset() 内部虽然会 drain，
+    // 但那是在析构体里 —— 在它之前我们还持有这张 VkSurfaceKHR，
+    // 提前 drain 一次不影响正确性，只是把"销毁路径允许的等待"显式化。
+    if (device_) device_->wait_idle();
+    swapchain_.reset();
+  }
 #if defined(MB_ANDROID_USE_NDK)
   if (native_window_) {
     ANativeWindow_release(reinterpret_cast<ANativeWindow*>(native_window_));
@@ -1456,6 +1523,20 @@ void SceneRenderer::release_window() {
 #else
   native_window_ = nullptr;
 #endif
+}
+
+void SceneRenderer::did_attach_() {
+  // 【t52 #3】attach_surface 的失败回滚。做成成员函数只为能碰到私有状态；
+  // 逻辑等价于 detach_surface()：拆链（release_image_page 全在链析构里）→
+  // 放窗口 → 作废按链形状建的管线。
+  swapchain_.reset();
+  release_window();
+  pbr_pipeline_.reset();
+  pbr_pipeline_blend_.reset();
+  pbr_pipeline_hash_ = 0;
+  pbr_pipeline_blend_hash_ = 0;
+  for (auto& p : last_pose_) p.valid = false;
+  last_error_ += "（已回滚到未 attach 状态）";
 }
 
 void SceneRenderer::detach_surface() {

@@ -249,6 +249,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     override fun surfaceCreated(holder: SurfaceHolder) {
         Log.i(MbRenderer.TAG, "surfaceCreated")
         ensureEngine()
+        // 【t52 #1】一块**新的** surface 交付给我们了 —— 序号必须在这里递增。
+        // 这是唯一由系统保证"换块了"的时刻（`SurfaceHolder.surface` 的代理对象
+        // 与 `holder` 都不保证能反映这件事，理由见 surfaceEpoch 的注释）。
+        surfaceEpoch += 1
         surfaceWidth = 0
         surfaceHeight = 0
         rebuildSurface(holder, "surfaceCreated")
@@ -284,8 +288,22 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         stopMotion()
         // 同一把闸：销毁也走单一入口的"拆"这一半，保证不会有人绕过它。
         stopRenderLoop()
+        // 【t52 #4：先观测，再决定】这里原来是"停完就直接 detach"，不看 stopRenderLoop()
+        // 的结果。而 stopRenderThread() 在 join 超时时**故意保留** renderThread 引用
+        // （见它的注释）：那一刻 `mb-render` 还卡在 QueuePresentKHR 里等 BufferQueue 的
+        // fence，用着**这一块** surface。此时 detach 就是 use-after-free。
+        // 先只观测不改行为，把"到底会不会停不干净"变成真机可直读的事实。
+        val stuck = renderThread
+        if (stuck != null) {
+            Log.e(
+                MbRenderer.TAG,
+                "surfaceDestroyed：渲染线程 5s 内未退出（仍在 present 中），本次照样 detach —— " +
+                    "这是 D13 的待证实窗口，抓这段日志即可确认"
+            )
+        }
         session.detachSurface()
         surfaceLeftAttached = false
+        attachedEpoch = -1
     }
 
     // ================================================================ 交换链重建的唯一入口
@@ -314,6 +332,31 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     // 注意判据里**不含 renderThread**——用"是否已 attach"这个事实，而不是线程存不存在。
     private var surfaceLeftAttached = false
 
+    // 【t52 #1：幂等判据必须比较**surface 身份**，不能只比"曾经挂上过"】
+    //
+    // 缺陷：判据原来是
+    //     surfaceLeftAttached && 尺寸相同 && 采样数相同 && 缩放相同 → 跳过重建
+    // 而 `surfaceLeftAttached` 表达的是"**曾经**挂上过一条链"，不是"**现在**挂的
+    // 就是这个 SurfaceHolder"。于是前后台切换（`surfaceDestroyed` 里置 false，
+    // 但若那一轮 detachSurface() 被跳过、或者 `surfaceCreated` 走的是同尺寸路径）
+    // 或转屏后尺寸恰好与上次相同，新 surface 会被判成"参数未变"直接跳过，
+    // 旧链既没 detach 也没被替换。
+    //
+    // 用什么做身份判据：**每次 `surfaceCreated` / `surfaceChanged` 递增的序号**。
+    //   · 不用 `holder.surface` 的引用/`hashCode()` —— `Surface` 是 Binder 代理，
+    //     `equals`/`hashCode` 走 `hashCode()` 的 native 实现，同一块 buffer 被系统
+    //     回收后重新给出时**可能复用同一个代理对象**，而 `SurfaceHolder` 本身在
+    //     `SurfaceView` 生命周期里也一直是同一个对象。两者都不保证"换块了就会变"。
+    //   · 序号由**系统回调**驱动（`surfaceCreated` 是"一块新 surface 交付给我们"的
+    //     唯一权威信号），「同一 surface、同一参数」这条幂等仍然成立：
+    //     `surfaceCreated` 之后必跟的那次同尺寸 `surfaceChanged` 与它共享同一个序号，
+    //     所以第二次照样跳过——这正是父类连发序列需要的。
+    private var surfaceEpoch = 0
+    // 当前真的挂着一条链的那块 surface 的序号（attach 成功后才回填）。
+    // 与 surfaceLeftAttached 分开存：后者是"现在是挂着"的粗粒度事实（供
+    // surfaceDestroyed 复位），前者是"挂的是哪一块"的具体身份。
+    private var attachedEpoch = -1
+
     private fun rebuildSurface(holder: SurfaceHolder, why: String) {
         val w = if (surfaceWidth > 0) surfaceWidth else width
         val h = if (surfaceHeight > 0) surfaceHeight else height
@@ -321,12 +364,13 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             Log.w(MbRenderer.TAG, "rebuildSurface($why)：尺寸非法 ${w}x$h，跳过")
             return
         }
-        // 幂等：已经挂在这个 surface 上、尺寸与采样数都没变 → 不必重建。
+        // 幂等：已经挂在**同一块** surface 上、尺寸与采样数都没变 → 不必重建。
         // 这是唯一允许"什么都不做"的情形，且它与"线程在不在"无关。
-        if (surfaceLeftAttached && w == attachedWidth && h == attachedHeight &&
+        if (surfaceLeftAttached && attachedEpoch == surfaceEpoch &&
+            w == attachedWidth && h == attachedHeight &&
             msaaSamples == attachedMsaa && renderScale == attachedScale
         ) {
-            Log.i(MbRenderer.TAG, "rebuildSurface($why)：参数未变且已 attach，跳过重建")
+            Log.i(MbRenderer.TAG, "rebuildSurface($why)：同一 surface 且参数未变，跳过重建")
             return
         }
 
@@ -359,6 +403,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             attachedMsaa = msaaSamples
             attachedScale = renderScale
             surfaceLeftAttached = true
+            attachedEpoch = surfaceEpoch
         } else {
             Log.e(MbRenderer.TAG, "rebuildSurface($why)：attach 失败，未建立交换链")
         }

@@ -112,6 +112,17 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
   static int live_swapchain_count();
   // 进程累计创建过多少条（只增）。与上一项相减即"漏着没析构的条数"。
   static int created_swapchain_count();
+
+  // 【t52 D1】建链时把这条链的**字节账**打出来一行（真机唯一能直读的判据）。
+  //
+  // 真机 2026-11-18 实测：存活 = 1 条、累计创建 = 1 次，而 GL mtrack 已经是
+  // 4,600,332 KB —— 所以"对象没析构"不是全部，必须能读出**单条链实付多少字节**。
+  // 分页分配器的五个桶**看不见**图像页（bytes_in_use 恒 0），这里改用
+  // total_page_bytes() 把它实际付出的页字节对齐到 meminfo 的 GL mtrack。
+  // 日志里同时给：本链按 bpp×采样数算的下限、活页字节、累计申请/归还次数。
+  // 判读：活页字节 ≈ 下限而 meminfo 仍暴涨 ⇒ 不在本分配器账上（VMA 块/驱动侧）；
+  //       活页字节本身就是 GB 级 ⇒ 重复分配或 release_image_page 没还真。
+  void log_chain_footprint(std::uint32_t image_count) const;
   std::size_t swapchain_image_count() const { return views_.size(); }
   std::size_t msaa_image_count() const { return msaa_images_.size(); }
   // 越界返回 0（0 不是合法的 VkImage 句柄值）。

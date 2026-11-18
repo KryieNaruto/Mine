@@ -455,6 +455,7 @@ TEST(Msaa, EdgesActuallySmooth) {
 
 #include "backend/vulkan/vulkan_render_device.h"
 #include "backend/vulkan/vulkan_swapchain.h"
+#include "backend/vulkan/vulkan_allocator.h"  // t52 D1：total_page_bytes() 的字节口径
 
 namespace backend = magicblocks::backend;
 
@@ -763,7 +764,6 @@ TEST(MsaaSwapchain, OnlyOneSwapchainAliveAtATime) {
   }
   const auto* alloc = vkdev->allocator_impl();
   ASSERT_TRUE(alloc != nullptr);
-
   auto w = make_msaa_test_window();
   ASSERT_TRUE(w.hwnd != nullptr) << "创建隐藏 HWND 失败";
   const dev::NativeSurface s = msaa_test_surface(w);
@@ -1124,6 +1124,126 @@ TEST(MsaaSwapchain, CurrentTargetFollowsAcquiredImage) {
 // **该文件仍然保留、仍在 magicblocks_test 的登记里** —— 删的是这一条用例，不是文件。
 // 文件里还有 PerImageMsaaBuffers / MsaaPagesReleasedOnRebuild /
 // WholeObjectRecreateReleasesVram / CurrentTargetFollowsAcquiredImage 四条在用。
+
+// ---------------------------------------------------------------- t52 D1：单链账目
+//
+// 【这条用例要回答的问题，以及为什么前面几条答不了】
+//
+// 真机实测（2026-11-18 22:36，P0' 包，`adb logcat -b all`）：
+//     [swapchain] +ctor 存活=1 累计创建=1        ← 全程只有 1 条链，且它一直活着
+//     dumpsys meminfo: GL mtrack = 4,600,332 KB  ← 同时刻进程占了 4.49 GB
+// 也就是说"对象没析构"这个方向被实测否掉了。剩下的解释只可能在**一条链内部**：
+// 这条链要的内存远超它应该要的。
+//
+// 而既有三条用例都答不了：
+//   · WholeObjectRecreateReleasesVram —— 只在**析构之后**看 page_count 回没回到 0；
+//     它对"链活着的时候要了多少"一个字都没说；
+//   · OnlyOneSwapchainAliveAtATime —— 只数**条数**，1 条就绿；
+//   · PerImageMsaaBuffers / MsaaPagesReleasedOnRebuild —— 只数**张数**与句柄不重复。
+// 三者的盲区正好叠在一起：**没有任何一条断言过"一条链占多少字节"**。
+//
+// 而分配器的账本也天然看不见这件事：交换链的图走 allocate_image_page，
+// 它把页记进 page_count，却**不进** bytes_in_use / bytes_reserved 那五个桶
+// （见 vulkan_allocator.cpp「图像页不计入桶占用」那段注释）。所以
+// `stats().bytes_reserved == 0` 在这里是恒真的空断言，不能拿来当判据。
+// 唯一能读到"这条链实付多少字节"的口径就是分配器的页字节总和
+// （VulkanPagingAllocator::total_page_bytes()：把每个活页的 req.size 加起来）。
+//
+// 【判据形式：比值，不是写死的数字】
+// 逐张按 bpp × 采样数 × 张数算一个**下限**（不含对齐与 mip，所以真值只会更大），
+// 再断言实测页字节不超过这个下限的 kMaxOverhead 倍。
+//   · 真机上"单链占 13.5 套"的形态 → 比值远超 4，红；
+//   · 交换链析构后没把页还回去、下次建链又叠加 → 比值随轮数线性涨，红；
+//   · 干净实现 → 比值 1.x（VMA 对齐余量），绿。
+// 不写死绝对字节数：不同驱动的 VkMemoryRequirements 对齐不同，写死就会变成
+// "在开发机绿、在真机红"的假证据。
+TEST(MsaaSwapchain, SingleChainFootprintStaysWithinShape) {
+  auto dev_r = make_device();
+  if (!dev_r.ok()) {
+    ADD_FAILURE() << "需要可用的 Vulkan 设备(本项目不提供软件光栅回退): " << dev_r.message();
+    return;
+  }
+  dev::IRenderDevice* device = dev_r.value().get();
+  const dev::u32 msaa = best_msaa_in_caps(device->caps());
+  ASSERT_GT(msaa, 1u) << "设备不支持任何 >1 的采样数，本用例无从验证。按纪律这是 FAIL。";
+
+  auto* vkdev = dynamic_cast<backend::VulkanRenderDevice*>(device);
+  if (vkdev == nullptr) {
+    ADD_FAILURE() << "需要 VulkanRenderDevice 才能创建交换链";
+    return;
+  }
+  auto* alloc = vkdev->allocator_impl();
+  ASSERT_TRUE(alloc != nullptr);
+  auto w = make_msaa_test_window();
+  ASSERT_TRUE(w.hwnd != nullptr) << "创建隐藏 HWND 失败";
+  const dev::NativeSurface s = msaa_test_surface(w);
+
+  constexpr dev::Extent2D kExtent{320, 240};
+  // 单链允许多大余量。VMA 对图像的对齐通常是 KB 级，1.x 倍足够；
+  // 4 倍是为了给"驱动按 mip/对齐多要一点"留余地，同时远低于真机的 13.5 倍。
+  constexpr double kMaxOverhead = 4.0;
+  // 环境余量：若这条用例在建链前就被别的资源占了页，那些页不属于本链，
+  // 也不该算成"链漏了"。1 MiB 的松弛仍能抓住"每轮叠一套交换链"的形态。
+  constexpr std::uint64_t kEnvSlack = 1ull << 20;
+
+  // 基线：建任何链之前分配器里已经有多少活页字节（IBL 等资源）。
+  // 后面每一轮都必须回到这个基线附近，否则说明上一轮的页没还干净。
+  const std::uint64_t baseline = alloc->total_page_bytes();
+
+  // ---- 第一段：链活着的时候，它要的字节不能超过各自形状的 kMaxOverhead 倍 ----
+  {
+    auto sc = vkdev->create_swapchain_with_msaa(s, kExtent, msaa, true);
+    ASSERT_TRUE(sc.ok()) << "建链失败: " << sc.message();
+    auto* chain = dynamic_cast<backend::VulkanSwapchain*>(sc.value().get());
+    ASSERT_TRUE(chain != nullptr);
+    const std::uint32_t n = static_cast<std::uint32_t>(chain->swapchain_image_count());
+    ASSERT_GE(n, 2u);
+    const std::uint32_t depth_n = static_cast<std::uint32_t>(chain->depth_image_count());
+    ASSERT_EQ(depth_n, n) << "深度图张数必须等于交换链图张数（每张图一份）";
+    ASSERT_EQ(chain->msaa_image_count(), n) << "MS 图张数必须等于交换链图张数";
+
+    // 下限：MS 颜色(RGBA8 × samples) + 深度(D16 × samples)，各 n 张。
+    // resolve 目标就是交换链图本身（驱动内部分配），不计入本分配器的页。
+    const std::uint64_t px = std::uint64_t(kExtent.width) * kExtent.height;
+    const std::uint64_t per_image = px * 4ull * msaa + px * 2ull * msaa;
+    const double lower_bound = double(per_image) * n;
+
+    // 本链实付的字节 = 现在 − 基线。用差值而不是总量，
+    // 这样前面用例留下的任何资源都不会被算到这条链头上。
+    const std::uint64_t during = alloc->total_page_bytes();
+    ASSERT_GE(during, baseline) << "活页字节不该在链活着的时候减少";
+    const double chain_bytes = double(during - baseline);
+
+    const double ratio = chain_bytes / lower_bound;
+    std::printf("[D1] %ux%u images=%u samples=%u 形状下限=%.0f B 本链实付=%.0f B 比值=%.2fx\n",
+                kExtent.width, kExtent.height, n, unsigned(msaa), lower_bound, chain_bytes,
+                ratio);
+    EXPECT_LE(ratio, kMaxOverhead)
+        << "一条 " << kExtent.width << "x" << kExtent.height << " 的 " << msaa
+        << "x MSAA 交换链，按形状算只需要 " << std::uint64_t(lower_bound) << " 字节（含 " << n
+        << " 张 MS 图 + " << depth_n << " 张深度图），实付 " << std::uint64_t(chain_bytes)
+        << " 字节 —— 是形状下限的 " << ratio
+        << " 倍。真机上这个倍数是 13.5（单链 4.49 GB），所以这里必须守住";
+  }
+
+  // ---- 第二段：链析构之后，页必须回到基线（每重建一次不能永久丢一套）----
+  const std::uint64_t quiet = alloc->total_page_bytes();
+  EXPECT_LE(quiet, baseline + kEnvSlack)
+      << "交换链析构后活页字节 = " << quiet << "，建链前的基线 = " << baseline
+      << " —— 说明这条链的页有一部分没还回去";
+
+  // 再来一轮完整的建/销：上一轮若漏还，这一轮会再叠一套，差值翻倍。
+  {
+    auto sc2 = vkdev->create_swapchain_with_msaa(s, kExtent, msaa, true);
+    ASSERT_TRUE(sc2.ok()) << "第二轮建链失败: " << sc2.message();
+  }
+  const std::uint64_t quiet2 = alloc->total_page_bytes();
+  EXPECT_LE(quiet2, baseline + kEnvSlack)
+      << "第二轮建/销之后活页字节 = " << quiet2 << "，基线 = " << baseline
+      << " —— 每重建一次就永久多占一套交换链的显存";
+  EXPECT_LE(quiet2, quiet + kEnvSlack) << "两轮建/销之后的残留字节不一致（" << quiet << " vs "
+                                       << quiet2 << "），说明残留随重建次数增长";
+}
 
 #endif  // _WIN32
 

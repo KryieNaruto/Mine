@@ -154,6 +154,21 @@ class VulkanPagingAllocator final : public resources::IMemoryAllocator {
 
   // 全部页数(跨桶)与按索引取页快照。
   u32 page_total() const;
+  // 全部活页的 page_size 之和(字节)。
+  //
+  // 【t52 D1 为什么要这个】显存只有 dumpsys meminfo 两列(GL mtrack / Graphics),
+  // 而分配器的 page_count 只数"几条",数不出"多宽"。真机上出现的形态是
+  // **存活交换链 = 1 但 GL mtrack 单条就 4,493 MB** —— 那是"页数对、页宽不对",
+  // 只有把每条链占的字节打出来才分得清:
+  //   · 字节 ≈ 逐张算的期望值而 meminfo 仍暴涨 ⇒ 不在本分配器的账上(驱动/VMA 块);
+  //   · 字节远超期望值 ⇒ 本分配器在重复分配或漏还页。
+  // 只读、不改变分配逻辑状态;纯软件态同样有效(页大小来自 req.size)。
+  // 【t52 D1】所有活页的 page_size 之和（字节）。
+  // 交换链的 MS / 深度图各占一个**专用页**，而专用页不进五个桶 ——
+  // 所以 stats().bytes_in_use / bytes_reserved 对它们恒为 0。
+  // 唯一能读到"本分配器实际付出了多少字节"的口径就是这个函数：
+  // 拿它跟 dumpsys meminfo 的 GL mtrack 对齐，才能判断 4.49 GB 是不是本分配器的账。
+  u64 total_page_bytes() const;
   bool page_desc_at(u32 index, PageDesc* out) const;
   // 页在哪个桶(页不存在返回 false,kind 保持不变)。
   bool page_kind(u32 page_id, MemoryKind* kind) const;

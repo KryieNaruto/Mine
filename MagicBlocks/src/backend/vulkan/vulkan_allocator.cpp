@@ -1433,6 +1433,16 @@ u32 VulkanPagingAllocator::page_total() const {
   return static_cast<u32>(impl_->live_page_count());
 }
 
+u64 VulkanPagingAllocator::total_page_bytes() const {
+  const Impl& m = *impl_;
+  u64 sum = 0;
+  for (const Impl::Page& p : m.pages) {
+    if (p.id == kNoPage) continue;
+    sum += p.page_size;
+  }
+  return sum;
+}
+
 bool VulkanPagingAllocator::page_desc_at(u32 index, resources::PageDesc* out) const {
   if (out == nullptr) return false;
   const Impl& m = *impl_;

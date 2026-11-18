@@ -604,6 +604,9 @@ class SceneRenderer {
   void rebuild_sketch_mesh_locked();
   bool create_resources(std::string* err);
   void release_window();
+  // 【t52 #3】attach_surface 的失败回滚（等价于 detach_surface()）。
+  // 单独成为成员只为让 attach_surface 里的作用域守卫能碰到私有状态。
+  void did_attach_();
   bool rebuild_pipeline_for_swapchain(std::string* err);
   bool record_into(dev::IRenderTarget* target, float qx, float qy, float qz, float qw,
                    float scale, float pan_x, float pan_y, std::string* err);

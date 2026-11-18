@@ -95,6 +95,17 @@ Java_com_magicblocks_pad_MbRenderer_nativeSurfaceCreated(JNIEnv* env, jclass, jl
   void* win = reinterpret_cast<void*>(static_cast<std::intptr_t>(window));
   if (!r->attach_surface(win, static_cast<int>(width), static_cast<int>(height), &err)) {
     log_native(env, "attach_surface 失败: " + err);
+    // 【t52 #3】失败必须在这里把 native 侧清干净，不能只记日志就返回 JNI_FALSE。
+    //
+    // 为什么非补不可：Kotlin 侧拿到 false 之后 surfaceAttached 保持 false，
+    // 而 MbRenderer.detachSurface() 的守卫是
+    //     if (handle == 0L || !surfaceAttached) return
+    // —— 它**因此永远不会**调到 nativeSurfaceDestroyed。
+    // 于是 native 侧任何残留（交换链、窗口引用、按链形状建的管线）都没有人再拆，
+    // 一直留到进程退出。这条路径就是"建链失败 → 页永不归还"的那条缺口。
+    // detach_surface() 自身幂等（链/窗口都可能为空），重复调用无害；
+    // 它是唯一会走到 release_window() → release_image_page 的收尾点。
+    r->detach_surface();
     return JNI_FALSE;
   }
   return JNI_TRUE;

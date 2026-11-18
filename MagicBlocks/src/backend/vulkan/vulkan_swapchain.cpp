@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -473,7 +474,66 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
     views_.push_back(std::make_unique<SwapchainImageView>(extent_, images_[i], format_, msaa_for_i,
                                                           msaa_samples_, depth_for_i));
   }
+  log_chain_footprint(ic);
   return Status::Ok_();
+}
+
+// ------------------------------------------------------------------ t52 D1 仪器
+//
+// 【为什么要有这一行】
+// 真机（2026-11-18 22:36，P0' 包）实测：全程只有 1 条交换链（+ctor 存活=1
+// 累计创建=1），同一时刻 dumpsys meminfo 报 GL mtrack = 4,600,332 KB。
+// 于是"对象没析构"这个方向被实测否掉了 —— 4.49 GB 只可能是**一条链内部**要了
+// 远超形状的字节。按 2160x1440 / 4x MSAA 算，本链该要的下限是：
+//     MS 颜色 RGBA8 x4 = 48,600 KB/张，深度 D16 x4 = 24,300 KB/张，各 4 张
+//     => 4 * (48,600 + 24,300) = 291,600 KB ≈ 285 MB
+// 4,493 MB / 285 MB = 15.7 倍。这行日志就是把这 15.7 倍劈成两半的那一句话：
+//   · 本行报的页字节 ≈ 285 MB 而 meminfo 仍 4.49 GB
+//       => 不是本分配器的账（VMA 块头 / 驱动侧内部 copy / resolve 目标另立）
+//   · 本行报的页字节本身就是 GB 级
+//       => 本分配器在重复分配，或 release_image_page 没还真
+// 分页分配器的五个桶对图像页**完全盲目**（见 vulkan_allocator.cpp「图像页不计入
+// 桶占用」），bytes_in_use 恒 0 —— 所以只能靠 total_page_bytes() 这个专门的字节口径。
+void VulkanSwapchain::log_chain_footprint(std::uint32_t image_count) const {
+  if (ctx_.allocator == nullptr) return;
+  auto* paging = dynamic_cast<VulkanPagingAllocator*>(ctx_.allocator);
+  if (paging == nullptr) return;
+  const resources::AllocatorStats st = paging->stats();
+
+  // 逐张按 bpp x 采样数算**下限**（不含对齐与 mip）：它已经能证明"账对不对"。
+  const std::uint64_t px = static_cast<std::uint64_t>(extent_.width) * extent_.height;
+  const std::uint64_t scale = (msaa_samples_ > 1) ? msaa_samples_ : 1u;
+  const std::uint64_t ms_bytes = px * 4ull * scale * image_count;
+  const std::uint64_t depth_bytes = px * 2ull * scale * image_count;
+  const std::uint64_t floor_kb = (ms_bytes + depth_bytes) / 1024ull;
+  const std::uint64_t paid_kb = paging->total_page_bytes() / 1024ull;
+#if defined(__ANDROID__)
+  __android_log_print(
+      ANDROID_LOG_INFO, "MagicBlocks",
+      "[swapchain] 占用 %ux%u images=%u samples=%u 形状下限=%llu KB (MS %llu KB 深度 %llu KB) "
+      "| 分配器 活页=%llu 页字节=%llu KB 累计申请=%llu 累计归还=%llu 存活=%d 倍数=%llu/100",
+      extent_.width, extent_.height, image_count, static_cast<unsigned>(msaa_samples_),
+      static_cast<unsigned long long>(floor_kb),
+      static_cast<unsigned long long>(ms_bytes / 1024ull),
+      static_cast<unsigned long long>(depth_bytes / 1024ull),
+      static_cast<unsigned long long>(st.page_count),
+      static_cast<unsigned long long>(paid_kb),
+      static_cast<unsigned long long>(st.vma_alloc_count),
+      static_cast<unsigned long long>(st.vma_free_count), g_live_swapchains.load(),
+      static_cast<unsigned long long>(floor_kb ? paid_kb * 100ull / floor_kb : 0ull));
+#else
+  std::fprintf(stderr,
+               "[swapchain] footprint %ux%u images=%u samples=%u 形状下限=%llu KB "
+               "| 分配器 活页=%llu 页字节=%llu KB 累计申请=%llu 累计归还=%llu 存活=%d "
+               "倍数=%llu/100\n",
+               extent_.width, extent_.height, image_count, static_cast<unsigned>(msaa_samples_),
+               static_cast<unsigned long long>(floor_kb),
+               static_cast<unsigned long long>(st.page_count),
+               static_cast<unsigned long long>(paid_kb),
+               static_cast<unsigned long long>(st.vma_alloc_count),
+               static_cast<unsigned long long>(st.vma_free_count), g_live_swapchains.load(),
+               static_cast<unsigned long long>(floor_kb ? paid_kb * 100ull / floor_kb : 0ull));
+#endif
 }
 
 Status VulkanSwapchain::destroy_swapchain() {
@@ -531,6 +591,8 @@ void VulkanSwapchain::destroy_depth_images() {
       vkDestroyImage(ctx_.device, depth_images_[i], nullptr);
     }
   }
+  // 深度页和 MS 页一样是专用页：图像销毁后必须显式还给分配器，
+  // 否则每重建一次（转屏 / 后台恢复 / 尺寸变化）就永久丢一套深度图显存。
   for (std::size_t i = 0; i < depth_pages_.size(); ++i) {
     if (depth_pages_[i] != 0xFFFFFFFFu && ctx_.allocator != nullptr) {
       (void)ctx_.allocator->release_image_page(depth_pages_[i]);
