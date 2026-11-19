@@ -32,7 +32,7 @@ APK：`0D670CC280A69EB952CC5FAC7DFED1CCD9C4406A7083F0AAB3E84E01AEC01A71`（19:42
 | **R3** | 「depth 不需要带上 MSAA」措辞之争 | — | — | **按意图已达成** · 裁定五 | 裁定五 |
 | **T1** | `MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain` 用例与造出的错误对不上 | 低 | 用例不稳定 | **已处置**：删冗余分支（`:1017-1029`），主体保留并转绿 | `af9fc8f` + `58c42e2` |
 | **G1** | golden 是否重录 | — | 物理 GPU 上「几乎什么都没画」 | **按裁定不重录**，本次未动任何 golden | 裁定七 |
-| **D13**（新） | 首次 `surfaceChanged` 前 `mb-render` 线程 SIGSEGV（`present_current()` 空指针） | **致命** | 启动约 15s 必崩 | **未修（真机实测推翻 P0'）** · P0' APK 安装后 8 分钟真机再崩，崩溃偏移 `present_current()+288` 与修前**完全同一处**，证明 P0' 未触及该路径 | `docs/.probe-t52p0p/crashbuf-preexisting.txt` |
+| **D13**（新） | `mb-render` 线程在 `present_current()` 内崩溃（**不是空指针解引用**：abort 落在 `QueuePresentKHR → Surface::queueBuffer → BufferQueueProducer::queueBuffer → Fence::waitForever`，`x0=0x1`、`x1` 非空，`+288` 是返回地址；属**守卫不足**——`surface_` 是 `VkSurfaceKHR`，看不见已失效的 `nativeWindow`，或 `render_finished` 从未被 signal 导致永久阻塞） | **致命** | 启动约 15s 必崩 | **未修（真机实测推翻 P0'）** · P0' APK 安装后 8 分钟真机再崩，崩溃偏移 `present_current()+288` 与修前**完全同一处**，证明 P0' 未触及该路径。跨 **3 个 app build / 约 21 小时 / 7 次崩溃** | `docs/.probe-t52p0p/crashbuf-preexisting.txt` |
 
 已修复（本轮）：
 
@@ -146,16 +146,16 @@ t=0 定义为其发出的瞬间。本机 `am start -W` 实测耗时 **7,625 ms**
   `#04 VulkanSwapchain::present_current()+288`；
   崩溃进程的 APK 路径就是本次安装的 `~~cMk4Rt4x3kkqzC7ey9dUKg==/…-CVknMKpIcw8v2tdzUntRAA==`。
   **该偏移 `+288` 与修复前 D13 完全同一处**，说明 P0' 改的是 Kotlin 侧重建设时序，
-  **根本没触及 native 侧空指针这条路径**。
+  **根本没触及 native 侧 present 崩溃这条路径**。
 - **交换链计数的「存活=2」无从证实**：该 APK 不打印交换链计数日志
   （main buffer 只有 ART GC 行）。这一项判 **failed**，
   不能因「浸泡期间没崩」反推从未为 2。
 
 **对后续修复的约束**：不要在 P0' 上继续打补丁。需要重新进入
-bugfix-pipeline 处理两件独立的事——①`present_current()` 空指针本身的成因；
+bugfix-pipeline 处理两件独立的事——①`present_current()` 内崩溃（守卫不足）本身的成因；
 ②2.76 GB / 4.51 GB 这份分配到底由谁持有、为何没有释放路径。
 
-#### 复测中新发现的致命缺陷 D13：`present_current()` 空指针崩溃
+#### 复测中新发现的致命缺陷 D13：`present_current()` 内崩溃（守卫不足，非空指针）
 
 冷启动约 15 秒后 `mb-render` 线程 **SIGSEGV**，进程被杀。真机 tombstone：
 
@@ -185,10 +185,35 @@ Cause: null pointer dereference
 与 D1 同源：`attach_surface()` 内部确有 `swapchain_.reset()`（`scene_renderer.cpp:1317`），
 但**旧的 `VulkanSwapchain` 仍被渲染线程持有**——`EngineSurfaceView.surfaceChanged` 在
 `renderThread != null` 时直接 `return`（跳过 detach），旧对象里的 `native_window_` 随
-surface 失效，`present_current()` 拿它 `vkQueuePresentKHR` 即空指针解引用。
+surface 失效，`present_current()` 拿它 `vkQueuePresentKHR` 即在驱动内 abort（见 §D13 定性订正）。
 
 **修复方向**：把「重建交换链」收敛成"先停渲染线程 → 销毁旧交换链 → 建新的 → 再起线程"
 的单一入口，而不是在 `VulkanSwapchain` 析构里补。本次只取证，未改代码。
+
+#### §D13 定性订正：不是空指针解引用，是守卫不足
+
+早期把该崩溃判为「`present_current()` 空指针解引用」，依据是 `fault addr 0xc`。
+**这个定性错误，已推翻**，理由（全部来自崩溃栈本身）：
+
+- abort 发生在 `QueuePresentKHR → Surface::queueBuffer → BufferQueueProducer::queueBuffer
+  → Fence::waitForever` 之中，**不是 `present_current()` 解引用空结构体成员**；
+- 寄存器 `x0 = 0x1`（非 0）、`x1` 非空，不存在空指针解引用；
+- `present_current()+288` 是**返回地址**，不是出错的指令地址。
+
+正确表述：**守卫不足**。`vulkan_swapchain.cpp:683` 的
+`if (swapchain_ == VK_NULL_HANDLE || !surface_) return SurfaceLost;` 只检查
+`surface_`（类型是 `VkSurfaceKHR`），**看不见已经失效的 `nativeWindow`**。
+于是 present 带着一个死窗口进驱动，卡在 `Fence::waitForever` 永不返回。
+
+另一种同形态的成因：`render_finished` 信号量从未被 signal（该帧压根没 submit），
+present 同样会在 `Fence::waitForever` 永久阻塞。
+
+因此任何 D13 修复都必须针对以下两者之一，而不是去加 `nullptr` 判断：
+① 确保交给 present 的 `ANativeWindow` 仍然有效；② 确保 `render_finished` 一定被 signal。
+
+**规模**：跨 3 个 app build、约 21 小时、**7 次崩溃**，偏移全部是 `present_current()+288`。
+（`BuildId` 须读 `present_current()` 那一帧的 `libmagicblocks.so` 才是应用归属；
+`libui.so` / `libgui.so` / `libvulkan.so` 的 BuildId 是系统库，不能用于归属。）
 
 ### 原审计数据（2026-11-17 20:15，保留作历史对照，**勿再引用为现状**）
 
