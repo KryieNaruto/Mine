@@ -310,3 +310,142 @@ run6 是最干净的对照：**`MB_PERF` 只 1 条（且是收尾统计），交
    （`screenOrientation`/`rot` 抖动是另一条线，见 `soak-t1-rotate.txt`：`GL min=max=85,064`。）
 4. **`0.5` 档三次读数差 1.27 GB**，其中 run4 有第三方绘图 app 在跑、run6 有另一个 app 被系统拉起。
    **本机同时运行图形 app 的数量**与 GL mtrack 的关系尚未定量。
+
+---
+
+## 10. 补：渲染正常却拿不到 buffer，断在合成器侧（回答 captain 复核 t13 的疑问）
+
+captain 复核 t13 原始日志：**62 条 `MB_PERF`，`fails=0`，`surface=ok`，累计 `frames=3091`，`fps 22.91→48.72`**。
+渲染侧确实全绿。而 BLASTBufferQueue 每秒报 ~30 次拿不到 buffer。
+本轮**没有再跑真机**，以下结论全部来自 t13 原始日志 + 代码静态阅读。
+
+### 10.1 栈内部哪一段是通的、哪一段是断的
+
+`present_current()` 返回 `Ok` 有三条路：`VK_SUCCESS`、`VK_SUBOPTIMAL_KHR`、以及 `frame_acquired_==false` 的提前 `Ok`
+（`vulkan_swapchain.cpp:820 / :827 / :846 / :869 / :877`）。
+t13 里 `fails=0` 只说明"**没有一条路径返回失败**"，**不能推出"每次 vkQueuePresentKHR 都成功了"**。
+所以只能看更下游的客观计数——BLAST 自己打的 `queueBuffer: fps=`：
+
+| 时间戳（t13） | 生产者 | fps |
+|---|---|---|
+| 06:01:18.738 | `MainActivity](BLAST)#9640`（我们的 SurfaceView） | 21.00 |
+| 06:01:19.753 | 同上 | 26.59 |
+| 06:01:20.768 | 同上 | **44.34** |
+| 06:01:21.784 | 同上 | **52.19** |
+| 06:01:18.855 → 06:01:22.000 | `MainActivity#9634`（View 树根图层） | 7.91 / 1.88 / 3.82 / 4.85 |
+| 06:01:04 → 06:01:17 | `FramebufferSurface`（**合成器输出**） | 0.24 / 3.46 / 0.16 / 0.30 |
+
+**这张表就是答案**：我们 → BLAST 是 **52 fps**，BLAST → SurfaceFlinger **4.85 fps**，SurfaceFlinger → 屏幕 **0.1~3.5 fps**。
+断点在我们 `queueBuffer` **之后**、在合成器输出之前。
+
+⇒ **不是 SurfaceFlinger 慢，也不是我们没出帧；是 SF 拿得比我们交得慢。**
+
+### 10.2 surface 层与 View 层在抢同一个 BufferQueue —— 我们这边的形态
+
+BLAST 的 fps 不是恒定的：**44 附近 ↔ 52 附近来回跳**，而同一时刻 View 树根图层在 3.8~4.9。
+两个 producer 抢同一条队列时就会这样：
+**我们每帧都 queue 一张，SF 只取 4~5 张/秒 ⇒ 第 2 张开始就没有空 buffer ⇒ `NO_BUFFER_AVAILABLE`，且已填充帧数恒为 1**
+——这正是 t14 §5.1 实测的 `(f:1,a:2)` 全部 879/1,781/1,519/1,301 条签名。
+
+**可修的点（需另立项验证，本轮不改）**：
+- `overlay 层（SurfaceView）与 View 树同时全屏/大面积失效重绘` ⇒ View 层每次重绘都要走一遍 SF 合成，把 SF 的有效取帧率压到 4~5。
+  形态上是 §7.2-A 的延续：`surfaceCreated` 里 `ensureEngine()` 先把引擎建好、把一帧画出来，
+  **随后 View 树继续反复 invalidate**（`redrawRequested`、`onEngineAttached` → `refreshMaterialFromEngine()` 读回真值、
+  HUD 的 `MB_PERF`/fps 文本每秒刷新十几次），每刷一次就多一次 SF 合成机会，而我们的 surface 每帧都想 queue。
+- 修法方向：**HUD/真值刷新与重绘与渲染 loop 解耦**（文本刷新不触发整棵 View 树的 invalidate 链，
+  或把 SurfaceView 换成 `SurfaceView + setZOrderOnTop`、把 HUD 放进独立的 overlay 层），
+  让 View 层从每秒十几次重绘降到只在数值真变化时刷一次。
+
+### 10.3 与 §7.2-A（ensureEngine 在链之前建引擎）的关系
+
+**没有直接因果关系，但同源。**
+
+- A 的后果是**显存/时间线**：引擎在链之前把资源建完，链一销毁这份驱动侧伴随内存就没人回收（t14 §4 的 3.2 GB）。
+- 本条是**合成/带宽**：谁在给 SF 喂帧、喂得多快。二者不相干。
+- **同源的地方是同一个"生命周期顺序"问题**：`ensureEngine()` 在 `surfaceCreated` 里抢先跑，
+  使"引擎就绪"早于"UI 首帧"，于是引擎回调（`onEngineAttached` → `post` → `refreshMaterialFromEngine()`）
+  落在 View 树还在做首屏布局的时刻上，**喂给 SF 的不只是一个 surface，而是一整棵正在抖动的 View 树**。
+
+### 10.4 归哪一级、要不要单独立项
+
+**建议单独立项，归 D 级（体验/合成层），并挂到 D1 家族下。**
+
+理由：
+1. 它**不是"没修好"**——画面能出、`fails=0`，属于"能用但性能形态不对"，按报告的分级口径不是 P0/P1；
+2. 但它**有可测的量化指标**（BLAST 交 52 fps vs SF 出 4.85 fps vs 屏出 0.1~3.5 fps、`NO_BUFFER` ~30 次/秒、
+   HWC missed 333015），可以作为独立的修复验收线；
+3. 它**和 T52 §八其它条目解耦**，不需要等显存那条线清完，可以先做。
+
+**标题建议**：`D13' — surface 层与 View 层争用同一 BufferQueue，合成器有效取帧率 4.85 fps（渲染 52 fps）`。
+**最小验证**：把 HUD 文本刷新与 View 层 invalidate 解耦后，重跑同一 soak，断言 BLAST `queueBuffer fps` ≥ 45、
+`NO_BUFFER_AVAILABLE` 归零、`FramebufferSurface fps` 上升到接近 50。
+
+---
+
+## 设备清理记录（t16）
+
+t14 租用真机 `XCD1205AF826201978` 时留下三处痕迹。t16 逐条清理，**只做清理，未做任何测量/启动/安装/卸载/root**。
+
+### 0. 前置：设备可用性
+
+| 时间 | `adb devices` 结果 |
+|---|---|
+| 18:27 | `emulator-5560 device` —— **真机不在列表**（与 t14 结束时不同，说明用户/系统把线拔了或重启了 adb） |
+| 18:28 / 18:30 / 18:31 / 18:34 / 18:37 / 18:39 / 18:41 / 18:44 / 18:46 | 列表为空，**连续 19 分钟真机不可见** |
+| **18:48:47** | **`XCD1205AF826201978 device`** 重新出现 |
+
+**等待期间未做任何操作**（只做 `adb devices` 探测）。真机重新出现后先核对占用状态：
+`mWakefulness=Awake`，`topResumedActivity=com.ugee.godpaint/.MainActivity`
+—— 用户正在用另一款绘画 app，**MagicBlocks 没有在前台**，清理动作不会打断用户手上的工作。
+
+### 1. 恢复 `render_scale` = 0.5 —— ✅ 成功
+
+通道：`run-as com.magicblocks.pad`（可用，无需 root、无需 push 进私有目录）。
+
+| 步骤 | 命令 | 结果 |
+|---|---|---|
+| 读现值（改前） | `run-as com.magicblocks.pad cat /data/data/com.magicblocks.pad/shared_prefs/mb_prefs.xml` | `<float name="render_scale" value="0.25" />` |
+| push 到临时区 | `adb push …mb_prefs-restore-0.5.xml /data/local/tmp/mb_restore.xml` | `1 file pushed`（115 bytes） |
+| run-as 覆盖 | `run-as com.magicblocks.pad cp /data/local/tmp/mb_restore.xml /data/data/com.magicblocks.pad/shared_prefs/mb_prefs.xml` | 无报错 |
+| **读回校验** | 同上 `cat` | **`<float name="render_scale" value="0.5" />`** ✅ |
+
+文件内容只有 `render_scale` 一项（改前改后都是），**没有触碰任何其它偏好**。
+改前值 `0.25` 已在上表留底（`0.25` 是 t14 做 0.25 档实验时改的，原始值即 `0.5`）。
+**当前设备上的值：`render_scale = 0.5`。**
+（注：应用若正在运行，内存里的 prefs 可能仍是 0.25；本步之后已 `force-stop`，下次冷启动读到的就是 0.5。）
+
+### 2. 删除 `/data/local/tmp/` 临时文件 —— ✅ 成功
+
+删除前 `ls -l` 确认三个文件都在：
+
+```
+-rw-rw-rw- 1 shell shell 116 2026-11-19 16:48 /data/local/tmp/mb025.xml
+-rw-rw-rw- 1 shell shell 115 2026-11-19 08:05 /data/local/tmp/mb05.xml
+-rw-rw-rw- 1 shell shell 115 2026-11-19 08:05 /data/local/tmp/mb_prefs.xml
+```
+
+执行 `rm -f /data/local/tmp/mb05.xml /data/local/tmp/mb025.xml /data/local/tmp/mb_prefs.xml /data/local/tmp/mb_restore.xml`
+（最后一个是本次清理自己用的中转文件，一并删掉）。
+**验证**：`ls /data/local/tmp/mb*.xml` ⇒ `No such file or directory` ✅
+
+### 3. 停止 MagicBlocks 进程 —— ✅ 成功
+
+`am force-stop com.magicblocks.pad` 执行后 `pidof com.magicblocks.pad` 无输出（进程不存在）。
+**只停止，没有卸载、没有启动。**
+
+### 4. 事后核对：用户未被影响
+
+清理完成后再次读 `topResumedActivity` ⇒ 仍是 `com.ugee.godpaint/.MainActivity`，
+**用户的前台应用没有被切换**。
+
+### 5. 结论
+
+| 项 | 状态 |
+|---|---|
+| `render_scale` | **0.5**（已恢复） |
+| `/data/local/tmp/mb05.xml`、`mb025.xml`、`mb_prefs.xml` | **已删除** |
+| 清理中继文件 `/data/local/tmp/mb_restore.xml` | **已删除** |
+| MagicBlocks 进程 | **已停止** |
+| 未做 | 未 root、未安装/卸载、未启动应用、未改其它偏好、未做任何测量 |
+
+本地临时文件 `MagicBlocks/.probe-tmp/mb_prefs-restore-0.5.xml`（清理用的还原模板）保留在工作区，未跟踪，不影响设备。
