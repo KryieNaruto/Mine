@@ -33,6 +33,13 @@ APK：`0D670CC280A69EB952CC5FAC7DFED1CCD9C4406A7083F0AAB3E84E01AEC01A71`（19:42
 | **T1** | `MsaaSwapchain.UnsupportedLevelRejectedAtSwapchain` 用例与造出的错误对不上 | 低 | 用例不稳定 | **已处置**：删冗余分支（`:1017-1029`），主体保留并转绿 | `af9fc8f` + `58c42e2` |
 | **G1** | golden 是否重录 | — | 物理 GPU 上「几乎什么都没画」 | **按裁定不重录**，本次未动任何 golden | 裁定七 |
 | **D13**（新） | `mb-render` 线程在 `present_current()` 内崩溃（**不是空指针解引用**：abort 落在 `QueuePresentKHR → Surface::queueBuffer → BufferQueueProducer::queueBuffer → Fence::waitForever`，`x0=0x1`、`x1` 非空，`+288` 是返回地址；属**守卫不足**——`surface_` 是 `VkSurfaceKHR`，看不见已失效的 `nativeWindow`，或 `render_finished` 从未被 signal 导致永久阻塞） | **致命** | 启动约 15s 必崩 | **未修（真机实测推翻 P0'）** · P0' APK 安装后 8 分钟真机再崩，崩溃偏移 `present_current()+288` 与修前**完全同一处**，证明 P0' 未触及该路径。跨 **3 个 app build / 约 21 小时 / 7 次崩溃** | `docs/.probe-t52p0p/crashbuf-preexisting.txt` |
+| **D14**（新） | 我们每秒交 46~52 帧，合成器每秒只取 ~4.85 帧（**上屏堵在合成器侧**） | **高**（体验/合成层） | 画面观感卡顿，与渲染性能无关 | **未修** · t13 原始日志按图层统计 `queueBuffer fps`：`SurfaceView[MainActivity](BLAST)#9640` 62 条 **21→52.23**（稳定 46~52）；`MainActivity#9634`（View 树根图层）57 条 1.88→7.91；`FramebufferSurface` 5 条 0.16→17.59。断点在我们 `queueBuffer` **之后**、合成器输出之前；与 `NO_BUFFER_AVAILABLE` 的 `(f:1,a:2)` 签名吻合（已填充帧数恒为 1，从第 2 张起就没空 buffer）。**与 D1 无直接因果，但同源**（引擎/UI 首帧顺序）。取证见 §D14 | `docs/t52-t14-who-owns-4061mb.md` §10、`docs/t52-t17-compositor-fps-chain.md` |
+
+> **读 `fails=0` 的口径警告**：`present_current()` 返回 `Ok` 有三条路——`VK_SUCCESS`、
+> `VK_SUBOPTIMAL_KHR`、以及 `frame_acquired_==false` 的提前 `Ok`
+> （`vulkan_swapchain.cpp:820/827/846/869/877`）。所以 `fails=0` **只说明没有一条路径返回失败**，
+> **不能**推出"每次 `vkQueuePresentKHR` 都成功了"。要判断上屏是否真的通，必须看下游
+> BLAST 自己打的 `queueBuffer: fps=`，而不是 `fails=0`。
 
 已修复（本轮）：
 
@@ -325,6 +332,38 @@ SurfaceFlinger 无残留图层、链确有 `-dtor`、非每帧新建（累计申
 ### 影响
 
 **这是当前最严重缺陷。** 用户把 APK 装到真机自己测，几分钟内就会被系统杀死，且原因不会显示为崩溃——体验上是"莫名其妙退出"。
+
+### §D14：我们交 52 帧，合成器每秒只取 4.85 帧【高】
+
+**这不是 D1 的一部分，但和 D1 同源。** D1 是显存涨，D14 是画面上不去——两条独立，
+都指向同一个顺序问题：引擎/UI 的初始化早于首帧。
+
+**证据**（t13 真机同一次冷启动 `06:01:18~06:02:20`，按图层统计 `BufferQueueProducer queueBuffer: fps=`）：
+
+| 图层 | 条数 | fps | 是什么 |
+|---|---|---|---|
+| `SurfaceView[MainActivity](BLAST)#9640` | 62 | **21 → 52.23**（稳定 46~52） | 我们交付给 BLAST 的帧 |
+| `MainActivity#9634`（View 树根图层） | 57 | **1.88 → 7.91** | View 树自己的图层 |
+| `FramebufferSurface` | 5 | 0.16 → 17.59 | SurfaceFlinger 送屏 |
+| `Splash Screen #9625` | 1 | 0.07 | 启动画面 |
+
+**读法**：我们 → BLAST 是 52 fps，BLAST → SF 只有 4.85 fps。断点在我们
+`queueBuffer` **之后**、合成器输出之前。**不是 SurfaceFlinger 全局慢，也不是我们没出帧**，
+是 SF 拿得比我们交得慢。
+
+**与 `NO_BUFFER_AVAILABLE` 的关系**：该日志打在
+`BLASTBufferQueue [SurfaceView[MainActivity]#1](f:1,a:2) acquireNextBufferLocked`，
+签名恒为 `(f:1,a:2)`——**已填充帧数恒为 1、从不回到 0**，正好对应"从第 2 张起就没空 buffer"。
+
+> **撤回一条 captain 推论**：曾据"每秒 30 次 `NO_BUFFER`"推断「`present` 不还图 ⇒ buffer 耗尽」。
+> **该推论错误，已撤回** —— t14 的 run6 证明交换链已 `-dtor 存活=0`、**一帧未渲染**时
+> `NO_BUFFER` 仍出现 13 条，它是 BLAST 自身的重试节拍。
+> 而 `scene_renderer.cpp:2040-2045` / `:2068-2072` 两处「`rebuild` 前不归还已 acquire 的图」
+> **形态成立但本轮 0 次触发**（五轮全部 `累计创建=1`、无失败日志），属**独立**缺陷，见 §二之 B。
+
+**待定**：D14 的根因（两个 producer 争用 / 我们喂多份 / BLAST 消费侧策略）正在取证中，
+结论见 [`t52-t17-compositor-fps-chain.md`](t52-t17-compositor-fps-chain.md)。
+**在取证结论出来之前，不要声称已定位 D14 根因。**
 
 ---
 
