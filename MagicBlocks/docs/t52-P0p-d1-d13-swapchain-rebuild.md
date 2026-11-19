@@ -73,10 +73,10 @@ surfaceChanged 2160x1440
 每处都带一条"线程没停干净就 return"的早退 —— 早退发生在 `detach` **之前**，
 而新的 surface 已经来了，于是 `attach()` 照样被调用、照样建新链。
 
-### 1.2 D13 是同一个根因
+### 1.2 D13 与 D1 共享一个必要条件（**不是**"同一个根因"）
 
 旧链未销毁 → 它持有的 `native_window_` 随旧 surface 失效 → `present_current()`
-拿它去 `vkQueuePresentKHR`，在驱动/系统侧空指针：
+把它交给 `vkQueuePresentKHR`，崩溃发生在**驱动/系统内部**：
 
 ```
 signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0xc
@@ -89,6 +89,20 @@ VulkanSwapchain::present_current()+288
 > 上一行的判读**是错的**，不要据此定位。信号栈的 `#04 present_current()+288` 是**返回地址**，
 > 真实崩溃点在其下游：`present_current()+288` → `vkQueuePresentKHR+2076` → `Surface::queueBuffer+1256`
 > → `BufferQueueProducer::queueBuffer+3444` → `Fence::waitForever+44`。
+> 寄存器 `x0 = 0x1`（非 0）、`x1` 非空 ⇒ **不是空指针解引用**；正确表述是**守卫不足**。
+
+> **captain 更正之二（2026-11-19，措辞收紧）**：
+> 原标题写「D13 是同一个根因」**过强了**，改为「共享一个必要条件」。理由：
+> 1. **「旧链未销毁」只是 D13 的一个充分场景，不是必要条件本身。** 真正的必要条件是
+>    **交给 present 的 `ANativeWindow` 已经失效**（或 `render_finished` 从未被 signal）。
+>    旧链未销毁只是造成它的**一条**路径。
+> 2. 窗口 B（`EngineSurfaceView.kt:282-289`，`surfaceDestroyed` 忽略 `stopRenderLoop` 结果）
+>    也能单独造出同一个失效窗口，与"旧链是否销毁"无关。
+> 3. 反过来，D1 的 4.5 GB **主体**并不由这条链解释（t13 实测：`存活=1 累计创建=1`、
+>    90.4% 在我们的分配器之外）。两者共享**同一类生命周期顺序错误**，但**不是同一个根因**。
+>
+> ⇒ 修 D13 必须针对「保证 `ANativeWindow` 有效」或「保证 `render_finished` 被 signal」，
+> **不能**只满足于"把重建收敛到单一入口"。
 > 崩溃时寄存器 `x0=0x1`、`x1` 非空（堆指针），因此**不是** `this` 或成员指针为 null 的解引用，
 > 而是 present 时 `ANativeWindow`/surface 一侧已失效。
 > 另：本节下方「旧链未销毁 → 旧 native_window_ 失效 → present 空指针」这条因果，对 D13 只算
