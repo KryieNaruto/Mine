@@ -42,11 +42,29 @@ if ($power -notmatch 'mWakefulness=Awake') {
     exit 0
 }
 
-# --- 2. 锁屏 = 没人 --------------------------------------------------------
+# --- 2. 锁屏 / 通知栏遮罩 = 不能测渲染，但不是"有人在用" --------------------
+# 【2026-11-20 修正之 3 —— 由 vram-hunter 在 t20 发现】
+# 锁屏时 top 显示 783% idle、所有进程 CPU=0.0，本脚本会判 FREE。
+# 但锁屏的机器**测不了渲染**：
+#   NotificationShade 遮住 Activity ⇒ surfaceCreated 从不触发
+#   ⇒ 渲染线程不启动 ⇒ 要么一条 MB_PERF 都没有，要么 msaa=1（0x0 回落）。
+# 实测样本：锁屏那一轮 frames=0 / fails=44 / fps=0.00 / msaa=1；
+#          wm dismiss-keyguard 后同一 APK 立刻 fails=0 / fps≈50 / msaa=4。
+#
+# 注意：isKeyguardShowing 可能是 false 而 mCurrentFocus 仍是 NotificationShade
+# （实测就是这种情况），**所以两条都要查**。
+# 退出码 3 = 锁屏/遮罩：机器没人在用，但需要先解锁才能测量。
+$focus = ''
 $win = Q 'dumpsys window'
+if ($win -match 'mCurrentFocus=Window\{\S+\s+u0\s+([^\s\}]+)') { $focus = $Matches[1] }
+
 if ($win -match 'isKeyguardShowing=true') {
-    Write-Output "FREE 亮屏但锁屏中"
-    exit 0
+    Write-Output "LOCKED 锁屏中：没人占用，但需先解锁才能测渲染（focus=$focus）"
+    exit 3
+}
+if ($focus -match 'NotificationShade') {
+    Write-Output "LOCKED 通知栏/锁屏遮罩占焦点：surfaceCreated 不会触发，需先解锁（focus=$focus）"
+    exit 3
 }
 
 # --- 3. 前台是谁 -----------------------------------------------------------
