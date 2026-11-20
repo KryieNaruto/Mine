@@ -34,6 +34,7 @@ APK：`0D670CC280A69EB952CC5FAC7DFED1CCD9C4406A7083F0AAB3E84E01AEC01A71`（19:42
 | **G1** | golden 是否重录 | — | 物理 GPU 上「几乎什么都没画」 | **按裁定不重录**，本次未动任何 golden | 裁定七 |
 | **D13**（新） | `mb-render` 线程在 `present_current()` 内崩溃（**不是空指针解引用**：abort 落在 `QueuePresentKHR → Surface::queueBuffer → BufferQueueProducer::queueBuffer → Fence::waitForever`，`x0=0x1`、`x1` 非空，`+288` 是返回地址；属**守卫不足**——`surface_` 是 `VkSurfaceKHR`，看不见已失效的 `nativeWindow`，或 `render_finished` 从未被 signal 导致永久阻塞） | **致命** | 启动约 15s 必崩 | **未修（真机实测推翻 P0'）** · P0' APK 安装后 8 分钟真机再崩，崩溃偏移 `present_current()+288` 与修前**完全同一处**，证明 P0' 未触及该路径。跨 **3 个 app build / 约 21 小时 / 7 次崩溃** | `docs/.probe-t52p0p/crashbuf-preexisting.txt` |
 | **D14**（新，**已降级为性能项**） | 稳态 48.9 fps 跑在 60 Hz 屏上（**不是"合成器只取 4~5 帧"**） | **低**（性能优化，非功能缺陷） | 观感未达 60 fps，但画面以 ~49 fps 正常上屏 | **不立项为缺陷** · 见 §D14 与 [`t52-t17-compositor-fps-chain.md`](t52-t17-compositor-fps-chain.md) | 同左 |
+| **D15**（新） | `am start` 到首帧约 **13 秒**，其中 **12.0 s** 全花在引擎创建（`create_resources`） | **中** | 用户装了 APK 点开，十几秒黑屏/白屏才有画面，体验上等同"卡死" | **未修** · captain 实测 logcat 时序：`surfaceCreated 09:16:29.401 → 引擎就绪 09:16:41.427`（12.03 s）→ `[swapchain] +ctor 09:16:41.429` → `attachSurface -> true 09:16:41.507`（建链仅 80 ms）→ 首帧 `MB_PERF 09:16:42.600`。`am start` 本身只 110 ms。**源自 t18 的副产品**：A 假设被证伪后暴露的真问题 | `docs/t52-t18-defer-engine-creation.md` |
 
 > **读 `fails=0` 的口径警告**：`present_current()` 返回 `Ok` 有三条路——`VK_SUCCESS`、
 > `VK_SUBOPTIMAL_KHR`、以及 `frame_acquired_==false` 的提前 `Ok`
@@ -322,13 +323,39 @@ SurfaceFlinger 无残留图层、链确有 `-dtor`、非每帧新建（累计申
 > `scene_renderer.cpp` 的 `:2040-2045` 与 `:2068-2072` 两处「`rebuild` 前不归还已 acquire 的图」
 > **形态成立但本轮 0 次触发**（五轮全部 `累计创建=1`、无失败日志），属独立缺陷，建议 D 级单独立项。
 
-**三处可修的放大形态**（见 `t52-t14-who-owns-4061mb.md` §7.2，均写成可验证实验而非结论）：
+**三处放大形态**（出处 `t52-t14-who-owns-4061mb.md` §7.2，均写成可验证实验而非结论）：
 
-| | 位置 | 说明 |
-|---|---|---|
-| **A（最可疑）** | `EngineSurfaceView.kt:249-259` | `surfaceCreated` 里先 `ensureEngine()`（`create_resources()` 建顶点/索引/管线），**链还不存在**。run6 = 引擎就绪 → 1.1 s 后 `surfaceDestroyed`，**一帧没画仍占 3.2 GB**。验证：把 `ensureEngine()` 挪进 `attach()` 再读 GL mtrack。**这是唯一能把 A 从【推断】变【已证实】的实验，需真机空闲时执行。** |
-| B | `scene_renderer.cpp:2040-2045` / `:2068-2072` | 两处 `rebuild()` 前不归还已 acquire 的图（修法：先 `present_without_submit()`）。 |
-| C | `stopRenderThread()` | `join(5000)` 超时只 `Log.e` 就 return。 |
+| | 位置 | 说明 | 状态（2026-11-20） |
+|---|---|---|---|
+| ~~**A**~~ | `EngineSurfaceView.kt:249-259` | `surfaceCreated` 里先 `ensureEngine()`（`create_resources()` 建顶点/索引/管线），**链还不存在** | **【已证伪】** 见下方 |
+| B | `scene_renderer.cpp:2040-2045` / `:2068-2072` | 两处 `rebuild()` 前不归还已 acquire 的图（修法：先 `present_without_submit()`） | 形态成立，五轮 **0 次触发** |
+| C | `stopRenderThread()` | `join(5000)` 超时只 `Log.e` 就 return | 未验 |
+
+> **A 已被真机实验证伪，从 D1 待修清单划掉**（t18：`t52-t18-defer-engine-creation.md`）
+>
+> 把 `ensureEngine()` 推迟到建链之前，`GL mtrack` **完全不变**：
+> 4,337,332 vs 4,337,332 KB，效应量 **0 KB**。
+> 
+> captain 独立复测 5 次，值在 4,337,332 / 4,335,284 之间抖，本底噪声 **2,048 KB（0.047%）**。
+> 而"省掉整个引擎 + `create_resources`"若真有显存影响，量级应是**数百 MB**。
+> 噪声比任何可信效应量小两个数量级以上 ⇒ **H1 证伪成立，A 不是显存的放大形态。**
+>
+> 这条结论还有一个更强的含义：结合 t14（分辨率降 4× 也只降 4.5%），
+> **在 2160×1440 / MSAA 4× / scale=0.5 档位上，`GL mtrack` 是驱动侧一个近常数**，
+> 既不受"谁先建谁后建"影响，也不受分辨率影响 ⇒ **"应用侧调用顺序"这一整类解释被排除**，
+> 进一步坐实 4,061 MB 属于驱动侧伴随内存。
+>
+> **A 的真身是启动时延，不是显存 —— 已单独立项 D15**（captain 实测 logcat 时序）：
+>
+> ```
+> 09:16:29.401  surfaceCreated
+> 09:16:41.427  引擎句柄 / 引擎就绪      ← 距 surfaceCreated 12.03 s
+> 09:16:41.429  [swapchain] +ctor
+> 09:16:41.507  attachSurface 2160x1440 -> true   ← 建链只占 80 ms
+> 09:16:42.600  首帧 MB_PERF
+> ```
+>
+> ⇒ **`am start`（110 ms）到首帧约 13 秒，其中 12.0 s 全花在引擎创建（`create_resources`）上。**
 
 ### 影响
 
