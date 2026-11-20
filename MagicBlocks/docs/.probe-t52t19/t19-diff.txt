@@ -1,0 +1,478 @@
+﻿diff --git a/MagicBlocks/src/android/scene_renderer.cpp b/MagicBlocks/src/android/scene_renderer.cpp
+index 2f8e83f..66dc077 100644
+--- a/MagicBlocks/src/android/scene_renderer.cpp
++++ b/MagicBlocks/src/android/scene_renderer.cpp
+@@ -21,6 +21,8 @@
+ // —— 它不写任何 Vk* 类型，只用 AttachmentShape/Format 这类 device 层值类型。
+ #include "backend/vulkan/vulkan_render_device.h"
+ #include "backend/vulkan/vulkan_swapchain.h"
++// 【t52 t19】只为 log_vma_stats（VMA 真实账本）而引入；纯测量，不参与任何分配决策。
++#include "backend/vulkan/vulkan_allocator.h"
+ 
+ #include "magicblocks_shaders.h"
+ 
+@@ -1303,6 +1305,12 @@ bool SceneRenderer::create_resources(std::string* err) {
+   pipeline_ = pr.take();
+   pipeline_hash_ = pipeline_->hash();
+ 
++  // 【t52 t19】资源建完的时刻打一份 VMA 真账本。这是回答"4 GB 归谁"的第二个采样点：
++  // 它比交换链更早（此时还没有任何 MS/深度图），两者的差就是交换链贡献的部分。
++  if (auto* paging = dynamic_cast<backend::VulkanPagingAllocator*>(alloc)) {
++    paging->log_vma_stats("create_resources");
++  }
++
+   return true;
+ }
+ 
+diff --git a/MagicBlocks/src/backend/vulkan/vulkan_allocator.cpp b/MagicBlocks/src/backend/vulkan/vulkan_allocator.cpp
+index a99d028..4d29492 100644
+--- a/MagicBlocks/src/backend/vulkan/vulkan_allocator.cpp
++++ b/MagicBlocks/src/backend/vulkan/vulkan_allocator.cpp
+@@ -82,9 +82,14 @@
+ #endif
+ 
+ #include <algorithm>
++#include <cstdio>  // 【t52 t19】log_vma_stats 的桌面分支用 std::fprintf/std::fopen
+ #include <string>
+ #include <vector>
+ 
++#if defined(__ANDROID__)
++#include <android/log.h>  // 【t52 t19】log_vma_stats 的 Android 分支用 __android_log_print
++#endif
++
+ #include "backend/vulkan/vk_common.h"  // fmt_err / VulkanContext:Vk 类型只在本 TU 出现
+ #include "backend/vulkan/vulkan_resource_common.h"  // 页物理内存注册表(sync_page_memory)
+ 
+@@ -139,6 +144,19 @@ std::string budget_message(MemoryKind k, u64 need_this, u64 need_total, u64 have
+          std::to_string(budget) + " 字节 [桶 " + kind_name(k) + "]";
+ }
+ 
++// 【t52 t19】给一次 VMA allocation 命名。
++//
++// 为什么必须命名：vmaBuildStatsString 的 JSON 里每条 allocation 都会带 pName，
++// 没有名字的话 4 GB 拆出来只能看到一堆没有意义的 VmaAllocation 指针，仍然等于没溯源。
++// 有了名字，JSON 就能直接说"这 48600 KB 是 swapchain.ms[2]，那 24300 KB 是 swapchain.depth[1]"。
++//
++// vmaSetAllocationName 会**自己复制**字符串（见 vk_mem_alloc.h "you can free it after this
++// call"），所以传临时 std::string 的 c_str() 是安全的，不必关心生命周期。
++void name_allocation(VmaAllocator vma, VmaAllocation allocation, const char* name) {
++  if (vma == VK_NULL_HANDLE || allocation == VK_NULL_HANDLE || name == nullptr) return;
++  vmaSetAllocationName(vma, allocation, name);
++}
++
+ }  // namespace
+ 
+ // ============================================================================
+@@ -243,6 +261,11 @@ struct VulkanPagingAllocator::Impl {
+ 
+   VmaAllocator vma = VK_NULL_HANDLE;
+   bool vma_ready = false;
++  // 【t52 t19】vmaCalculateStatistics 的 memoryType[]/memoryHeap[] 是**定长数组**
++  // (VK_MAX_MEMORY_TYPES / VK_MAX_MEMORY_HEAPS)，必须按设备真实数量只遍历前 N 项。
++  // 这两个数在 create_vma() 里从 AllocatorCreateInfo 记下来（0 表示未知 → 不遍历）。
++  u32 vma_memory_type_count = 0;
++  u32 vma_memory_heap_count = 0;
+ 
+   // ------------------------------------------------------------ 计数
+ 
+@@ -547,6 +570,9 @@ struct VulkanPagingAllocator::Impl {
+     p.slots.push_back(whole);
+     Status s = alloc_page_storage(&p);
+     if (!s.ok()) return s;
++    // 【t52 t19】命名：桶页 → "buffer.vertex#3" 这样的名字，进 VMA 的 stats JSON。
++    name_allocation(vma, p.vma_allocation,
++                    (std::string("buffer.") + kind_name(kind) + "#" + std::to_string(p.id)).c_str());
+     pages.push_back(std::move(p));
+     const u32 index = static_cast<u32>(pages.size() - 1);
+     buckets[kind_index(kind)].page_idx.push_back(index);
+@@ -732,6 +758,16 @@ struct VulkanPagingAllocator::Impl {
+       return Status::InitFailed(fmt_err("vmaCreateAllocator", r));
+     }
+     vma_ready = true;
++    // 【t52 t19】记下设备真实的 memoryType/memoryHeap 数量：vmaCalculateStatistics 的
++    // memoryType[]/memoryHeap[] 是定长数组，只遍历前 N 项才是有效数据。
++    if (aci.pVulkanFunctions != nullptr) {
++      if (aci.pVulkanFunctions->vkGetPhysicalDeviceMemoryProperties != nullptr) {
++        VkPhysicalDeviceMemoryProperties mp{};
++        aci.pVulkanFunctions->vkGetPhysicalDeviceMemoryProperties(aci.physicalDevice, &mp);
++        vma_memory_type_count = mp.memoryTypeCount;
++        vma_memory_heap_count = mp.memoryHeapCount;
++      }
++    }
+     propagate_frame_index = cfg.propagate_frame_index_to_vma;
+     return Status::Ok_();
+   }
+@@ -767,6 +803,9 @@ VulkanPagingAllocator::VulkanPagingAllocator(const AllocatorHandles& handles,
+ 
+ VulkanPagingAllocator::~VulkanPagingAllocator() {
+   if (!impl_) return;
++  // 【t52 t19】先打一份"归还前"的账本：它应当与最后一次 log_vma_stats 一致，
++  // 若不一致说明中间漏了埋点或有人绕开本分配器分配过。
++  log_vma_stats("dtor-before-free");
+   // 逐页把物理存储还掉(纯软件态对应 vector 释放,绑定态对应 vmaFreeMemory),
+   // 再销毁 VmaAllocator。顺序反了会让页还回去时 VmaAllocator 已不存在。
+   for (Impl::Page& p : impl_->pages) {
+@@ -774,6 +813,9 @@ VulkanPagingAllocator::~VulkanPagingAllocator() {
+     impl_->free_page_storage(&p);
+   }
+   impl_->pages.clear();
++  // 【t52 t19】再打一份"全部归还后"的账本：blockBytes 归零 = VMA 真的把
++  // VkDeviceMemory 还给驱动了；仍有残留就是本分配器有页没还（漏还）的铁证。
++  log_vma_stats("dtor-after-free");
+   if (impl_->vma_ready && impl_->vma != VK_NULL_HANDLE) {
+     vmaDestroyAllocator(impl_->vma);
+     impl_->vma = VK_NULL_HANDLE;
+@@ -1443,6 +1485,216 @@ u64 VulkanPagingAllocator::total_page_bytes() const {
+   return sum;
+ }
+ 
++// ============================================================================
++// 【t52 t19】VMA 真实账本 —— vmaCalculateStatistics + vmaBuildStatsString
++// ============================================================================
++//
++// 为什么这个函数是**必须**的：t14/t15/t18 反复拿 "GL mtrack 4.5 GB" 去比
++// total_page_bytes() 的 439 MB，然后推断"剩下的在驱动侧、应用侧无法溯源"。
++// 但 total_page_bytes() 只是把 Impl::pages 的 page_size 加起来 —— 那是**我们的记账**，
++// 不是 VMA 的账本。VMA 手里有两个我们从来没问过的数：
++//   · total.blockBytes       —— VMA 实际持有多少 VkDeviceMemory（VMA 以块为单位向驱动要）
++//   · total.allocationBytes  —— 其中多少被某次 allocation 占住（块内的碎片/空洞不算）
++// blockBytes 才是能和 GL mtrack 直接对表的那个数：VMA 的块可能就是驱动侧那几 GB 的来源。
++//
++// 只读：不碰 pages / buckets / stats，不改变任何分配状态。
++//
++// 采样点（沿调用链）：
++//   · SceneRenderer::create_resources 末 —— "只有资源、还没交换链"
++//   · VulkanSwapchain::log_chain_footprint 末 —— "资源 + 本帧交换链"
++//   · ~VulkanPagingAllocator 的 free 前/后 —— 归还前应与最后一次一致；归还后必须归零
++//
++// 返回值 = VMA total.blockBytes（VkDeviceSize 字节），纯软件态返回 0。
++u64 VulkanPagingAllocator::log_vma_stats(const char* tag, bool dump_json) const {
++  const Impl& m = *impl_;
++  if (!m.vma_ready || m.vma == VK_NULL_HANDLE) {
++    // 纯软件态（单测）：没有 VMA 就没有账本，如实报 0 而不是假装有数。
++    return 0;
++  }
++  const char* t = (tag == nullptr) ? "-" : tag;
++
++  VmaTotalStatistics ts{};
++  vmaCalculateStatistics(m.vma, &ts);
++  // VMA 3.5.0 的层级是 VmaTotalStatistics → VmaDetailedStatistics → VmaStatistics：
++  // blockCount/allocationCount/blockBytes/allocationBytes 在 .statistics 里，
++  // unusedRangeCount 在外层。别写成 tot.blockBytes（那是 2.x 的老布局）。
++  const VmaDetailedStatistics& tot = ts.total;
++  const VmaStatistics& tst = tot.statistics;
++
++  const u64 kb = 1024ull;
++  const u64 block_kb = static_cast<u64>(tst.blockBytes) / kb;
++  const u64 alloc_kb = static_cast<u64>(tst.allocationBytes) / kb;
++
++  // ---- 汇总行：total 一行，够回答"4 GB 归谁" ----
++  // 注意 unit=KB；unusedRanges 是块内空着的区间数（不是字节），故意保留原单位。
++#if defined(__ANDROID__)
++  __android_log_print(
++      ANDROID_LOG_INFO, "MagicBlocks",
++      "[VMA] %s total allocs=%llu blocks=%llu blockBytes=%lluKB allocationBytes=%lluKB "
++      "unusedBytes=%lluKB unusedRanges=%llu 我们的页字节=%lluKB 块/页倍数=%llu/100",
++      t, static_cast<unsigned long long>(tst.allocationCount),
++      static_cast<unsigned long long>(tst.blockCount),
++      static_cast<unsigned long long>(block_kb),
++      static_cast<unsigned long long>(alloc_kb),
++      static_cast<unsigned long long>(static_cast<u64>(tst.blockBytes - tst.allocationBytes) / kb),
++      static_cast<unsigned long long>(tot.unusedRangeCount),
++      static_cast<unsigned long long>(total_page_bytes() / kb),
++      static_cast<unsigned long long>(total_page_bytes() ? block_kb * 100ull / (total_page_bytes() / kb) : 0ull));
++#else
++  std::fprintf(stderr,
++               "[VMA] %s total allocs=%llu blocks=%llu blockBytes=%lluKB allocationBytes=%lluKB "
++               "unusedBytes=%lluKB unusedRanges=%llu 我们的页字节=%lluKB 块/页倍数=%llu/100\n",
++               t, static_cast<unsigned long long>(tst.allocationCount),
++               static_cast<unsigned long long>(tst.blockCount),
++               static_cast<unsigned long long>(block_kb),
++               static_cast<unsigned long long>(alloc_kb),
++               static_cast<unsigned long long>(static_cast<u64>(tst.blockBytes - tst.allocationBytes) / kb),
++               static_cast<unsigned long long>(tot.unusedRangeCount),
++               static_cast<unsigned long long>(total_page_bytes() / kb),
++               static_cast<unsigned long long>(total_page_bytes() ? block_kb * 100ull / (total_page_bytes() / kb) : 0ull));
++#endif
++
++  // ---- 逐 memoryType / 逐 heap ----
++  // memoryTypeCount-memoryHeapCount 由 VMA 在 CreateInfo 里给出（我们没填就由它自己探测）。
++  const u32 mtc = m.vma_memory_type_count;
++  const u32 mhc = m.vma_memory_heap_count;
++  for (u32 i = 0; i < mtc; ++i) {
++    const VmaDetailedStatistics& s = ts.memoryType[i];
++    const VmaStatistics& ss = s.statistics;
++    if (ss.allocationCount == 0 && ss.blockCount == 0) continue;  // 空类型不占日志
++#if defined(__ANDROID__)
++    __android_log_print(
++        ANDROID_LOG_INFO, "MagicBlocks",
++        "[VMA] %s memoryType[%u] allocs=%llu blocks=%llu blockBytes=%lluKB allocationBytes=%lluKB "
++        "unusedBytes=%lluKB",
++        t, i, static_cast<unsigned long long>(ss.allocationCount),
++        static_cast<unsigned long long>(ss.blockCount),
++        static_cast<unsigned long long>(static_cast<u64>(ss.blockBytes) / kb),
++        static_cast<unsigned long long>(static_cast<u64>(ss.allocationBytes) / kb),
++        static_cast<unsigned long long>((static_cast<u64>(ss.blockBytes) - static_cast<u64>(ss.allocationBytes)) / kb));
++#else
++    std::fprintf(stderr,
++                 "[VMA] %s memoryType[%u] allocs=%llu blocks=%llu blockBytes=%lluKB "
++                 "allocationBytes=%lluKB unusedBytes=%lluKB\n",
++                 t, i, static_cast<unsigned long long>(ss.allocationCount),
++                 static_cast<unsigned long long>(ss.blockCount),
++                 static_cast<unsigned long long>(static_cast<u64>(ss.blockBytes) / kb),
++                 static_cast<unsigned long long>(static_cast<u64>(ss.allocationBytes) / kb),
++                 static_cast<unsigned long long>((static_cast<u64>(ss.blockBytes) - static_cast<u64>(ss.allocationBytes)) / kb));
++#endif
++  }
++  for (u32 i = 0; i < mhc; ++i) {
++    const VmaDetailedStatistics& s = ts.memoryHeap[i];
++    const VmaStatistics& ss = s.statistics;
++    if (ss.allocationCount == 0 && ss.blockCount == 0) continue;
++#if defined(__ANDROID__)
++    __android_log_print(
++        ANDROID_LOG_INFO, "MagicBlocks",
++        "[VMA] %s memoryHeap[%u] allocs=%llu blocks=%llu blockBytes=%lluKB allocationBytes=%lluKB",
++        t, i, static_cast<unsigned long long>(ss.allocationCount),
++        static_cast<unsigned long long>(ss.blockCount),
++        static_cast<unsigned long long>(static_cast<u64>(ss.blockBytes) / kb),
++        static_cast<unsigned long long>(static_cast<u64>(ss.allocationBytes) / kb));
++#else
++    std::fprintf(stderr,
++                 "[VMA] %s memoryHeap[%u] allocs=%llu blocks=%llu blockBytes=%lluKB "
++                 "allocationBytes=%lluKB\n",
++                 t, i, static_cast<unsigned long long>(ss.allocationCount),
++                 static_cast<unsigned long long>(ss.blockCount),
++                 static_cast<unsigned long long>(static_cast<u64>(ss.blockBytes) / kb),
++                 static_cast<unsigned long long>(static_cast<u64>(ss.allocationBytes) / kb));
++#endif
++  }
++
++  // ---- 逐块 JSON：detailedMap=VK_TRUE 才有每个 block 的 offset/size ----
++  // 每个 allocation 都带 pName（由 allocation_name() 命名），所以这份 JSON
++  // 能直接把 "哪块 VkDeviceMemory 的哪个 offset、多大、叫什么" 一条条列出来。
++  if (dump_json) {
++    char* json = nullptr;
++    vmaBuildStatsString(m.vma, &json, VK_TRUE);
++    if (json != nullptr) {
++      std::string path;
++#if defined(__ANDROID__)
++      // 落地位置是**试出来的**，四次真机实测都失败，别再试第五个路径：
++      //   1) /data/local/tmp/                  drwxrwx--x shell:shell，app 非 shell 组 → EACCES
++      //   2) files/（/data/user/0/<pkg>/files） app 自己可写，但 adb 侧读不到（见下）
++      //   3) /sdcard/Android/data/<pkg>/files  app 没申请任何存储权限 → 把目录建成 shell:ext_data_rw
++      //      之后 app 写仍然 EACCES
++      // 结论：**路径方案本身不通**，必须由 Java 侧（有 Context / Environment API）给目录。
++      // 这里退化成相对路径 = 进程 cwd = /data/user/0/<pkg>，由 Kotlin 在 debug 包上 chdir 进来，
++      // 再用 root 拥有的 debug 通道 / `run-as` + `adb shell su` 之外的办法取。
++      // 实际采用：走 logcat 的完整 JSON 分片（见下面的 dump_json 分支），文件只是尽力而为。
++      path = "files/mb-vma-stats.txt";
++#else
++      path = "mb-vma-stats.txt";
++#endif
++      std::FILE* f = std::fopen(path.c_str(), "wb");
++      if (f != nullptr) {
++        const std::size_t n = std::strlen(json);
++        const std::size_t wrote = std::fwrite(json, 1, n, f);
++        std::fclose(f);
++#if defined(__ANDROID__)
++        __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
++                            "[VMA] %s statsString -> %s (%llu bytes, wrote=%llu)", t, path.c_str(),
++                            static_cast<unsigned long long>(n),
++                            static_cast<unsigned long long>(wrote));
++#endif
++      } else {
++#if defined(__ANDROID__)
++        // 打不开不算完：Android 上文件通道本来就是"尽力而为"，真正的取数通道是下面的 logcat 分片。
++        __android_log_print(ANDROID_LOG_WARN, "MagicBlocks",
++                            "[VMA] %s 打不开 %s，改走 logcat 分片", t, path.c_str());
++#else
++        std::fprintf(stderr, "[VMA] %s 打不开 %s，JSON 丢弃\n", t, path.c_str());
++#endif
++      }
++
++#if defined(__ANDROID__)
++      // ---- 取数主通道：把统计 JSON 切片塞进 logcat ----
++      //
++      // 为什么不用文件：这份 JSON 唯一"应用可写 + 宿主可读"的位置在真机上并不存在。
++      // 实测三条路全是 EACCES（app data 被 SELinux 判为 runas 不可读；外部私有目录
++      // 因为本包没申请任何存储权限而只有 shell 自己可写）。logcat 是应用**一定能写**、
++      // 宿主**一定能读**的通道，所以把 JSON 切段打出去，抓下来按序拼回即可。
++      //
++      // 格式：`[VMAJSON] <tag> <seq>/<total> <chunk>`，seq 从 0 起，chunk 是一段原样字符串
++      // （含换行；logcat 会把一段里的换行当多条打印，所以先去掉换行、只留 JSON 的语义字符）。
++      {
++        const char* s = json;
++        const std::size_t total_len = std::strlen(s);
++        // 800 而不是 1800：真机 logcat 对**单条消息**有硬上限（实测 1024 字节，超出直接截断，
++        // 且不报错）。头一次用 1800 就在段间丢了字符，拼回来的 JSON 是坏的。
++        // 800 + 前缀 ≈ 850，离上限留足余量。
++        constexpr std::size_t kChunk = 800;
++        const std::size_t nchunks = (total_len + kChunk - 1) / kChunk;
++        __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "[VMAJSON] BEGIN %s len=%llu chunks=%llu",
++                            t, static_cast<unsigned long long>(total_len),
++                            static_cast<unsigned long long>(nchunks));
++        for (std::size_t idx = 0; idx < nchunks; ++idx) {
++          const std::size_t off = idx * kChunk;
++          const std::size_t len = (total_len - off < kChunk) ? (total_len - off) : kChunk;
++          std::string piece(s + off, len);
++          // logcat 按行切分，段内换行一律换成空格：JSON 里换行只是排版，去掉不影响语义。
++          for (char& c : piece) {
++            if (c == '\n' || c == '\r') c = ' ';
++          }
++          // 段尾补一个 4 位长度校验，拼装侧据此发现"被 logcat 截断"的段。
++          __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "[VMAJSON] %s %llu/%llu %04llu %s", t,
++                              static_cast<unsigned long long>(idx),
++                              static_cast<unsigned long long>(nchunks),
++                              static_cast<unsigned long long>(len), piece.c_str());
++        }
++        __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "[VMAJSON] END %s", t);
++      }
++#endif
++
++      vmaFreeStatsString(m.vma, json);
++    }
++  }
++
++  return static_cast<u64>(tst.blockBytes);
++}
++
+ bool VulkanPagingAllocator::page_desc_at(u32 index, resources::PageDesc* out) const {
+   if (out == nullptr) return false;
+   const Impl& m = *impl_;
+@@ -1534,6 +1786,12 @@ VulkanPagingAllocator::allocate_image_page(const ImagePageRequest& req) {
+     ++m.stats.vma_alloc_count;  // M5:真实 vma* 调用才 +1
+     if (r != VK_SUCCESS) return Status::OOM(fmt_err("vmaAllocateMemory(图像页)", r));
+     p.vma_allocation = allocation;
++    // 【t52 t19】命名：调用方没给名字时退化成 "image#<pageid>"。
++    name_allocation(m.vma, allocation,
++                    (req.name != nullptr && req.name[0] != '\0'
++                         ? (std::string(req.name) + "#" + std::to_string(p.id))
++                         : (std::string("image#") + std::to_string(p.id)))
++                        .c_str());
+   // 映射:分配时已带 VMA_ALLOCATION_CREATE_MAPPED_BIT,VMA 会把地址写进
+   // info.pMappedData。**优先用它**,不要无脑再 vmaMapMemory 一次 —— 那会让
+   // MapCount 变成 2,释放时必须还两次,是个纯粹自找的对称负担。
+diff --git a/MagicBlocks/src/backend/vulkan/vulkan_allocator.h b/MagicBlocks/src/backend/vulkan/vulkan_allocator.h
+index d726d2d..19bb979 100644
+--- a/MagicBlocks/src/backend/vulkan/vulkan_allocator.h
++++ b/MagicBlocks/src/backend/vulkan/vulkan_allocator.h
+@@ -169,6 +169,24 @@ class VulkanPagingAllocator final : public resources::IMemoryAllocator {
+   // 唯一能读到"本分配器实际付出了多少字节"的口径就是这个函数：
+   // 拿它跟 dumpsys meminfo 的 GL mtrack 对齐，才能判断 4.49 GB 是不是本分配器的账。
+   u64 total_page_bytes() const;
++
++  // 【t52 t19】**VMA 自己的账本**。
++  //
++  // total_page_bytes() 只是在把本分配器 Impl::pages 里的 page_size 加起来 ——
++  // 那是**我们的记账**，VMA 实际向驱动要了多少 VkDeviceMemory（blockBytes）、
++  // 其中多少被 allocation 占住（allocationBytes）、落在哪个 memoryType/heap，
++  // 它一个字都说不上。VmaAllocator 句柄就一直躺在 Impl::vma 里，
++  // 而 vmaCalculateStatistics / vmaBuildStatsString 一直可用（VMA_STATS_STRING_ENABLED=1），
++  // 之前一次都没调过 —— 这就是「4 GB 在驱动侧、应用侧无法溯源」那句结论的软肋。
++  //
++  // 本方法只读：不改分配策略、不改页大小、不动任何 Page 状态。
++  // 参数 dump_json=true 时额外把 vmaBuildStatsString(detailedMap=VK_TRUE) 的整份
++  // JSON 写盘（Android 走 /data/local/tmp/mb-vma-stats.txt，桌面走当前目录），
++  // JSON 里每个 block 都带 memoryType/heap/offset/size + 每个 allocation 的名字。
++  //
++  // 返回 VMA 的 total.blockBytes（字节，UTF-8），纯软件态返回 0（没有 VMA 就没有账本）。
++  u64 log_vma_stats(const char* tag, bool dump_json = false) const;
++
+   bool page_desc_at(u32 index, PageDesc* out) const;
+   // 页在哪个桶(页不存在返回 false,kind 保持不变)。
+   bool page_kind(u32 page_id, MemoryKind* kind) const;
+@@ -200,6 +218,10 @@ class VulkanPagingAllocator final : public resources::IMemoryAllocator {
+     u64 alignment = 0;        // VkMemoryRequirements::alignment
+     u32 memory_type_bits = 0;  // VkMemoryRequirements::memoryTypeBits
+     bool device_local = true;  // true = DEVICE_LOCAL;false = HOST_VISIBLE|COHERENT(读回缓冲)
++    // 【t52 t19】溯源名（可选，可为 nullptr）。会被 vmaSetAllocationName 复制，
++    // 最终出现在 vmaBuildStatsString 的 JSON 里，让"这几十 MB 是哪个资源"一眼可读。
++    // 例如 "swapchain.ms" / "swapchain.depth" / "readback.color"。
++    const char* name = nullptr;
+   };
+   struct ImagePageResult {
+     u32 page_id = ResourceId::kInvalidPage;
+diff --git a/MagicBlocks/src/backend/vulkan/vulkan_swapchain.cpp b/MagicBlocks/src/backend/vulkan/vulkan_swapchain.cpp
+index 7548f69..23d7b10 100644
+--- a/MagicBlocks/src/backend/vulkan/vulkan_swapchain.cpp
++++ b/MagicBlocks/src/backend/vulkan/vulkan_swapchain.cpp
+@@ -396,7 +396,7 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
+     for (std::uint32_t i = 0; ok_msaa && i < ic; ++i) {
+       msaa_status = create_image(ctx_, chosen.format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                  VK_IMAGE_LAYOUT_UNDEFINED, extent_.width, extent_.height,
+-                                 &msaa_images_[i], &msaa_pages_[i], bits);
++                                 &msaa_images_[i], &msaa_pages_[i], bits, "swapchain.ms");
+       ok_msaa = msaa_status.ok();
+     }
+ 
+@@ -439,7 +439,7 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
+       d_status = create_image(ctx_, VK_FORMAT_D16_UNORM,
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, extent_.width, extent_.height,
+-                              &depth_images_[i], &depth_pages_[i], dbits);
++                              &depth_images_[i], &depth_pages_[i], dbits, "swapchain.depth");
+       if (!d_status.ok()) break;
+     }
+     if (!d_status.ok()) {
+@@ -534,6 +534,11 @@ void VulkanSwapchain::log_chain_footprint(std::uint32_t image_count) const {
+                static_cast<unsigned long long>(st.vma_free_count), g_live_swapchains.load(),
+                static_cast<unsigned long long>(floor_kb ? paid_kb * 100ull / floor_kb : 0ull));
+ #endif
++
++  // 【t52 t19】紧接着打 VMA **自己的**账本 + 落一份逐块 JSON。
++  // 上面那行只报"我们的记账"，这一行才是 VMA 实际向驱动要了多少 VkDeviceMemory。
++  // 两者放在同一时刻，才能直接和 dumpsys meminfo 的 GL mtrack 对表。
++  paging->log_vma_stats("swapchain", /*dump_json=*/true);
+ }
+ 
+ Status VulkanSwapchain::destroy_swapchain() {
+diff --git a/MagicBlocks/src/backend/vulkan/vulkan_target.cpp b/MagicBlocks/src/backend/vulkan/vulkan_target.cpp
+index df3e192..4b72cc6 100644
+--- a/MagicBlocks/src/backend/vulkan/vulkan_target.cpp
++++ b/MagicBlocks/src/backend/vulkan/vulkan_target.cpp
+@@ -47,7 +47,7 @@ std::uint32_t find_memory_type(const VulkanContext& ctx, std::uint32_t type_bits
+ Status create_image(const VulkanContext& ctx, VkFormat fmt, VkImageUsageFlags usage,
+                     VkImageLayout initial_layout, std::uint32_t w, std::uint32_t h,
+                     VkImage* out_image, std::uint32_t* out_page,
+-                    VkSampleCountFlagBits samples) {
++                    VkSampleCountFlagBits samples, const char* name) {
+   *out_image = VK_NULL_HANDLE;
+   *out_page = 0xFFFFFFFFu;
+   if (ctx.allocator == nullptr) {
+@@ -79,6 +79,7 @@ Status create_image(const VulkanContext& ctx, VkFormat fmt, VkImageUsageFlags us
+   page_req.alignment = req.alignment;
+   page_req.memory_type_bits = req.memoryTypeBits;
+   page_req.device_local = true;
++  page_req.name = name;  // 【t52 t19】溯源名(可为 nullptr)
+   auto page = ctx.allocator->allocate_image_page(page_req);
+   if (!page.ok()) {
+     vkDestroyImage(ctx.device, *out_image, nullptr);
+@@ -256,6 +257,7 @@ Status OffscreenTarget::readback_rgba8(std::uint8_t* out, std::size_t size_bytes
+     page_req.alignment = req.alignment;
+     page_req.memory_type_bits = req.memoryTypeBits;
+     page_req.device_local = false;  // HOST_VISIBLE|COHERENT,CPU 可读
++    page_req.name = "readback.color";  // 【t52 t19】进 VMA stats JSON 的可读名
+     auto page = ctx_.allocator->allocate_image_page(page_req);
+     if (!page.ok()) {
+       vkDestroyBuffer(ctx_.device, buf, nullptr);
+diff --git a/MagicBlocks/src/backend/vulkan/vulkan_target.h b/MagicBlocks/src/backend/vulkan/vulkan_target.h
+index d2d9454..deafaec 100644
+--- a/MagicBlocks/src/backend/vulkan/vulkan_target.h
++++ b/MagicBlocks/src/backend/vulkan/vulkan_target.h
+@@ -63,10 +63,15 @@ std::uint32_t find_memory_type(const VulkanContext& ctx, std::uint32_t type_bits
+ // samples:MSAA 采样数,缺省 VK_SAMPLE_COUNT_1_BIT(既有调用点因此逐字节不变)。
+ // samples > 1 的图像不能当 TransferSrc 读回(Vulkan 禁止非 1 采样图像做
+ // vkCmdCopyImageToBuffer),所以 MSAA 通路必须另配一张单采样 resolve 图像。
++//
++// 【t52 t19】name:溯源名(可为 nullptr)。会被原样交给分配器并写进 VMA 的 stats JSON,
++// 让"这几十 MB 是哪个资源"一眼可读(如 "swapchain.ms" / "swapchain.depth")。
++// 放在参数末尾并带缺省值,既有调用点不用改。
+ Status create_image(const VulkanContext& ctx, VkFormat fmt, VkImageUsageFlags usage,
+                     VkImageLayout initial_layout, std::uint32_t w, std::uint32_t h,
+                     VkImage* out_image, std::uint32_t* out_page,
+-                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
++                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
++                    const char* name = nullptr);
+ 
+ // OffscreenTarget:纯离屏渲染目标。
+ //

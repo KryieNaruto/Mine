@@ -1,0 +1,7 @@
+﻿11-20 10:59:07.143 I/MagicBlocks(16753): [VMA] create_resources total allocs=3 blocks=2 blockBytes=393216KB allocationBytes=139264KB unusedBytes=253952KB unusedRanges=1 我们的页字节=139264KB 块/页倍数=282/100
+11-20 10:59:19.102 I/MagicBlocks(16753): [swapchain] +ctor 存活=1 累计创建=1
+11-20 10:59:19.135 I/MagicBlocks(16753): [swapchain] 2160x1440 images=4 preTransform=0x1
+11-20 10:59:19.226 I/MagicBlocks(16753): [swapchain] 深度图 4 张 @2160x1440 samples=4
+11-20 10:59:19.227 I/MagicBlocks(16753): [swapchain] 占用 2160x1440 images=4 samples=4 形状下限=291600 KB (MS 194400 KB 深度 97200 KB) | 分配器 活页=19 页字节=439374 KB 累计申请=21 累计归还=2 存活=1 倍数=150/100
+11-20 10:59:19.227 I/MagicBlocks(16753): [VMA] swapchain total allocs=19 blocks=3 blockBytes=655360KB allocationBytes=439374KB unusedBytes=215985KB unusedRanges=8 我们的页字节=439374KB 块/页倍数=149/100
+11-20 10:59:19.227 W/MagicBlocks(16753): [VMA] swapchain 打不开 files/mb-vma-stats.txt，改走 logcat 分片

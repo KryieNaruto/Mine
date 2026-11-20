@@ -332,10 +332,28 @@ SurfaceFlinger 无残留图层、链确有 `-dtor`、非每帧新建（累计申
 > 所以"分配器之外 4,061 MB"这个说法，严格讲只证明了**"不在我们的记账里"**，
 > **从未证明"不在 VMA 账本里"**。这两件事被混为一谈了。
 >
-> **⇒ 在 `vmaCalculateStatistics` 的真实读数出来之前，不得再重复"驱动侧伴随内存""应用侧不可溯源"。**
-> 已派 t19 接入 `vmaCalculateStatistics` + `vmaBuildStatsString(detailedMap=VK_TRUE)`
-> 并在真机读出 `total.blockBytes` / `allocationBytes` / 逐 memoryType / 逐 allocation 明细，
-> 与 `GL mtrack` 三方对账。结果见 `t52-t19-vma-accounting.md`。
+> **⇒ 已用 `vmaCalculateStatistics` + `vmaBuildStatsString(detailedMap=VK_TRUE)` 溯源完毕**，
+> 结论见 `t52-t19-vma-accounting.md`。三个口径同时成立、互不矛盾：
+>
+> | 口径 | 数值 | 含义 |
+> |---|---|---|
+> | VMA `BlockBytes` | **640 MB**（655,360 KB） | 经 VMA 的 Vulkan 分配，**账目干净** |
+> | VMA `AllocationBytes` | **439,374 KB** | 与我们的 `total_page_bytes()` **逐字节相等** |
+> | `Heap0.Budget.UsageBytes` | 671,088,640 B | **与 BlockBytes 完全相同**（驱动经 `VK_EXT_memory_budget` 上报） |
+> | `GL mtrack` | **4,492 MB** | 本进程 file-backed 图形页**总量** |
+> | 差值 | **≈3.85 GB** | 驱动在 VMA 之外为该进程映射的图形内存 |
+>
+> **`GL mtrack` 不是虚数，已用系统 Free RAM 反证**：冷启动前 6,449,755 KB →
+> 启动后 1,126,092 KB，**实耗 5.08 GB**；进程 `VmRSS` 4,838,812 KB 中
+> `RssFile` 占 **4,733,004 KB（97.8%）**，与 `GL mtrack` 仅差 2.9%。
+> ⇒ Mali 的 `/dev/mali0` mmap 计入 `RssFile`，`GL mtrack` 量的正是这批页。
+>
+> **对 D1 的最终定性**：
+> ① "应用侧不可溯源"**撤回**，能溯源且已溯源；
+> ② 但溯源**没有让 D1 变成可修**——VMA 账本干净，4 GB 在 VMA 之外，应用侧仍无释放入口。
+>    区别是这句话现在有 VMA 读数 + 系统 Free RAM 双重撑腰；
+> ③ **优化显存的真实收益上限 = 640 MB，不是 4.5 GB**。其中交换链 291,600 KB
+>    （MS 4×48,600 + 深度 4×24,300）占 **45.6%**，是唯一值得动的。
 >
 > 原先"需 root 读 mali/ged 内核节点，本轮无法证实"的说法**不成立**——
 > 那是绕远路，正路是用 VMA 自己的账本。
@@ -372,10 +390,14 @@ SurfaceFlinger 无残留图层、链确有 `-dtor`、非每帧新建（累计申
 > 既不受"谁先建谁后建"影响，也不受分辨率影响 ⇒ **"应用侧调用顺序"这一整类解释被排除**，
 > ~~进一步坐实 4,061 MB 属于驱动侧伴随内存。~~
 >
-> **该推论 2026-11-20 撤回**：它建立在"分配器之外"这个词上，而那个词原本只代表
-> "不在我们自己的记账里"，**从未用 VMA 真实账本验证过**（见上方警示块）。
-> 正确表述：**"应用侧调用顺序"这一整类解释被排除**——这一半仍然成立且证据充分；
-> 但"所以属于驱动侧"这一步是**跳的**，必须等 t19 的 `vmaCalculateStatistics` 读数。
+> **该推论 2026-11-20 已由 t19 用 VMA 真实账本收口**：
+> ① 「应用侧调用顺序」这一整类解释被排除 —— 这一半**仍然成立且证据充分**；
+> ② 「所以属于驱动侧」这一步 —— **现在有据可依了，但说法要精确**：
+>    VMA 账本 640 MB 是干净的，剩余 ≈3.85 GB 是驱动为**本进程**映射、却**不经 VMA** 的
+>    file-backed 图形页（`RssFile` 4,733,004 KB ≈ `GL mtrack`），
+>    不是"别人的账"，也不是"虚无的伴随内存"。
+> ③ 但它**依然没有释放入口**——这才是 D1 无法在应用侧根治的真正原因。
+> 详见 `t52-t19-vma-accounting.md` §0。
 >
 > **A 的真身是启动时延，不是显存 —— 已单独立项 D15**（captain 实测 logcat 时序）：
 >

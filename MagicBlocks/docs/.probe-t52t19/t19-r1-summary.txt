@@ -1,0 +1,9 @@
+﻿tag=r1
+wait_sec=30
+pkg_versionCode=versionCode=1 minSdk=24 targetSdk=34
+pkg_lastUpdateTime=lastUpdateTime=2026-11-20 10:58:55
+GL mtrack KB = 4600332
+EGL mtrack KB = 85064
+Graphics KB = 4685396
+Native Heap KB = 25231
+TOTAL PSS KB = 4773399
