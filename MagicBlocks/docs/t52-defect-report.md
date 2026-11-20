@@ -1,4 +1,4 @@
-﻿# MagicBlocks 缺陷报告
+# MagicBlocks 缺陷报告
 
 生成时间：2026-11-17 20:15
 审计基线：HEAD `4e84979`（t46 纹理 memoryTypeBits 修复后）
@@ -309,9 +309,36 @@ t50 报告：`input tap` 曾在 5 秒内把应用整个杀掉（`am_kill remove 
 `vulkan_allocator.cpp:1519-1533` `vmaAllocateMemory`），全仓 37 处 `vkCreateImage`、
 **0 处裸 `vkAllocateMemory`** ⇒ 不可能是"漏了一个分配调用"。四处排除均有读数支撑：
 SurfaceFlinger 无残留图层、链确有 `-dtor`、非每帧新建（累计申请恒 21）、非分辨率比例。
-差额【推断】为驱动为每次 `vkAllocateMemory` 持有的伴随内存，应用侧**没有释放入口**；
-验证需 root 读 mali/ged 内核节点，production build 下 `adb root` 不可用、`/vendor` 只读、
-`/proc/<pid>/maps` 被拒，**本轮无法证实**。
+差额曾【推断】为"驱动为每次 `vkAllocateMemory` 持有的伴随内存，应用侧**没有释放入口**"。
+
+> ### ⚠️ 该推断已于 2026-11-20 撤回：我们根本没有用 VMA 的溯源能力
+>
+> 用户质问「有 VMA，你无法溯源显存的占用吗？」——**问得对，这是本报告最严重的疏漏。**
+>
+> 全仓搜索结果为 **0 命中**：
+>
+> | VMA 溯源 API | 使用次数 |
+> |---|---|
+> | `vmaCalculateStatistics` | **0** |
+> | `vmaBuildStatsString` / `vmaFreeStatsString` | **0** |
+> | `vmaSetAllocationName` / `pName` 标注 | **0** |
+>
+> 而 **VMA v3.5.0 就在 `third_party/_src/vma-v3.5.0/`，`VMA_STATS_STRING_ENABLED = 1`**，
+> `VmaAllocator` 句柄一直摆在 `vulkan_allocator.cpp:244` 的 `Impl::vma`。
+> **溯源能力始终可用，我们一次都没用过。**
+>
+> 更要命的是：唯一的显存量具 `total_page_bytes()`（`:1436`）只是把我们自己的
+> `Impl::pages` 里 `page_size` 相加——**测的是我们的记账，不是 VMA 的真实账本**。
+> 所以"分配器之外 4,061 MB"这个说法，严格讲只证明了**"不在我们的记账里"**，
+> **从未证明"不在 VMA 账本里"**。这两件事被混为一谈了。
+>
+> **⇒ 在 `vmaCalculateStatistics` 的真实读数出来之前，不得再重复"驱动侧伴随内存""应用侧不可溯源"。**
+> 已派 t19 接入 `vmaCalculateStatistics` + `vmaBuildStatsString(detailedMap=VK_TRUE)`
+> 并在真机读出 `total.blockBytes` / `allocationBytes` / 逐 memoryType / 逐 allocation 明细，
+> 与 `GL mtrack` 三方对账。结果见 `t52-t19-vma-accounting.md`。
+>
+> 原先"需 root 读 mali/ged 内核节点，本轮无法证实"的说法**不成立**——
+> 那是绕远路，正路是用 VMA 自己的账本。
 
 **Q3 `NO_BUFFER_AVAILABLE` 与显存、与我们出帧都无关**（决定性对照 run6）：
 交换链已 `-dtor 存活=0`、**一帧未渲染**、全程无一行失败日志，`NO_BUFFER` 仍出现 13 条。
@@ -343,7 +370,12 @@ SurfaceFlinger 无残留图层、链确有 `-dtor`、非每帧新建（累计申
 > 这条结论还有一个更强的含义：结合 t14（分辨率降 4× 也只降 4.5%），
 > **在 2160×1440 / MSAA 4× / scale=0.5 档位上，`GL mtrack` 是驱动侧一个近常数**，
 > 既不受"谁先建谁后建"影响，也不受分辨率影响 ⇒ **"应用侧调用顺序"这一整类解释被排除**，
-> 进一步坐实 4,061 MB 属于驱动侧伴随内存。
+> ~~进一步坐实 4,061 MB 属于驱动侧伴随内存。~~
+>
+> **该推论 2026-11-20 撤回**：它建立在"分配器之外"这个词上，而那个词原本只代表
+> "不在我们自己的记账里"，**从未用 VMA 真实账本验证过**（见上方警示块）。
+> 正确表述：**"应用侧调用顺序"这一整类解释被排除**——这一半仍然成立且证据充分；
+> 但"所以属于驱动侧"这一步是**跳的**，必须等 t19 的 `vmaCalculateStatistics` 读数。
 >
 > **A 的真身是启动时延，不是显存 —— 已单独立项 D15**（captain 实测 logcat 时序）：
 >
