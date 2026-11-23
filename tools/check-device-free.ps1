@@ -35,11 +35,21 @@ if (-not $dev) {
     exit 2
 }
 
-# --- 1. 息屏 = 一定没人 ----------------------------------------------------
+# --- 1. 息屏 = 没人，但**不能测** ------------------------------------------
+# 【2026-11-23 修正之 5 —— 由 vram-hunter 在 t20 发现】
+# 旧代码写 `FREE 屏幕已熄灭; exit 0`，方向错了。熄屏时确实没人在用，
+# 但熄屏会**改变图形内存读数**，测出来的数是假的：
+#   实测 GL mtrack 1,740,936 KB（熄屏） vs 4,600,332 KB（正常），差 62%；
+#   EGL mtrack 直接为空。
+# 成因合理：熄屏后合成停止、交换链可被驱动回收，这不是"省了"，是"没在画"。
+# v8/v9 两轮真机测量即受此影响。
+# 退出码 3 = LOCKED：需要先点亮屏幕再测。
 $power = Q 'dumpsys power'
-if ($power -notmatch 'mWakefulness=Awake') {
-    Write-Output "FREE 屏幕已熄灭"
-    exit 0
+$wake = ''
+if ($power -match 'mWakefulness=(\w+)') { $wake = $Matches[1] }
+if ($wake -ne 'Awake') {
+    Write-Output "LOCKED 屏幕已熄灭（mWakefulness=$wake）：没人占用，但熄屏会让 GL/EGL 读数失真，需先点亮再测"
+    exit 3
 }
 
 # --- 2. 锁屏 / 通知栏遮罩 = 不能测渲染，但不是"有人在用" --------------------
