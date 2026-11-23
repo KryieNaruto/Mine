@@ -20,8 +20,26 @@
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-device-free.ps1
-# exit 0 = FREE 可用；exit 1 = BUSY 有人在用；exit 2 = 设备不在线
+# exit 0 = FREE 可用；exit 1 = BUSY 有人在用；exit 2 = 设备不在线；exit 3 = LOCKED 锁屏/遮罩
 ```
+
+**`exit 3` 同样必须停手**：锁屏/通知栏遮罩时机器没人在用，但**测不了渲染**——
+`NotificationShade` 遮住 Activity ⇒ `surfaceCreated` 从不触发 ⇒ 渲染线程不启动，
+表现为「一条 `MB_PERF` 都没有」或「`msaa=1`」（`rebuildSurface` 拿到 0×0 尺寸后回落 1x）。
+解锁后再测。
+
+> **这个脚本本身踩过四个坑，都已修，别改回去**（每个都曾产出过假数据）：
+> 1. **`grep <pkg>` 会命中自己**：设备上返回三行——`grep` 自身（0.0%）、目标 app 行、
+>    `sh -c ... grep` 行。用 `-match` 只匹配第一行 ⇒ 拿到 grep 的 0.0% ⇒
+>    **只要包名存在就永远判 FREE**（必然误判，非偶发）。现已行末锚定 `grep '$pkg$'` 并逐行解析。
+> 2. **单次采样**：会被采样间隙骗过。现已多次采样。
+> 3. **锁屏判 FREE**：旧代码写 `FREE 亮屏但锁屏中; exit 0`，方向就是错的。现已 `exit 3`。
+> 4. **用 `Minimum` 判 CPU**：样本 `[107, 0, 74, 59.2, 48.1]` 里那个孤立的 0 只是两次忙之间打盹，
+>    `Minimum=0` ⇒ 判 FREE，而该应用实际持续 48~107%。**`Maximum` 同样错**（切前台一瞬的尖峰
+>    会把真空闲机器判 BUSY）。**正解取中位数**，对偶发打盹和偶发尖峰都稳健。
+>    看输出时认 `median=`；若看到 `min=` 说明跑的是旧脚本。
+>
+> 共同教训：**判据要能在真实噪声分布下成立，不能只看一个点。**
 
 只读脚本，不安装不启动不改设置。**只有它 exit 0 才允许动真机；一旦 exit 1 立刻停手并保留已采集数据。**
 
@@ -81,6 +99,64 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-device-free.ps
 
 ---
 
+## 规则 6：桌面构建绿 ≠ 可上真机；改到 Android 专属分支必须跑 NDK 构建
+
+**适用范围**：`MagicBlocks` 等同时有「桌面（MSVC/CMake）」与「Android（NDK/Gradle）」两条构建链的目录。
+
+**硬性要求**：
+- 任何改动涉及 `#if defined(__ANDROID__)` / `__ANDROID__` 块、`<android/log.h>`、
+  `android/` 下的 Kotlin/Java、或 JNI 边界，**必须**额外执行：
+
+  ```powershell
+  cd MagicBlocks\android
+  .\gradlew.bat clean assembleDebug
+  ```
+
+- **桌面 `EXITCODE=0` 不得作为"可上真机"的证据**，汇报里也不能这么写。
+
+**为什么**：桌面 MSVC 编译时 `#if defined(__ANDROID__)` 整块被预处理掉，
+**里面写错的代码桌面根本编译不到**。实测事故：
+
+```
+vulkan_target.cpp:90: error: use of undeclared identifier 'ANDROID_LOG_WARN'
+```
+
+漏了 `#include <android/log.h>`。桌面两个目标 `EXITCODE=0` 全绿，NDK 直接编译失败。
+成员据此曾声称"可上真机验证"，后自行撤回。
+
+**顺带**：本项目只支持 `assembleDebug`，`assembleRelease` 必然失败——AGP 传
+`CMAKE_BUILD_TYPE=RelWithDebInfo`，`MagicBlocks/CMakeLists.txt:21` 转小写得到
+`relwithdebinfo`，而 `:59`/`:573` 在 `third_party/_install/{vma-v3.5.0,libtess2-v1.0.2}/`
+下找不到该变体目录（只有 `release` 和 `debug`）⇒ `FATAL_ERROR`。
+
+---
+
+## 规则 7：单点证据不得下结论
+
+**适用范围**：一切实测/取证工作（真机读数、性能数据、内存占用、崩溃归因、A/B 对比）。
+
+**硬性要求**：
+- **一次读数不能下结论**；结论必须来自至少两次独立、条件受控的测量，且差异能归因；
+- 对比实验必须**同一构建、同一条件**，且先证明「控制组可复现」再谈「实验组变化」；
+- 数据不自洽时（如分项之和与总量不符、某轮样本量与另一轮不同），**整组作废**，不得挑用；
+- 汇报中必须区分**【已证实】**（有读数、可复现）与**【推断】**（未测、不得当结论用），
+  已证实表里**不许残留已被推翻的条目**。
+
+**为什么**：这个项目上一周出现过至少五例"单点证据导致错误结论"，全部被后续测量推翻：
+
+| 错误结论 | 真相 |
+|---|---|
+| "4,061 MB 显存在驱动侧、应用侧无法溯源" | 只是我们自己的账本没算 VMA；VMA `BlockBytes` 恰好 640 MB |
+| "改 googolplex 后渲染回归，`fails=44`" | 那次是锁屏，`surfaceCreated` 根本没触发；解锁后同一 APK `fails=0` |
+| "`MB_PERF` 埋点不存在，全仓零命中" | 存在于 `EngineSurfaceView.kt:730`，grep 只扫了 C++ 目录 |
+| "门禁脚本判 FREE，设备空闲" | `grep` 命中自己，**只要包名存在就永远 FREE** |
+| "CPU 低 ⇒ 空闲" | `Minimum` 被偶发打盹骗过（样本 `[107,0,74,59.2,48.1]`） |
+
+**共同模式：一个只能返回单一答案的探针。** 疑似"测量工具本身坏了"时，
+**先用已知答案的样本回放一遍**，能区分「现场如此」与「工具如此」。
+
+---
+
 ## 规则索引
 
 | 编号 | 规则 |
@@ -90,8 +166,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-device-free.ps
 | 3 | （待补充） |
 | 4 | 真实设备被占用时，考虑启动 Android Studio 的虚拟设备（AVD）验证结果 |
 | 5 | UI 实现不使用说明性灰色小字或注释，改用 UI 与布局表达说明性功能 |
-| 6 | （待补充） |
-| 7 | （待补充） |
+| 6 | 桌面构建绿 ≠ 可上真机；改到 Android 专属分支必须跑 NDK 构建 |
+| 7 | 单点证据不得下结论；区分【已证实】/【推断】，已证实表不许残留被推翻条目 |
 | 8 | （待补充） |
 
 > 说明：本工作区此前没有 `AGENTS.md`，规则位置按用户编号直接对应，未使用的编号保留占位，新增规则时按编号插入即可；每次改动会由 DSH 在下一次请求时自动发现并注入。
