@@ -101,6 +101,9 @@ bool VulkanRenderDevice::ensure_fallback_index_buffer() {
   page_req.alignment = req.alignment;
   page_req.memory_type_bits = req.memoryTypeBits;
   page_req.device_local = false;
+  // 【t52 t20】用途:fallback 索引缓冲的 CPU 侧直写副本 —— **真需要 CPU 访问**。
+  page_req.purpose = "index";
+  page_req.needs_cpu_access = true;
   auto page = ctx_.allocator->allocate_image_page(page_req);
   if (!page.ok()) {
     destroy_fallback_index_buffer();

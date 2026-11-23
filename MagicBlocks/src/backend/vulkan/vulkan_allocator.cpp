@@ -10,6 +10,9 @@
 #include "backend/vulkan/vulkan_allocator.h"
 
 #include <cstring>
+#include <cstdlib>
+#include <string>
+#include <vector>
 
 // CMake 已按变体给出 VMA 的 -I(third_party/_install/vma-v3.5.0/<variant>/include)。
 // 下面这段是**兜底**:只在 <vk_mem_alloc.h> 真的找不到时才派生一条指向池的相对路径,
@@ -82,8 +85,15 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
+#include <string>
+#include <vector>  // 【t52 t19】log_vma_stats 的桌面分支用 std::fprintf/std::fopen
 #include <string>
 #include <vector>
+
+#if defined(__ANDROID__)
+#include <android/log.h>  // 【t52 t19】log_vma_stats 的 Android 分支用 __android_log_print
+#endif
 
 #include "backend/vulkan/vk_common.h"  // fmt_err / VulkanContext:Vk 类型只在本 TU 出现
 #include "backend/vulkan/vulkan_resource_common.h"  // 页物理内存注册表(sync_page_memory)
@@ -131,12 +141,203 @@ const char* kind_name(MemoryKind k) {
   return "?";
 }
 
+// 【t52 t20】桶页的**用途**分类（写进审计表，回答"这块内存要拿来干什么"）。
+//
+// 与 kind_name 的区别：kind_name 说的是"桶"，purpose 说的是"用途"。
+// 两者大多同名，但语义不同 —— 审计表里要按**用途**判断"是否真的需要 CPU 访问"。
+//   Vertex / Index  → GPU 只读，CPU 只在初始化时写一次（上传后不再碰）
+//   Uniform         → 每帧 CPU 写、GPU 读
+//   Texture         → GPU 采样读
+//   Staging         → CPU 写、GPU 读，**唯一必须常驻 CPU 可访问的桶**
+const char* purpose_of_kind(MemoryKind k) {
+  switch (k) {
+    case MemoryKind::Vertex: return "vertex";
+    case MemoryKind::Index: return "index";
+    case MemoryKind::Uniform: return "uniform";
+    case MemoryKind::Texture: return "texture";
+    case MemoryKind::Staging: return "staging";
+  }
+  return "other";
+}
+
 // M6 报错文案:必须同时出现「需要 / 已有 / 预算」三个数
 // (plans-l1 §6 Allocator.OverBudgetFails 会断言这三个数都在 message 里)。
 std::string budget_message(MemoryKind k, u64 need_this, u64 need_total, u64 have, u64 budget) {
   return std::string("内存预算不足: 需要 ") + std::to_string(need_total) + " 字节(本次 " +
          std::to_string(need_this) + " 字节);已有 " + std::to_string(have) + " 字节;预算 " +
          std::to_string(budget) + " 字节 [桶 " + kind_name(k) + "]";
+}
+
+// 【t52 t19】给一次 VMA allocation 命名。
+//
+// 为什么必须命名：vmaBuildStatsString 的 JSON 里每条 allocation 都会带 pName，
+// 没有名字的话 4 GB 拆出来只能看到一堆没有意义的 VmaAllocation 指针，仍然等于没溯源。
+// 有了名字，JSON 就能直接说"这 48600 KB 是 swapchain.ms[2]，那 24300 KB 是 swapchain.depth[1]"。
+//
+// vmaSetAllocationName 会**自己复制**字符串（见 vk_mem_alloc.h "you can free it after this
+// call"），所以传临时 std::string 的 c_str() 是安全的，不必关心生命周期。
+void name_allocation(VmaAllocator vma, VmaAllocation allocation, const char* name) {
+  if (vma == VK_NULL_HANDLE || allocation == VK_NULL_HANDLE || name == nullptr) return;
+  vmaSetAllocationName(vma, allocation, name);
+}
+
+// ---------------------------------------------------------------- t20:请求审计
+//
+// 每一次 vmaAllocateMemory 都留一条记录，回答三件事：
+//   ① 我们**请求**了什么（usage / requiredFlags / preferredFlags）
+//   ② VMA **实际给了**哪个 memoryTypeIndex，以及该类型的真实 propertyFlags
+//   ③ 这次分配**到底需不需要 CPU 访问**（按用途判断，不按代码习惯）
+//
+// 为什么①②要并排记：本机是 UMA，只有 Type0(DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT)
+// 和 Type1(…|HOST_CACHED)，没有"纯 DEVICE_LOCAL、CPU 不可见"的类型。于是
+// `requiredFlags=DEVICE_LOCAL` 这个请求在**纸面上**很克制，实际却把一切都塞进了
+// 带 HOST_COHERENT 的那一类。只有把"请求"和"命中"并排看，这个落差才看得见。
+//
+// 不参与任何分配决策：只有 Impl 里的一根 vector + 在分配后 push 一条。
+struct AllocationAudit {
+  std::string name;      // pName（分配后补，见 record_audit_name）
+  u64 size = 0;          // 请求字节数
+  u32 memory_type_index = 0;
+  u32 usage = 0;         // VmaMemoryUsage（请求）
+  u32 required_flags = 0;
+  u32 preferred_flags = 0;
+  u32 alloc_flags = 0;   // VmaAllocationCreateFlags（请求）
+  u32 actual_flags = 0;  // memoryTypes[memory_type_index].propertyFlags（实际）
+  u32 heap_index = 0;
+  const char* purpose = "other";
+  bool device_local_requested = false;
+  bool needs_cpu_access = false;
+  // 【t52 t20】这条分配是否用了专用 VmaPool（aci.pool != VK_NULL_HANDLE）。
+  // 没有它就无法从审计表直接判断"池到底有没有生效"。
+  bool used_pool = false;
+};
+
+// VkMemoryPropertyFlagBits 的位名（只用于日志，写成位串比数字好读得多）。
+std::string flags_string(u32 f) {
+  std::string s;
+  auto add = [&s](const char* n) {
+    if (!s.empty()) s += '|';
+    s += n;
+  };
+  if (f & 0x1u) add("DEVICE_LOCAL");
+  if (f & 0x2u) add("HOST_VISIBLE");
+  if (f & 0x4u) add("HOST_COHERENT");
+  if (f & 0x8u) add("HOST_CACHED");
+  if (f & 0x10u) add("LAZILY_ALLOCATED");
+  if (f & 0x20u) add("PROTECTED");
+  if (f & 0x40u) add("DEVICE_COHERENT");
+  if (f & 0x80u) add("DEVICE_UNCACHED");
+  if (s.empty()) s = "0";
+  return s;
+}
+
+// VmaMemoryUsage 的短名（只用于日志）。
+const char* usage_name(u32 u) {
+  switch (static_cast<VmaMemoryUsage>(u)) {
+    case VMA_MEMORY_USAGE_UNKNOWN: return "UNKNOWN";
+    case VMA_MEMORY_USAGE_GPU_ONLY: return "GPU_ONLY";
+    case VMA_MEMORY_USAGE_CPU_ONLY: return "CPU_ONLY";
+    case VMA_MEMORY_USAGE_CPU_TO_GPU: return "CPU_TO_GPU";
+    case VMA_MEMORY_USAGE_GPU_TO_CPU: return "GPU_TO_CPU";
+    case VMA_MEMORY_USAGE_CPU_COPY: return "CPU_COPY";
+    case VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED: return "GPU_LAZILY_ALLOCATED";
+    case VMA_MEMORY_USAGE_AUTO: return "AUTO";
+    case VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE: return "AUTO_PREFER_DEVICE";
+    case VMA_MEMORY_USAGE_AUTO_PREFER_HOST: return "AUTO_PREFER_HOST";
+  }
+  return "?";
+}
+
+// 【t52 t20】改造开关。
+//
+// 为什么要开关而不是直接改死：t20 的四项改造必须**一次只改一个**才能归因，而每换
+// 一个都要重新 `gradle clean assembleDebug` 再装机（实测增量构建会产出异常 APK）。
+// 用运行时开关就能同一个包跑多组，把"省了多少"干净地归到某一项上。
+//
+// 通道选择（实测过的三条路，只有第一条能用）：
+//   ✗ setprop / 环境变量：本机 ro.debuggable=0，`adb shell "VAR=x am start"` 的 env
+//     不会传给 app 进程（zygote fork 时环境被重置），wrap.sh 也需要 debuggable。
+//   ✗ adb shell run-as：能进 app 沙箱，但改不了进程启动时的环境。
+//   ✓ 文件标志：app 启动时读 /data/local/tmp/mb_t20_flags.txt。该目录是
+//     drwxrwx--x shell:shell，app 进程作为 other 有 x（可穿过）但**没有 r**，
+//     所以直接 fopen 会 EACCES —— 真正可行的是让 adb 把值 push 进 **app 自己的**
+//     files 目录（app 读自己的数据目录永远有权）。见 t20-one-run.ps1。
+//   读不到文件 ⇒ 全部走默认值 ⇒ 行为与改造前一致（基线）。
+//
+// 文件格式：一行一个 key=value，# 开头是注释。支持的 key：
+//   pool=1            ① 图像专用 pool
+//   block_mb=32       ① pool 块大小（MB）
+//   gpufix=1|2        ③ GPU_ONLY 显式点名 Type1(HOST_CACHED) / Type0(HOST_COHERENT)
+AllocatorConfig apply_t20_flags(const AllocatorConfig& in) {
+  AllocatorConfig c = in;
+#if defined(__ANDROID__)
+  const char* kFlagFiles[] = {"/data/data/com.magicblocks.pad/files/mb_t20_flags.txt",
+                              "/data/user/0/com.magicblocks.pad/files/mb_t20_flags.txt"};
+  std::FILE* f = nullptr;
+  for (const char* path : kFlagFiles) {
+    f = std::fopen(path, "rb");
+    if (f != nullptr) break;
+  }
+  if (f == nullptr) {
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                        "[FLAGS] 未找到 mb_t20_flags.txt（两个候选路径都打不开），全部参数取默认值");
+#else
+    std::fprintf(stderr, "[FLAGS] 未找到 mb_t20_flags.txt，全部参数取默认值\n");
+#endif
+    return c;
+  }
+  char line[160];
+  bool any = false;
+  while (std::fgets(line, sizeof(line), f) != nullptr) {
+    // 去掉行尾 CR/LF
+    for (char* q = line; *q != '\0'; ++q) {
+      if (*q == '\r' || *q == '\n') { *q = '\0'; break; }
+    }
+    char* s = line;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s == '#' || *s == '\0') continue;
+    char key[32] = {};
+    char val[32] = {};
+    if (std::sscanf(s, "%31[^=]=%31s", key, val) != 2) continue;
+    const unsigned long v = std::strtoul(val, nullptr, 10);
+    if (std::strcmp(key, "pool") == 0) {
+      c.image_dedicated_pool = (v != 0);
+      if (c.image_dedicated_pool && c.image_pool_block_size == 0) {
+        c.image_pool_block_size = 32ull * 1024 * 1024;
+      }
+      any = true;
+    } else if (std::strcmp(key, "block_mb") == 0) {
+      if (v > 0 && v <= 512) c.image_pool_block_size = static_cast<u64>(v) * 1024ull * 1024ull;
+      any = true;
+    } else if (std::strcmp(key, "gpufix") == 0) {
+      if (v <= 2) c.gpu_only_memory_type_index = static_cast<u32>(v);
+      any = true;
+    }
+  }
+  std::fclose(f);
+  // 【t52 t20 修】读完必须回显生效值。之前只有 `(void)any;`，一行日志都没有 ——
+  // 于是"flag 文件写没写进去/被没被解析"只能靠猜，而脚本 summary 里的 flags=...
+  // 是**脚本自己的变量**，不是 app 读到的，不能当证据。
+  // 下面这行才是 app 亲自打的：它证明文件真的被打开、key 真的被识别。
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                      "[FLAGS] 已读取 mb_t20_flags.txt: pool=%d block_mb=%llu gpufix=%u "
+                      "parse_ok=%d",
+                      c.image_dedicated_pool ? 1 : 0,
+                      static_cast<unsigned long long>(c.image_pool_block_size / (1024ull * 1024ull)),
+                      static_cast<unsigned>(c.gpu_only_memory_type_index),
+                      any ? 1 : 0);
+#else
+  std::fprintf(stderr, "[FLAGS] 已读取 mb_t20_flags.txt: pool=%d block_mb=%llu gpufix=%u\n",
+               c.image_dedicated_pool ? 1 : 0,
+               static_cast<unsigned long long>(c.image_pool_block_size / (1024ull * 1024ull)),
+               static_cast<unsigned>(c.gpu_only_memory_type_index));
+#endif
+#else
+  (void)c;
+#endif
+  return c;
 }
 
 }  // namespace
@@ -148,6 +349,13 @@ struct VulkanPagingAllocator::Impl {
   // 反向指针:页注册表要按 IMemoryAllocator* 记页,而 Impl 只是它的成员,
   // 所以在 create_page 里需要 owner 才能调 sync_page_memory。
   VulkanPagingAllocator* owner = nullptr;
+
+  // 【t52 t20】请求审计账：每次 vmaAllocateMemory 一条，**永不回收**（只增不减）。
+  // 它是"我们向驱动要过什么"的完整历史，删掉条目就等于删掉证据，所以释放页时不动它。
+  // 只在 log_allocation_audit 里被遍历一次，不进热路径。
+  std::vector<AllocationAudit> audit;
+  // 审计表打印水位：只打上次之后新增的那些（见 log_vma_stats 里的说明）。
+  mutable std::size_t audit_printed = 0;
 
   // ------------------------------------------------------------ 子块表示
   //
@@ -243,6 +451,159 @@ struct VulkanPagingAllocator::Impl {
 
   VmaAllocator vma = VK_NULL_HANDLE;
   bool vma_ready = false;
+  // 【t52 t19】vmaCalculateStatistics 的 memoryType[]/memoryHeap[] 是**定长数组**
+  // (VK_MAX_MEMORY_TYPES / VK_MAX_MEMORY_HEAPS)，必须按设备真实数量只遍历前 N 项。
+  // 这两个数在 create_vma() 里从 AllocatorCreateInfo 记下来（0 表示未知 → 不遍历）。
+  u32 vma_memory_type_count = 0;
+  u32 vma_memory_heap_count = 0;
+
+  // ------------------------------------------------------------ t20:请求审计
+
+  // 在一次**成功**的 vmaAllocateMemory 之后调用，留一条可归因的记录。
+  // 必须放在分配之后：memoryTypeIndex 是 VMA 挑完才有的，请求侧的字段则是我们填的。
+  void record_audit(u32 page_id, u64 size, const VmaAllocationCreateInfo& aci,
+                    const VmaAllocationInfo& info, const char* purpose_,
+                    bool device_local_requested, bool needs_cpu_access,
+                    const char* explicit_name = nullptr) {
+    AllocationAudit a;
+    a.size = size;
+    a.memory_type_index = info.memoryType;
+    a.usage = static_cast<u32>(aci.usage);
+    a.required_flags = static_cast<u32>(aci.requiredFlags);
+    a.preferred_flags = static_cast<u32>(aci.preferredFlags);
+    a.alloc_flags = static_cast<u32>(aci.flags);
+    a.heap_index = 0;
+    a.purpose = (purpose_ == nullptr) ? "other" : purpose_;
+    a.device_local_requested = device_local_requested;
+    a.needs_cpu_access = needs_cpu_access;
+    // 【t52 t20 修】这条分配到底有没有走专用池？之前审计表只打 type=，看不出 pool。
+    // 于是"池有没有生效"只能靠对比 blockBytes 间接猜 —— 而那正是 v2 那轮被骗的方式。
+    // 现在把它记下来，审计表逐行可见。
+    a.used_pool = (aci.pool != VK_NULL_HANDLE);
+    // 实际属性：从物理设备的 memoryTypes 里查，而不是猜。
+    a.actual_flags = 0;
+    if (vma_type_flags != nullptr && info.memoryType < vma_memory_type_count) {
+      a.actual_flags = static_cast<u32>(vma_type_flags[info.memoryType]);
+      if (info.memoryType < VK_MAX_MEMORY_TYPES) a.heap_index = vma_type_heaps[info.memoryType];
+    }
+    if (explicit_name != nullptr && explicit_name[0] != '\0') {
+      // 调用方给的名字已经带了 #<page_id>（见 create_page / allocate_image_page 的
+      // name_allocation 调用），不再追加，否则会出现 "buffer.Vertex#0#0" 这种重复。
+      a.name = explicit_name;
+    } else {
+      a.name = std::string(a.purpose) + "#" + std::to_string(page_id);
+    }
+    audit.push_back(std::move(a));
+  }
+
+  // propertyFlags / heapIndex 的缓存（create_vma 里填）。
+  VkMemoryPropertyFlags vma_type_flags[VK_MAX_MEMORY_TYPES] = {};
+  u32 vma_type_heaps[VK_MAX_MEMORY_TYPES] = {};
+
+  // ------------------------------------------------------------ t20:专用图像池
+  //
+  // 【为什么需要】VMA 默认按 PreferredBlockSize 建块（GPU_ONLY 默认 256 MB）。
+  // t19 实测：block[2] 有 256 MB 的块里只放了 2 次 24,883,200 B（共 47.5 MB）的深度图，
+  // 其余 208.5 MB 是空洞 —— 利用率 18.5%。原因是深度图请求 24,883,200 B(≈23.7 MB)，
+  // VMA 找不到合适的现成块就按 256 MB 要一块新的。
+  //
+  // 修法：给图像页**单独一个 pool**，blockSize 压到刚好够（例如 32 MB），
+  // 让"每次要一块"变成"块就是需求本身"。同时忽略 buffer/image 粒度约束，
+  // 否则 4 KiB 的 granularity 会在块头尾留白。
+  VmaPool image_pool = VK_NULL_HANDLE;
+
+  // 【t52 t20 修】建池三条出路（成功/失败/前置条件不满足）都必须留一行日志。
+  // 之前这里全静默：`pool=1` 那一轮跑出来 blockBytes/blocks/allocs 与基线逐字节相同、
+  // VMA JSON 的 "CustomPools" 是空的，但没有任何一行能区分"池没用上"和"池用了没效果"。
+  // 静默降级正是本报告反复批判的模式，埋点自己不能犯。
+  bool ensure_image_pool() {
+    if (image_pool != VK_NULL_HANDLE) return true;
+    if (!vma_ready || vma == VK_NULL_HANDLE) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_WARN, "MagicBlocks",
+                          "[POOL] 建池失败：VMA 尚未就绪(vma_ready=%d)，回落普通分配",
+                          static_cast<int>(vma_ready));
+#else
+      std::fprintf(stderr, "[POOL] 建池失败：VMA 尚未就绪，回落普通分配\n");
+#endif
+      return false;
+    }
+    if (cfg.image_pool_block_size == 0) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_WARN, "MagicBlocks",
+                          "[POOL] 建池失败：blockSize=0，回落普通分配");
+#else
+      std::fprintf(stderr, "[POOL] 建池失败：blockSize=0，回落普通分配\n");
+#endif
+      return false;
+    }
+
+    VmaPoolCreateInfo pci{};
+    // memoryTypeIndex 必须由我们点名：pool 是"绑定某个内存类型"的，不像 allocation
+    // 那样可以靠 requiredFlags 让 VMA 挑。GPU_ONLY 在本机落 Type0（见 t20 报告），
+    // 所以这里直接点名 Type0；若设备连 Type0 都没有就退回 0 由 VMA 处理。
+    pci.memoryTypeIndex = 0;
+    pci.blockSize = cfg.image_pool_block_size;
+    pci.minBlockCount = 0;
+    // maxBlockCount = 0 ⇒ 无上限（VMA 文档：默认 SIZE_MAX）。这里不人为封顶。
+    pci.maxBlockCount = 0;
+    pci.priority = 1.0f;
+    pci.flags = 0;
+    if (cfg.image_pool_ignore_buffer_image_granularity) {
+      pci.flags |= VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT;
+    }
+    const VkResult r = vmaCreatePool(vma, &pci, &image_pool);
+    if (r != VK_SUCCESS) {
+      image_pool = VK_NULL_HANDLE;
+      // 建不出 pool 不算致命：退回原来的"每次 vmaAllocateMemory 自选块"。
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_ERROR, "MagicBlocks",
+                          "[POOL] 建池失败 r=%d blockSize=%lluKB memoryTypeIndex=0，回落普通分配",
+                          static_cast<int>(r),
+                          static_cast<unsigned long long>(cfg.image_pool_block_size / 1024));
+#else
+      std::fprintf(stderr, "[POOL] 建池失败 r=%d，回落普通分配\n", static_cast<int>(r));
+#endif
+      return false;
+    }
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                        "[POOL] 建池成功 blockSize=%lluKB memoryTypeIndex=0 ignoreGranularity=%d handle=%p",
+                        static_cast<unsigned long long>(cfg.image_pool_block_size / 1024),
+                        (pci.flags & VMA_POOL_CREATE_IGNORE_BUFFER_IMAGE_GRANULARITY_BIT) ? 1 : 0,
+                        reinterpret_cast<void*>(image_pool));
+#else
+    std::fprintf(stderr, "[POOL] 建池成功 blockSize=%lluKB\n",
+                 static_cast<unsigned long long>(cfg.image_pool_block_size / 1024));
+#endif
+    return true;
+  }
+
+  // 【t52 t20】③ 给 GPU_ONLY 分配挑内存类型。
+  //
+  // 本机没有"纯 DEVICE_LOCAL、CPU 不可见"的类型，GPU_ONLY 必然落在带 HOST_VISIBLE
+  // 的类型上。能选的只有 Type0(HOST_COHERENT) 与 Type1(HOST_CACHED)，两者的差别
+  // 对 GPU 侧读写是**缓存属性**而非容量。到底哪个更省/更快只能测，所以这里做成可切换。
+  //
+  // 返回 true 表示"已显式点名"，此时 aci 不再走 requiredFlags 自动挑选。
+  bool apply_gpu_only_type(u32 type_index, const VmaAllocationCreateInfo& aci_unused,
+                           VmaAllocationCreateInfo* out) const {
+    (void)aci_unused;
+    if (type_index == 0 || type_index > 2) return false;
+    if (type_index == 1 && vma_memory_type_count > 1) {
+      out->memoryTypeBits = 1u << 1;
+      out->requiredFlags = 0;
+      out->preferredFlags = 0;
+      return true;
+    }
+    if (type_index == 2) {
+      out->memoryTypeBits = 1u << 0;
+      out->requiredFlags = 0;
+      out->preferredFlags = 0;
+      return true;
+    }
+    return false;
+  }
 
   // ------------------------------------------------------------ 计数
 
@@ -493,6 +854,13 @@ struct VulkanPagingAllocator::Impl {
     if (r != VK_SUCCESS) {
       return Status::OOM(fmt_err("vmaAllocateMemory(整页)", r));
     }
+    // 【t52 t20】记下这次请求与实际落点（见 AllocationAudit 的注释）。
+    // 这里没有局部 device_local 变量：按 page_kind 判断，与上面分支的选择同一口径。
+    const bool is_device = (p->page_kind == resources::PageKind::Device);
+    record_audit(p->id, p->page_size, aci, info, purpose_of_kind(p->kind), is_device,
+                 /*needs_cpu_access=*/!is_device,
+                 (std::string("buffer.") + kind_name(p->kind) + "#" + std::to_string(p->id))
+                     .c_str());
     p->vma_allocation = allocation;
     // 只有 Host 页要常驻映射;设备页不给 CPU 指针(即使驱动给了 pMappedData)。
     if (p->page_kind == resources::PageKind::HostVisible) {
@@ -547,6 +915,9 @@ struct VulkanPagingAllocator::Impl {
     p.slots.push_back(whole);
     Status s = alloc_page_storage(&p);
     if (!s.ok()) return s;
+    // 【t52 t19】命名：桶页 → "buffer.vertex#3" 这样的名字，进 VMA 的 stats JSON。
+    name_allocation(vma, p.vma_allocation,
+                    (std::string("buffer.") + kind_name(kind) + "#" + std::to_string(p.id)).c_str());
     pages.push_back(std::move(p));
     const u32 index = static_cast<u32>(pages.size() - 1);
     buckets[kind_index(kind)].page_idx.push_back(index);
@@ -732,6 +1103,23 @@ struct VulkanPagingAllocator::Impl {
       return Status::InitFailed(fmt_err("vmaCreateAllocator", r));
     }
     vma_ready = true;
+    // 【t52 t19/t20】记下设备真实的 memoryType/memoryHeap 数量与逐类型的 propertyFlags。
+    //
+    // 【不能用 aci.pVulkanFunctions 去查】它指向的是本函数栈上的 vma_funcs，
+    // 生命周期只到 vmaCreateAllocator 返回为止；此后再经这个指针回调就是**悬空**。
+    // 曾经那样写，结果 vkGetPhysicalDeviceMemoryProperties 根本没被调到，
+    // vma_type_flags 全 0，审计表里每一行都印成 actual=0x0[0] —— 一个假的证据。
+    // 现在直接从 loader 拿：Android 上 VMA 本身就是这么解析 1.1 符号的，语义一致；
+    // 桌面端 vkGetPhysicalDeviceMemoryProperties 是直连符号。
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(
+        reinterpret_cast<VkPhysicalDevice>(handles.physical_device), &mp);
+    vma_memory_type_count = mp.memoryTypeCount;
+    vma_memory_heap_count = mp.memoryHeapCount;
+    for (u32 i = 0; i < mp.memoryTypeCount && i < VK_MAX_MEMORY_TYPES; ++i) {
+      vma_type_flags[i] = mp.memoryTypes[i].propertyFlags;
+      vma_type_heaps[i] = mp.memoryTypes[i].heapIndex;
+    }
     propagate_frame_index = cfg.propagate_frame_index_to_vma;
     return Status::Ok_();
   }
@@ -761,12 +1149,15 @@ VulkanPagingAllocator::VulkanPagingAllocator(const AllocatorHandles& handles,
                                              const AllocatorConfig& config)
     : impl_(std::make_unique<Impl>()) {
   impl_->handles = handles;
-  impl_->cfg = config;
+  impl_->cfg = apply_t20_flags(config);
   impl_->owner = this;
 }
 
 VulkanPagingAllocator::~VulkanPagingAllocator() {
   if (!impl_) return;
+  // 【t52 t19】先打一份"归还前"的账本：它应当与最后一次 log_vma_stats 一致，
+  // 若不一致说明中间漏了埋点或有人绕开本分配器分配过。
+  log_vma_stats("dtor-before-free");
   // 逐页把物理存储还掉(纯软件态对应 vector 释放,绑定态对应 vmaFreeMemory),
   // 再销毁 VmaAllocator。顺序反了会让页还回去时 VmaAllocator 已不存在。
   for (Impl::Page& p : impl_->pages) {
@@ -774,6 +1165,9 @@ VulkanPagingAllocator::~VulkanPagingAllocator() {
     impl_->free_page_storage(&p);
   }
   impl_->pages.clear();
+  // 【t52 t19】再打一份"全部归还后"的账本：blockBytes 归零 = VMA 真的把
+  // VkDeviceMemory 还给驱动了；仍有残留就是本分配器有页没还（漏还）的铁证。
+  log_vma_stats("dtor-after-free");
   if (impl_->vma_ready && impl_->vma != VK_NULL_HANDLE) {
     vmaDestroyAllocator(impl_->vma);
     impl_->vma = VK_NULL_HANDLE;
@@ -1443,6 +1837,284 @@ u64 VulkanPagingAllocator::total_page_bytes() const {
   return sum;
 }
 
+// ============================================================================
+// 【t52 t19】VMA 真实账本 —— vmaCalculateStatistics + vmaBuildStatsString
+// ============================================================================
+//
+// 为什么这个函数是**必须**的：t14/t15/t18 反复拿 "GL mtrack 4.5 GB" 去比
+// total_page_bytes() 的 439 MB，然后推断"剩下的在驱动侧、应用侧无法溯源"。
+// 但 total_page_bytes() 只是把 Impl::pages 的 page_size 加起来 —— 那是**我们的记账**，
+// 不是 VMA 的账本。VMA 手里有两个我们从来没问过的数：
+//   · total.blockBytes       —— VMA 实际持有多少 VkDeviceMemory（VMA 以块为单位向驱动要）
+//   · total.allocationBytes  —— 其中多少被某次 allocation 占住（块内的碎片/空洞不算）
+// blockBytes 才是能和 GL mtrack 直接对表的那个数：VMA 的块可能就是驱动侧那几 GB 的来源。
+//
+// 只读：不碰 pages / buckets / stats，不改变任何分配状态。
+//
+// 采样点（沿调用链）：
+//   · SceneRenderer::create_resources 末 —— "只有资源、还没交换链"
+//   · VulkanSwapchain::log_chain_footprint 末 —— "资源 + 本帧交换链"
+//   · ~VulkanPagingAllocator 的 free 前/后 —— 归还前应与最后一次一致；归还后必须归零
+//
+// 返回值 = VMA total.blockBytes（VkDeviceSize 字节），纯软件态返回 0。
+u64 VulkanPagingAllocator::log_vma_stats(const char* tag, bool dump_json) const {
+  const Impl& m = *impl_;
+  if (!m.vma_ready || m.vma == VK_NULL_HANDLE) {
+    // 纯软件态（单测）：没有 VMA 就没有账本，如实报 0 而不是假装有数。
+    return 0;
+  }
+  const char* t = (tag == nullptr) ? "-" : tag;
+
+  VmaTotalStatistics ts{};
+  vmaCalculateStatistics(m.vma, &ts);
+  // VMA 3.5.0 的层级是 VmaTotalStatistics → VmaDetailedStatistics → VmaStatistics：
+  // blockCount/allocationCount/blockBytes/allocationBytes 在 .statistics 里，
+  // unusedRangeCount 在外层。别写成 tot.blockBytes（那是 2.x 的老布局）。
+  const VmaDetailedStatistics& tot = ts.total;
+  const VmaStatistics& tst = tot.statistics;
+
+  const u64 kb = 1024ull;
+  const u64 block_kb = static_cast<u64>(tst.blockBytes) / kb;
+  const u64 alloc_kb = static_cast<u64>(tst.allocationBytes) / kb;
+
+  // ---- 汇总行：total 一行，够回答"4 GB 归谁" ----
+  // 注意 unit=KB；unusedRanges 是块内空着的区间数（不是字节），故意保留原单位。
+#if defined(__ANDROID__)
+  __android_log_print(
+      ANDROID_LOG_INFO, "MagicBlocks",
+      "[VMA] %s total allocs=%llu blocks=%llu blockBytes=%lluKB allocationBytes=%lluKB "
+      "unusedBytes=%lluKB unusedRanges=%llu 我们的页字节=%lluKB 块/页倍数=%llu/100",
+      t, static_cast<unsigned long long>(tst.allocationCount),
+      static_cast<unsigned long long>(tst.blockCount),
+      static_cast<unsigned long long>(block_kb),
+      static_cast<unsigned long long>(alloc_kb),
+      static_cast<unsigned long long>(static_cast<u64>(tst.blockBytes - tst.allocationBytes) / kb),
+      static_cast<unsigned long long>(tot.unusedRangeCount),
+      static_cast<unsigned long long>(total_page_bytes() / kb),
+      static_cast<unsigned long long>(total_page_bytes() ? block_kb * 100ull / (total_page_bytes() / kb) : 0ull));
+#else
+  std::fprintf(stderr,
+               "[VMA] %s total allocs=%llu blocks=%llu blockBytes=%lluKB allocationBytes=%lluKB "
+               "unusedBytes=%lluKB unusedRanges=%llu 我们的页字节=%lluKB 块/页倍数=%llu/100\n",
+               t, static_cast<unsigned long long>(tst.allocationCount),
+               static_cast<unsigned long long>(tst.blockCount),
+               static_cast<unsigned long long>(block_kb),
+               static_cast<unsigned long long>(alloc_kb),
+               static_cast<unsigned long long>(static_cast<u64>(tst.blockBytes - tst.allocationBytes) / kb),
+               static_cast<unsigned long long>(tot.unusedRangeCount),
+               static_cast<unsigned long long>(total_page_bytes() / kb),
+               static_cast<unsigned long long>(total_page_bytes() ? block_kb * 100ull / (total_page_bytes() / kb) : 0ull));
+#endif
+
+  // ---- 【t52 t20】逐条分配审计 ----
+  // 汇总数字回答"一共多少"，这张表回答"每一条向驱动要了什么、实际落在哪、该不该
+  // 要 CPU 访问"。
+  //
+  // 【为什么是"增量打印"而不是"只打一次"或"每次全打"】
+  //   · 只打一次 → 第一次埋点在 create_resources（swapchain 还没建），
+  //     交换链那 8 张图的审计行永远看不到 —— 实测踩过，日志里只有 5 条。
+  //   · 每次全打 → 每次 20 行 × 多次采样，刷屏且淹没关键行。
+  //   → 只打"上次之后新增的那些"（audit_printed 记水位），信息不丢、不重复。
+  if (m.audit_printed < m.audit.size()) {
+    u64 total_req = 0;
+    u64 total_dev_local = 0;
+    u64 total_cpu_access = 0;
+    u64 waste_cpu_access = 0;  // 不需要 CPU 访问却拿到 HOST_VISIBLE 的字节数
+    for (std::size_t i = m.audit_printed; i < m.audit.size(); ++i) {
+      const AllocationAudit& a = m.audit[i];
+      total_req += a.size;
+      if (a.device_local_requested) total_dev_local += a.size;
+      if (a.needs_cpu_access) total_cpu_access += a.size;
+      // 「白要了 CPU 可见性」：用途不需要 CPU 访问，实际却在 HOST_VISIBLE 类型上。
+      if (!a.needs_cpu_access && (a.actual_flags & 0x2u) != 0) waste_cpu_access += a.size;
+#if defined(__ANDROID__)
+      __android_log_print(
+          ANDROID_LOG_INFO, "MagicBlocks",
+          "[ALLOC] t=%s name=%s size=%lluKB type=%u heap=%u "
+          "req(usage=%s required=0x%x preferred=0x%x flags=0x%x) "
+          "actual=0x%x[%s] purpose=%s devlocal=%d needcpu=%d pool=%d",
+          t, a.name.c_str(), static_cast<unsigned long long>(a.size / kb), a.memory_type_index,
+          a.heap_index, usage_name(a.usage), a.required_flags, a.preferred_flags, a.alloc_flags,
+          a.actual_flags, flags_string(a.actual_flags).c_str(), a.purpose,
+          a.device_local_requested ? 1 : 0, a.needs_cpu_access ? 1 : 0, a.used_pool ? 1 : 0);
+#else
+      std::fprintf(stderr,
+                   "[ALLOC] t=%s name=%s size=%lluKB type=%u heap=%u "
+                   "req(usage=%s required=0x%x preferred=0x%x flags=0x%x) "
+                   "actual=0x%x[%s] purpose=%s devlocal=%d needcpu=%d pool=%d\n",
+                   t, a.name.c_str(), static_cast<unsigned long long>(a.size / kb),
+                   a.memory_type_index, a.heap_index, usage_name(a.usage), a.required_flags,
+                   a.preferred_flags, a.alloc_flags, a.actual_flags,
+                   flags_string(a.actual_flags).c_str(), a.purpose,
+                   a.device_local_requested ? 1 : 0, a.needs_cpu_access ? 1 : 0,
+                   a.used_pool ? 1 : 0);
+#endif
+    }
+#if defined(__ANDROID__)
+    __android_log_print(
+        ANDROID_LOG_INFO, "MagicBlocks",
+        "[ALLOC] %s SUMMARY count=%llu totalReq=%lluKB devlocalReq=%lluKB needCpu=%lluKB "
+        "白要HOST_VISIBLE=%lluKB",
+        t, static_cast<unsigned long long>(m.audit.size() - m.audit_printed),
+        static_cast<unsigned long long>(total_req / kb),
+        static_cast<unsigned long long>(total_dev_local / kb),
+        static_cast<unsigned long long>(total_cpu_access / kb),
+        static_cast<unsigned long long>(waste_cpu_access / kb));
+#else
+    std::fprintf(stderr,
+                 "[ALLOC] %s SUMMARY count=%llu totalReq=%lluKB devlocalReq=%lluKB needCpu=%lluKB "
+                 "白要HOST_VISIBLE=%lluKB\n",
+                 t, static_cast<unsigned long long>(m.audit.size() - m.audit_printed),
+                 static_cast<unsigned long long>(total_req / kb),
+                 static_cast<unsigned long long>(total_dev_local / kb),
+                 static_cast<unsigned long long>(total_cpu_access / kb),
+                 static_cast<unsigned long long>(waste_cpu_access / kb));
+#endif
+    // 水位推进到最后：下一次采样只打这之后新增的分配。
+    m.audit_printed = m.audit.size();
+  }
+
+  // ---- 逐 memoryType / 逐 heap ----
+  // memoryTypeCount-memoryHeapCount 由 VMA 在 CreateInfo 里给出（我们没填就由它自己探测）。
+  const u32 mtc = m.vma_memory_type_count;
+  const u32 mhc = m.vma_memory_heap_count;
+  for (u32 i = 0; i < mtc; ++i) {
+    const VmaDetailedStatistics& s = ts.memoryType[i];
+    const VmaStatistics& ss = s.statistics;
+    if (ss.allocationCount == 0 && ss.blockCount == 0) continue;  // 空类型不占日志
+#if defined(__ANDROID__)
+    __android_log_print(
+        ANDROID_LOG_INFO, "MagicBlocks",
+        "[VMA] %s memoryType[%u] allocs=%llu blocks=%llu blockBytes=%lluKB allocationBytes=%lluKB "
+        "unusedBytes=%lluKB",
+        t, i, static_cast<unsigned long long>(ss.allocationCount),
+        static_cast<unsigned long long>(ss.blockCount),
+        static_cast<unsigned long long>(static_cast<u64>(ss.blockBytes) / kb),
+        static_cast<unsigned long long>(static_cast<u64>(ss.allocationBytes) / kb),
+        static_cast<unsigned long long>((static_cast<u64>(ss.blockBytes) - static_cast<u64>(ss.allocationBytes)) / kb));
+#else
+    std::fprintf(stderr,
+                 "[VMA] %s memoryType[%u] allocs=%llu blocks=%llu blockBytes=%lluKB "
+                 "allocationBytes=%lluKB unusedBytes=%lluKB\n",
+                 t, i, static_cast<unsigned long long>(ss.allocationCount),
+                 static_cast<unsigned long long>(ss.blockCount),
+                 static_cast<unsigned long long>(static_cast<u64>(ss.blockBytes) / kb),
+                 static_cast<unsigned long long>(static_cast<u64>(ss.allocationBytes) / kb),
+                 static_cast<unsigned long long>((static_cast<u64>(ss.blockBytes) - static_cast<u64>(ss.allocationBytes)) / kb));
+#endif
+  }
+  for (u32 i = 0; i < mhc; ++i) {
+    const VmaDetailedStatistics& s = ts.memoryHeap[i];
+    const VmaStatistics& ss = s.statistics;
+    if (ss.allocationCount == 0 && ss.blockCount == 0) continue;
+#if defined(__ANDROID__)
+    __android_log_print(
+        ANDROID_LOG_INFO, "MagicBlocks",
+        "[VMA] %s memoryHeap[%u] allocs=%llu blocks=%llu blockBytes=%lluKB allocationBytes=%lluKB",
+        t, i, static_cast<unsigned long long>(ss.allocationCount),
+        static_cast<unsigned long long>(ss.blockCount),
+        static_cast<unsigned long long>(static_cast<u64>(ss.blockBytes) / kb),
+        static_cast<unsigned long long>(static_cast<u64>(ss.allocationBytes) / kb));
+#else
+    std::fprintf(stderr,
+                 "[VMA] %s memoryHeap[%u] allocs=%llu blocks=%llu blockBytes=%lluKB "
+                 "allocationBytes=%lluKB\n",
+                 t, i, static_cast<unsigned long long>(ss.allocationCount),
+                 static_cast<unsigned long long>(ss.blockCount),
+                 static_cast<unsigned long long>(static_cast<u64>(ss.blockBytes) / kb),
+                 static_cast<unsigned long long>(static_cast<u64>(ss.allocationBytes) / kb));
+#endif
+  }
+
+  // ---- 逐块 JSON：detailedMap=VK_TRUE 才有每个 block 的 offset/size ----
+  // 每个 allocation 都带 pName（由 allocation_name() 命名），所以这份 JSON
+  // 能直接把 "哪块 VkDeviceMemory 的哪个 offset、多大、叫什么" 一条条列出来。
+  if (dump_json) {
+    char* json = nullptr;
+    vmaBuildStatsString(m.vma, &json, VK_TRUE);
+    if (json != nullptr) {
+      std::string path;
+#if defined(__ANDROID__)
+      // 落地位置是**试出来的**，四次真机实测都失败，别再试第五个路径：
+      //   1) /data/local/tmp/                  drwxrwx--x shell:shell，app 非 shell 组 → EACCES
+      //   2) files/（/data/user/0/<pkg>/files） app 自己可写，但 adb 侧读不到（见下）
+      //   3) /sdcard/Android/data/<pkg>/files  app 没申请任何存储权限 → 把目录建成 shell:ext_data_rw
+      //      之后 app 写仍然 EACCES
+      // 结论：**路径方案本身不通**，必须由 Java 侧（有 Context / Environment API）给目录。
+      // 这里退化成相对路径 = 进程 cwd = /data/user/0/<pkg>，由 Kotlin 在 debug 包上 chdir 进来，
+      // 再用 root 拥有的 debug 通道 / `run-as` + `adb shell su` 之外的办法取。
+      // 实际采用：走 logcat 的完整 JSON 分片（见下面的 dump_json 分支），文件只是尽力而为。
+      path = "files/mb-vma-stats.txt";
+#else
+      path = "mb-vma-stats.txt";
+#endif
+      std::FILE* f = std::fopen(path.c_str(), "wb");
+      if (f != nullptr) {
+        const std::size_t n = std::strlen(json);
+        const std::size_t wrote = std::fwrite(json, 1, n, f);
+        std::fclose(f);
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                            "[VMA] %s statsString -> %s (%llu bytes, wrote=%llu)", t, path.c_str(),
+                            static_cast<unsigned long long>(n),
+                            static_cast<unsigned long long>(wrote));
+#endif
+      } else {
+#if defined(__ANDROID__)
+        // 打不开不算完：Android 上文件通道本来就是"尽力而为"，真正的取数通道是下面的 logcat 分片。
+        __android_log_print(ANDROID_LOG_WARN, "MagicBlocks",
+                            "[VMA] %s 打不开 %s，改走 logcat 分片", t, path.c_str());
+#else
+        std::fprintf(stderr, "[VMA] %s 打不开 %s，JSON 丢弃\n", t, path.c_str());
+#endif
+      }
+
+#if defined(__ANDROID__)
+      // ---- 取数主通道：把统计 JSON 切片塞进 logcat ----
+      //
+      // 为什么不用文件：这份 JSON 唯一"应用可写 + 宿主可读"的位置在真机上并不存在。
+      // 实测三条路全是 EACCES（app data 被 SELinux 判为 runas 不可读；外部私有目录
+      // 因为本包没申请任何存储权限而只有 shell 自己可写）。logcat 是应用**一定能写**、
+      // 宿主**一定能读**的通道，所以把 JSON 切段打出去，抓下来按序拼回即可。
+      //
+      // 格式：`[VMAJSON] <tag> <seq>/<total> <chunk>`，seq 从 0 起，chunk 是一段原样字符串
+      // （含换行；logcat 会把一段里的换行当多条打印，所以先去掉换行、只留 JSON 的语义字符）。
+      {
+        const char* s = json;
+        const std::size_t total_len = std::strlen(s);
+        // 800 而不是 1800：真机 logcat 对**单条消息**有硬上限（实测 1024 字节，超出直接截断，
+        // 且不报错）。头一次用 1800 就在段间丢了字符，拼回来的 JSON 是坏的。
+        // 800 + 前缀 ≈ 850，离上限留足余量。
+        constexpr std::size_t kChunk = 800;
+        const std::size_t nchunks = (total_len + kChunk - 1) / kChunk;
+        __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "[VMAJSON] BEGIN %s len=%llu chunks=%llu",
+                            t, static_cast<unsigned long long>(total_len),
+                            static_cast<unsigned long long>(nchunks));
+        for (std::size_t idx = 0; idx < nchunks; ++idx) {
+          const std::size_t off = idx * kChunk;
+          const std::size_t len = (total_len - off < kChunk) ? (total_len - off) : kChunk;
+          std::string piece(s + off, len);
+          // logcat 按行切分，段内换行一律换成空格：JSON 里换行只是排版，去掉不影响语义。
+          for (char& c : piece) {
+            if (c == '\n' || c == '\r') c = ' ';
+          }
+          // 段尾补一个 4 位长度校验，拼装侧据此发现"被 logcat 截断"的段。
+          __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "[VMAJSON] %s %llu/%llu %04llu %s", t,
+                              static_cast<unsigned long long>(idx),
+                              static_cast<unsigned long long>(nchunks),
+                              static_cast<unsigned long long>(len), piece.c_str());
+        }
+        __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "[VMAJSON] END %s", t);
+      }
+#endif
+
+      vmaFreeStatsString(m.vma, json);
+    }
+  }
+
+  return static_cast<u64>(tst.blockBytes);
+}
+
 bool VulkanPagingAllocator::page_desc_at(u32 index, resources::PageDesc* out) const {
   if (out == nullptr) return false;
   const Impl& m = *impl_;
@@ -1517,23 +2189,119 @@ VulkanPagingAllocator::allocate_image_page(const ImagePageRequest& req) {
     mem_req.memoryTypeBits = req.memory_type_bits;
 
     VmaAllocationCreateInfo aci{};
-    if (req.device_local) {
-      // 同 create_page:AUTO_* usage 需要分配器带扩展标志,否则 FEATURE_NOT_PRESENT。
-      aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-      aci.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    } else {
-      aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-      aci.requiredFlags =
-          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-      aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                  VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+    // 【t52 t20-②】memoryless 通路。要不到 LAZILY_ALLOCATED 就**回落**到普通
+    // DEVICE_LOCAL，并留日志 —— 不允许"以为省了 291 MB，其实没省"。
+    // 这里不重复检查格式是否支持（那是调用方 create_image 的职责，它才拿得到
+    // VkFormatProperties）；这里只关心"这个 memoryType 我们能不能真拿到"。
+    bool memoryless_active = false;
+    if (req.memoryless && m.vma_ready && m.vma != VK_NULL_HANDLE) {
+      // 先确认设备真的有 LAZILY_ALLOCATED 的 type，否则连试都不必试。
+      bool have_lazy = false;
+      for (u32 i = 0; i < m.vma_memory_type_count && i < VK_MAX_MEMORY_TYPES; ++i) {
+        if ((m.vma_type_flags[i] & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0) {
+          have_lazy = true;
+          break;
+        }
+      }
+      if (have_lazy) {
+        aci.usage = VMA_MEMORY_USAGE_UNKNOWN;
+        aci.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                            VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+        aci.flags = 0;
+        mem_req.memoryTypeBits = req.memory_type_bits;
+        memoryless_active = true;
+      } else {
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_WARN, "MagicBlocks",
+                            "[MEMLESS] %s 请求 memoryless 但本机没有 LAZILY_ALLOCATED 类型，"
+                            "回落普通 DEVICE_LOCAL",
+                            (req.name != nullptr ? req.name : "(unnamed)"));
+#else
+        std::fprintf(stderr,
+                     "[MEMLESS] %s 请求 memoryless 但本机没有 LAZILY_ALLOCATED 类型，"
+                     "回落普通 DEVICE_LOCAL\n",
+                     (req.name != nullptr ? req.name : "(unnamed)"));
+#endif
+      }
+    }
+    if (!memoryless_active) {
+      if (req.device_local) {
+        // 同 create_page:AUTO_* usage 需要分配器带扩展标志,否则 FEATURE_NOT_PRESENT。
+        aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+        aci.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        // 【t52 t20】③ 可切换的内存类型策略（0=现状，1=Type1，2=Type0）。
+        // 只影响"挑哪一类"，不改容量；有没有收益必须实测，见报告。
+        (void)m.apply_gpu_only_type(m.cfg.gpu_only_memory_type_index, aci, &aci);
+        // 【t52 t20】① 图像页走专用 pool（块大小 ≈ 需求本身，不再预留 256 MB）。
+        if (m.cfg.image_dedicated_pool && m.ensure_image_pool()) {
+          aci.pool = m.image_pool;
+        }
+      } else {
+        aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        aci.requiredFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+      }
     }
     VmaAllocation allocation = VK_NULL_HANDLE;
     VmaAllocationInfo info{};
-    const VkResult r = vmaAllocateMemory(m.vma, &mem_req, &aci, &allocation, &info);
+    VkResult r = vmaAllocateMemory(m.vma, &mem_req, &aci, &allocation, &info);
     ++m.stats.vma_alloc_count;  // M5:真实 vma* 调用才 +1
+    if (r != VK_SUCCESS && memoryless_active) {
+      // memoryless 失败不能连带把图像建不出来 —— 退回普通 DEVICE_LOCAL 重试一次，
+      // 并把失败原因和"已回落"一起记下来（否则这条图像会凭空消失）。
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_WARN, "MagicBlocks",
+                          "[MEMLESS] %s LAZILY_ALLOCATED 分配失败(VkResult=%d)，回落普通 "
+                          "DEVICE_LOCAL 重试",
+                          (req.name != nullptr ? req.name : "(unnamed)"), static_cast<int>(r));
+#else
+      std::fprintf(stderr,
+                   "[MEMLESS] %s LAZILY_ALLOCATED 分配失败(VkResult=%d)，回落普通 "
+                   "DEVICE_LOCAL 重试\n",
+                   (req.name != nullptr ? req.name : "(unnamed)"), static_cast<int>(r));
+#endif
+      memoryless_active = false;
+      aci = VmaAllocationCreateInfo{};
+      aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+      aci.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+      (void)m.apply_gpu_only_type(m.cfg.gpu_only_memory_type_index, aci, &aci);
+      if (m.cfg.image_dedicated_pool && m.ensure_image_pool()) {
+        aci.pool = m.image_pool;
+      }
+      r = vmaAllocateMemory(m.vma, &mem_req, &aci, &allocation, &info);
+      ++m.stats.vma_alloc_count;
+    }
     if (r != VK_SUCCESS) return Status::OOM(fmt_err("vmaAllocateMemory(图像页)", r));
+    if (req.memoryless) {
+      // 无论走哪条路，都要在日志里留下"这块最后到底是不是 memoryless"。
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                          "[MEMLESS] %s 结果=%s type=%u size=%lluKB", 
+                          (req.name != nullptr ? req.name : "(unnamed)"),
+                          memoryless_active ? "MEMORYLESS" : "FALLBACK",
+                          static_cast<unsigned>(info.memoryType),
+                          static_cast<unsigned long long>(req.size / 1024));
+#else
+      std::fprintf(stderr, "[MEMLESS] %s 结果=%s type=%u size=%lluKB\n",
+                   (req.name != nullptr ? req.name : "(unnamed)"),
+                   memoryless_active ? "MEMORYLESS" : "FALLBACK",
+                   static_cast<unsigned>(info.memoryType),
+                   static_cast<unsigned long long>(req.size / 1024));
+#endif
+    }
     p.vma_allocation = allocation;
+    // 【t52 t19】命名：调用方没给名字时退化成 "image#<pageid>"。
+    name_allocation(m.vma, allocation,
+                    (req.name != nullptr && req.name[0] != '\0'
+                         ? (std::string(req.name) + "#" + std::to_string(p.id))
+                         : (std::string("image#") + std::to_string(p.id)))
+                        .c_str());
+    // 【t52 t20】请求审计：名字用调用方给的那个（"swapchain.ms"），而不是
+    // record_audit 内部拼的 purpose#id —— 审计表要和 VMA JSON 里的 pName 对得上。
+    m.record_audit(p.id, req.size, aci, info, req.purpose, req.device_local,
+                   req.needs_cpu_access, req.name);
   // 映射:分配时已带 VMA_ALLOCATION_CREATE_MAPPED_BIT,VMA 会把地址写进
   // info.pMappedData。**优先用它**,不要无脑再 vmaMapMemory 一次 —— 那会让
   // MapCount 变成 2,释放时必须还两次,是个纯粹自找的对称负担。

@@ -21,6 +21,8 @@
 // —— 它不写任何 Vk* 类型，只用 AttachmentShape/Format 这类 device 层值类型。
 #include "backend/vulkan/vulkan_render_device.h"
 #include "backend/vulkan/vulkan_swapchain.h"
+// 【t52 t19】只为 log_vma_stats（VMA 真实账本）而引入；纯测量，不参与任何分配决策。
+#include "backend/vulkan/vulkan_allocator.h"
 
 #include "magicblocks_shaders.h"
 
@@ -1302,6 +1304,12 @@ bool SceneRenderer::create_resources(std::string* err) {
   if (!pr.ok()) return fail("创建管线失败: " + pr.message());
   pipeline_ = pr.take();
   pipeline_hash_ = pipeline_->hash();
+
+  // 【t52 t19】资源建完的时刻打一份 VMA 真账本。这是回答"4 GB 归谁"的第二个采样点：
+  // 它比交换链更早（此时还没有任何 MS/深度图），两者的差就是交换链贡献的部分。
+  if (auto* paging = dynamic_cast<backend::VulkanPagingAllocator*>(alloc)) {
+    paging->log_vma_stats("create_resources");
+  }
 
   return true;
 }

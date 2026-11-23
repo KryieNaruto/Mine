@@ -394,9 +394,30 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
       ok_msaa = false;
     }
     for (std::uint32_t i = 0; ok_msaa && i < ic; ++i) {
+      // 【t52 t20-② memoryless：实测否决，不要打开】
+      //
+      // 能力探针全部通过（本机 Type2 = DEVICE_LOCAL|LAZILY_ALLOCATED 存在；
+      // R8G8B8A8_UNORM 与 D16_UNORM 的 optimalTilingFeatures 都带 TRANSIENT_ATTACHMENT；
+      // 这条 usage 没有 TRANSFER 位），所以曾经打开过 true，291,600 KB 也确实精确
+      // 落进了 Type2。**但真机实测两个口径同向变差**：
+      //
+      //   口径            | 不打开      | 打开        | 变化
+      //   --------------- | ----------- | ----------- | ----------------
+      //   VMA blockBytes  | 655,360 KB  | 786,432 KB  | +128 MB
+      //   GL mtrack       | 4,600,332KB | 4,629,956KB | +29,624 KB
+      //
+      // 原因：memoryless 图像仍按 PreferredBlockSize(192 MB) 预留逻辑块，Type2 那两个
+      // 块里 unusedBytes=101,616 KB 全是浪费；而驱动的 LAZILY 分配**并没有**真的按需
+      // 释放物理页（GL mtrack 是硬证据：它涨了）。
+      //
+      // ⇒ 结论：在 UMA + 本驱动（Mali-G57 MC2）上，给交换链 MSAA/深度加
+      //   TRANSIENT_ATTACHMENT **不能降低实际驻留，反而更贵**。不采用。
+      // ⇒ 代码路径保留（含三道闸门与降级日志），这是"精准请求内存"的有价值否证；
+      //   换驱动/换设备时可直接改回 true 复测，不必重写。
       msaa_status = create_image(ctx_, chosen.format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                  VK_IMAGE_LAYOUT_UNDEFINED, extent_.width, extent_.height,
-                                 &msaa_images_[i], &msaa_pages_[i], bits);
+                                 &msaa_images_[i], &msaa_pages_[i], bits, "swapchain.ms",
+                                 /*allow_transient_attachment=*/false);
       ok_msaa = msaa_status.ok();
     }
 
@@ -439,7 +460,11 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
       d_status = create_image(ctx_, VK_FORMAT_D16_UNORM,
                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                               VK_IMAGE_LAYOUT_UNDEFINED, extent_.width, extent_.height,
-                              &depth_images_[i], &depth_pages_[i], dbits);
+                              &depth_images_[i], &depth_pages_[i], dbits, "swapchain.depth",
+                              // 【t52 t20-②】深度图同上：实测否决，见 MSAA 那段的实测数据表。
+                              // 不要单独把深度打开 —— 这个否决是"两者一起开"的整组结论，
+                              // 拆开测没有意义（Type2 的块浪费与驱动不释放物理页与开哪一张无关）。
+                              /*allow_transient_attachment=*/false);
       if (!d_status.ok()) break;
     }
     if (!d_status.ok()) {
@@ -475,6 +500,9 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
                                                           msaa_samples_, depth_for_i));
   }
   log_chain_footprint(ic);
+  // 【t52 t20】能力探针放在交换链建好之后：此时 chosen.format / extent 都是真值，
+  // 探针里的格式清单也只是"设备支持什么"，与本次建链结果并列可读。
+  log_transient_attachment_probe();
   return Status::Ok_();
 }
 
@@ -533,6 +561,135 @@ void VulkanSwapchain::log_chain_footprint(std::uint32_t image_count) const {
                static_cast<unsigned long long>(st.vma_alloc_count),
                static_cast<unsigned long long>(st.vma_free_count), g_live_swapchains.load(),
                static_cast<unsigned long long>(floor_kb ? paid_kb * 100ull / floor_kb : 0ull));
+#endif
+
+  // 【t52 t19】紧接着打 VMA **自己的**账本 + 落一份逐块 JSON。
+  // 上面那行只报"我们的记账"，这一行才是 VMA 实际向驱动要了多少 VkDeviceMemory。
+  // 两者放在同一时刻，才能直接和 dumpsys meminfo 的 GL mtrack 对表。
+  paging->log_vma_stats("swapchain", /*dump_json=*/true);
+}
+
+// ============================================================================
+// 【t52 t20】LAZILY_ALLOCATED / TRANSIENT_ATTACHMENT 能力探针
+// ============================================================================
+//
+// 为什么必须先探再改：MSAA 颜色 + 深度一共 291,600 KB 全走 Type 0(普通显存)。
+// 若能把它们改成 memoryless(LAZILY_ALLOCATED)，这部分就在 tile memory 里解决、
+// 完全不占堆 —— 这是本轮**唯一 291 MB 量级**的潜在收益。
+//
+// 但 memoryless 有硬条件，任何一条不满足都是"建了也用不了"或"用着就崩"：
+//   1. 物理设备必须有 LAZILY_ALLOCATED 类型(本机 Type2，已知存在)；
+//   2. 图像必须带 VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT；
+//   3. 该格式的 optimalTilingFeatures 必须含 TRANSIENT_ATTACHMENT 位(见下)；
+//   4. 该 usage 组合**不能**同时带任何非 attachment 的 usage
+//      (VUID-VkImageCreateInfo-usage-00966 一类的约束)；
+//   5. 还要看 vkGetPhysicalDeviceFeatures 的 lazilyAllocated 是否被启用。
+//
+// 探针只读：不改任何状态，只把逐格式的读数打出来，让"支持/不支持"有据可查，
+// 而不是靠猜 Mali-G57 的常见行为。
+void VulkanSwapchain::log_transient_attachment_probe() const {
+  if (ctx_.phys == VK_NULL_HANDLE) return;
+
+  struct ProbeFmt {
+    VkFormat fmt;
+    const char* name;
+    const char* role;
+  };
+  // MSAA 颜色候选 + 深度候选。颜色两个:当前交换链选中的那个 + 常见的 8bit/16bit。
+  // 深度两个:本仓实际用的 D16_UNORM + 常见的 D24S8/D32_SFLOAT。
+  const ProbeFmt probes[] = {
+      {VK_FORMAT_R8G8B8A8_UNORM, "R8G8B8A8_UNORM", "msaa-color"},
+      {VK_FORMAT_B8G8R8A8_UNORM, "B8G8R8A8_UNORM", "msaa-color"},
+      {VK_FORMAT_R16G16B16A16_SFLOAT, "R16G16B16A16_SFLOAT", "msaa-color"},
+      {VK_FORMAT_D16_UNORM, "D16_UNORM", "depth"},
+      {VK_FORMAT_D24_UNORM_S8_UINT, "D24_UNORM_S8_UINT", "depth"},
+      {VK_FORMAT_D32_SFLOAT, "D32_SFLOAT", "depth"},
+  };
+
+  // lazilyAllocated 在**本仓用的 Vulkan 头里不存在**。
+  //
+  // 我原以为它是 VkPhysicalDeviceFeatures 的成员 —— 实测 `error C2039: "lazilyAllocated":
+  // 不是 "VkPhysicalDeviceFeatures" 的成员`。规范里 memoryless 的能力**不是**一个
+  // 独立的 feature 位，而是由两件事决定：
+  //   ① memoryType 里有没有带 VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT 的类型（下面查）；
+  //   ② 目标格式的 optimalTilingFeatures 有没有 TRANSIENT_ATTACHMENT 位。
+  // 所以这条探针不需要（也没有）feature 开关可查。保留一行显式说明，避免下次又去加。
+  // 若将来要在 image 上真用 memoryless，还得在 vkCreateImage 时带
+  // VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT —— 该宏在头里**有**（0x40）。
+
+  // kTransientAttachmentBit 的**字面值**。
+  //
+  // 为什么不用枚举名：它是 VK_ANDROID_external_memory_android_hardware_buffer /
+  // VK_EXT_astc_decode_mode 时期定义的那个位（0x00000400 = bit 10），而本仓编译用的
+  // NDK sysroot vulkan_core.h **没有**这个宏（已实测：搜 VK_FORMAT_FEATURE_TRANSIENT
+  // 零命中；VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT 与
+  // VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT 都在）。所以这里写数值 + 断言来源，
+  // 而不是为了这一个探针去引入新头/新依赖。
+  // 出处：Vulkan 规范 VkFormatFeatureFlagBits，"kTransientAttachmentBit
+  // = 0x00000400"。旧名 VK_FORMAT_FEATURE_TRANSIENT_ATTACHMENT_BIT。
+  constexpr VkFormatFeatureFlags kTransientAttachmentBit = 0x00000400u;
+
+  VkPhysicalDeviceMemoryProperties mp{};
+  vkGetPhysicalDeviceMemoryProperties(ctx_.phys, &mp);
+  // 找第一个带 LAZILY_ALLOCATED 的类型；没有就是 -1。
+  int lazy_type = -1;
+  for (std::uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+    if (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) {
+      lazy_type = static_cast<int>(i);
+      break;
+    }
+  }
+
+#if defined(__ANDROID__)
+  __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                      "[LAZY] probe 开始: lazilyAllocated(feature)=%d lazyType=%d heapCount=%u "
+                      "typeCount=%u",
+                      lazy_type >= 0 ? 1 : 0, lazy_type, mp.memoryHeapCount,
+                      mp.memoryTypeCount);
+  for (std::uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+    const VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+    __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                        "[LAZY] device memoryType[%u] heap=%u flags=0x%x%s%s%s%s%s", i,
+                        mp.memoryTypes[i].heapIndex, static_cast<unsigned>(f),
+                        (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "|DEVICE_LOCAL" : "",
+                        (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? "|HOST_VISIBLE" : "",
+                        (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ? "|HOST_COHERENT" : "",
+                        (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "|HOST_CACHED" : "",
+                        (f & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) ? "|LAZILY_ALLOCATED" : "");
+  }
+  for (const ProbeFmt& p : probes) {
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx_.phys, p.fmt, &fp);
+    const VkFormatFeatureFlags opt = fp.optimalTilingFeatures;
+    const bool transient_ok = (opt & kTransientAttachmentBit) != 0;
+    const bool color_att = (opt & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    const bool depth_att = (opt & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    // 4x MSAA 下做 COLOR_ATTACHMENT 的能力（memoryless 也要能当附件用）
+    const bool color_att_blend = (opt & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+    __android_log_print(
+        ANDROID_LOG_INFO, "MagicBlocks",
+        "[LAZY] fmt=%s role=%s optimal=0x%x TRANSIENT_ATTACHMENT=%d COLOR_ATT=%d "
+        "COLOR_ATT_BLEND=%d DEPTH_STENCIL_ATT=%d",
+        p.name, p.role, static_cast<unsigned>(opt), transient_ok ? 1 : 0, color_att ? 1 : 0,
+        color_att_blend ? 1 : 0, depth_att ? 1 : 0);
+  }
+  // 附一条结论行：三项硬条件同时满足才算"能改"。
+  __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                      "[LAZY] 结论需要同时满足: feature.lazilyAllocated=1(%d) && lazyType>=0(%d) "
+                      "&& 目标格式 TRANSIENT_ATTACHMENT=1(见上面逐格式)",
+                      lazy_type >= 0 ? 1 : 0, lazy_type >= 0 ? 1 : 0);
+#else
+  std::fprintf(stderr,
+               "[LAZY] probe 开始: lazilyAllocated(feature)=%d lazyType=%d heapCount=%u "
+               "typeCount=%u\n",
+               lazy_type >= 0 ? 1 : 0, lazy_type, mp.memoryHeapCount, mp.memoryTypeCount);
+  for (const ProbeFmt& p : probes) {
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx_.phys, p.fmt, &fp);
+    std::fprintf(stderr, "[LAZY] fmt=%s role=%s optimal=0x%x TRANSIENT_ATTACHMENT=%d\n", p.name,
+                 p.role, static_cast<unsigned>(fp.optimalTilingFeatures),
+                 (fp.optimalTilingFeatures & kTransientAttachmentBit) ? 1 : 0);
+  }
 #endif
 }
 

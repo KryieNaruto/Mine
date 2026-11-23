@@ -126,6 +126,9 @@ VkBuffer make_selftest_index_buffer(const VulkanContext& ctx, std::uint32_t* out
   page_req.alignment = req.alignment;
   page_req.memory_type_bits = req.memoryTypeBits;
   page_req.device_local = false;  // HOST_VISIBLE|COHERENT 且常驻映射
+  // 【t52 t20】用途:顶点/索引缓冲的 CPU 侧直写副本 —— **真需要 CPU 访问**。
+  page_req.purpose = "vertex";
+  page_req.needs_cpu_access = true;
   auto page = ctx.allocator->allocate_image_page(page_req);
   if (!page.ok()) {
     vkDestroyBuffer(ctx.device, buf, nullptr);

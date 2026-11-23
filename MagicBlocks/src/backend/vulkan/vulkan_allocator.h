@@ -71,6 +71,32 @@ struct AllocatorConfig {
   // 初始预取页数:构造时用 reserve_pages 一次性把首组大页要下来(spec §6.2 第 1 条
   // 「进程启动时按预算预留首组大页」)。0 = 不预取。
   u32 initial_pages_per_kind = 0;
+
+  // ---------------------------------------------------------------- t20 精准请求
+  //
+  // 下面四个字段是**改造开关**，各自的默认值 = 改造前的行为，用来做单变量 A/B：
+  // 一次只改一个，真机上测前后，否则省了多少 MB 归不到哪一项头上。
+  // 环境变量 MB_T20=<位组合> 可在真机运行时覆盖（见 vulkan_allocator.cpp 的
+  // t20_flags_from_env），免去为每一项单独出一次包。
+
+  // ① 图像页走**专用 VmaPool**（blockSize 由下项固定），不再用 VMA 全局那套
+  //    PreferredBlockSize=256 MB 的默认块。收益来自"块不再预留 256 MB"。
+  bool image_dedicated_pool = false;
+  // ① 专用 pool 的块大小（字节）。0 = 用 VMA 默认（即不生效）。
+  // 取 max(请求尺寸) 对齐到 64 KiB：VMA 的 pool blockSize 必须 ≥ 单次请求，
+  // 所以设小了会分配失败 —— 这里给 32 MB 足以覆盖 4x MSAA 的 47.5 MB? 不够，见下。
+  u64 image_pool_block_size = 0;
+  // ① 忽略 buffer/image 粒度复用的强制对齐（VMA_POOL_CREATE_IGNORE... 语义），
+  //    让 blockSize 能压到接近实际需求。
+  bool image_pool_ignore_buffer_image_granularity = true;
+
+  // ③ GPU_ONLY 资源的内存类型策略（本机没有"纯 DEVICE_LOCAL、CPU 不可见"的类型，
+  //    所以 GPU_ONLY 也会落进 HOST_VISIBLE 的 Type0）。三选一，用测量决定：
+  //     0 = 现状：GPU_ONLY + requiredFlags=DEVICE_LOCAL（VMA 自选，实测落 Type0）
+  //     1 = 显式点名 Type1（DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED）
+  //     2 = 显式点名 Type0（DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT）
+  //    其余值按 0 处理。1/2 都要求该类型在 memoryTypeBits 允许集合内，否则回退 0。
+  u32 gpu_only_memory_type_index = 0;
 };
 
 // 显式句柄形态:给出三个 Vulkan 句柄即进入 VMA 绑定态。
@@ -169,6 +195,24 @@ class VulkanPagingAllocator final : public resources::IMemoryAllocator {
   // 唯一能读到"本分配器实际付出了多少字节"的口径就是这个函数：
   // 拿它跟 dumpsys meminfo 的 GL mtrack 对齐，才能判断 4.49 GB 是不是本分配器的账。
   u64 total_page_bytes() const;
+
+  // 【t52 t19】**VMA 自己的账本**。
+  //
+  // total_page_bytes() 只是在把本分配器 Impl::pages 里的 page_size 加起来 ——
+  // 那是**我们的记账**，VMA 实际向驱动要了多少 VkDeviceMemory（blockBytes）、
+  // 其中多少被 allocation 占住（allocationBytes）、落在哪个 memoryType/heap，
+  // 它一个字都说不上。VmaAllocator 句柄就一直躺在 Impl::vma 里，
+  // 而 vmaCalculateStatistics / vmaBuildStatsString 一直可用（VMA_STATS_STRING_ENABLED=1），
+  // 之前一次都没调过 —— 这就是「4 GB 在驱动侧、应用侧无法溯源」那句结论的软肋。
+  //
+  // 本方法只读：不改分配策略、不改页大小、不动任何 Page 状态。
+  // 参数 dump_json=true 时额外把 vmaBuildStatsString(detailedMap=VK_TRUE) 的整份
+  // JSON 写盘（Android 走 /data/local/tmp/mb-vma-stats.txt，桌面走当前目录），
+  // JSON 里每个 block 都带 memoryType/heap/offset/size + 每个 allocation 的名字。
+  //
+  // 返回 VMA 的 total.blockBytes（字节，UTF-8），纯软件态返回 0（没有 VMA 就没有账本）。
+  u64 log_vma_stats(const char* tag, bool dump_json = false) const;
+
   bool page_desc_at(u32 index, PageDesc* out) const;
   // 页在哪个桶(页不存在返回 false,kind 保持不变)。
   bool page_kind(u32 page_id, MemoryKind* kind) const;
@@ -200,6 +244,35 @@ class VulkanPagingAllocator final : public resources::IMemoryAllocator {
     u64 alignment = 0;        // VkMemoryRequirements::alignment
     u32 memory_type_bits = 0;  // VkMemoryRequirements::memoryTypeBits
     bool device_local = true;  // true = DEVICE_LOCAL;false = HOST_VISIBLE|COHERENT(读回缓冲)
+    // 【t52 t19】溯源名（可选，可为 nullptr）。会被 vmaSetAllocationName 复制，
+    // 最终出现在 vmaBuildStatsString 的 JSON 里，让"这几十 MB 是哪个资源"一眼可读。
+    // 例如 "swapchain.ms" / "swapchain.depth" / "readback.color"。
+    const char* name = nullptr;
+    // 【t52 t20】用途分类（只用于审计日志，不影响分配）。
+    // 必须是静态字符串常量（不复制、不接管所有权）。
+    // 已知值："vertex" / "index" / "staging" / "texture" / "msaa-color" / "depth" /
+    //         "readback" / "other"。nullptr 按 "other" 记。
+    const char* purpose = nullptr;
+    // 【t52 t20】这次分配**是否真的需要 CPU 访问**。
+    //
+    // 关键区别：`device_local` 说的是"要不要 DEVICE_LOCAL"，`needs_cpu_access` 说的是
+    // "CPU 有没有真去读写这块内存"。两者在 UMA 上会脱钩 —— 本机只有
+    // Type0(DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT) 与 Type1(…|HOST_CACHED)，
+    // 没有"纯 DEVICE_LOCAL、CPU 不可见"的类型，所以 DEVICE_LOCAL 的块照样 HOST_VISIBLE。
+    // 审计时要能分辨"设备本地但 CPU 从不碰"（顶点/索引/MSAA/深度）与
+    // "CPU 真的要写"（staging / 纹理上传 / 读回）。按**用途**判断，不按代码习惯判断。
+    bool needs_cpu_access = false;
+    // 【t52 t20-②】这块图像内存**承诺是 memoryless**（LAZILY_ALLOCATED）。
+    //
+    // 置 true 时分配器要求 requiredFlags 带上 VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT。
+    // 调用方**必须先自己确认**三件事，分配器不替它兜底（因为是否可行取决于 usage 与格式，
+    // 那信息只有建图的人有）：
+    //   1. 设备存在 LAZILY_ALLOCATED 的 memoryType；
+    //   2. 该格式 optimalTilingFeatures 带 TRANSIENT_ATTACHMENT 位；
+    //   3. usage 里没有 TRANSFER_SRC/DST（memoryless 不能做传输源/目的）。
+    // 分配器只负责一件事：要不到 LAZILY_ALLOCATED 就**回落**到普通 DEVICE_LOCAL，
+    // 并在日志里写明"回落"，不静默 —— 否则就成了"以为省了 291 MB，其实没省"。
+    bool memoryless = false;
   };
   struct ImagePageResult {
     u32 page_id = ResourceId::kInvalidPage;

@@ -63,10 +63,26 @@ std::uint32_t find_memory_type(const VulkanContext& ctx, std::uint32_t type_bits
 // samples:MSAA 采样数,缺省 VK_SAMPLE_COUNT_1_BIT(既有调用点因此逐字节不变)。
 // samples > 1 的图像不能当 TransferSrc 读回(Vulkan 禁止非 1 采样图像做
 // vkCmdCopyImageToBuffer),所以 MSAA 通路必须另配一张单采样 resolve 图像。
+//
+// 【t52 t19】name:溯源名(可为 nullptr)。会被原样交给分配器并写进 VMA 的 stats JSON,
+// 让"这几十 MB 是哪个资源"一眼可读(如 "swapchain.ms" / "swapchain.depth")。
+// 放在参数末尾并带缺省值,既有调用点不用改。
+//
+// 【t52 t20-②】allow_transient_attachment:请求 memoryless(LAZILY_ALLOCATED)。
+// 为 true 时本函数会在 usage 里加 VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
+// 并让分配器走 LAZILY_ALLOCATED 的 memoryType。**只在真能省时才生效**,
+// 下面三种情况一律降级为普通图像并打一条日志说明原因(绝不静默):
+//   · 本机没有 LAZILY_ALLOCATED 的 memoryType;
+//   · 该格式的 optimalTilingFeatures 不带 TRANSIENT_ATTACHMENT 位;
+//   · 传入的 usage 里已含 TRANSFER_SRC/DST —— memoryless 图像只能停在
+//     GENERAL / *_ATTACHMENT_OPTIMAL,不能做传输的源或目的。
+// 缺省 false:既有调用点逐字节不变。
 Status create_image(const VulkanContext& ctx, VkFormat fmt, VkImageUsageFlags usage,
                     VkImageLayout initial_layout, std::uint32_t w, std::uint32_t h,
                     VkImage* out_image, std::uint32_t* out_page,
-                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                    const char* name = nullptr,
+                    bool allow_transient_attachment = false);
 
 // OffscreenTarget:纯离屏渲染目标。
 //

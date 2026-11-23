@@ -3,6 +3,15 @@
 
 #include <cstring>
 
+// 【t52 t20】`[MEMLESS]` 降级日志要用 __android_log_print / ANDROID_LOG_WARN。
+// 桌面构建走 std::fprintf 分支，不会用到这个头；但 NDK 构建必须显式包含 ——
+// 漏掉时桌面 MSVC 编译**照样通过**（#if defined(__ANDROID__) 整块被预处理掉），
+// 只有 gradle 的 NDK 构建才报 `use of undeclared identifier 'ANDROID_LOG_WARN'`。
+// 这正是"桌面全绿、真机构建红"的典型盲区：桌面 TU 检查**不能**替代 NDK 构建。
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
+
 #include "backend/vulkan/vulkan_allocator.h"
 #include "backend/vulkan/vulkan_draw.h"
 #include "backend/vulkan/vulkan_resource_common.h"  // to_vk_samples(MSAA 共用唯一一份)
@@ -47,12 +56,57 @@ std::uint32_t find_memory_type(const VulkanContext& ctx, std::uint32_t type_bits
 Status create_image(const VulkanContext& ctx, VkFormat fmt, VkImageUsageFlags usage,
                     VkImageLayout initial_layout, std::uint32_t w, std::uint32_t h,
                     VkImage* out_image, std::uint32_t* out_page,
-                    VkSampleCountFlagBits samples) {
+                    VkSampleCountFlagBits samples, const char* name,
+                    bool allow_transient_attachment) {
   *out_image = VK_NULL_HANDLE;
   *out_page = 0xFFFFFFFFu;
   if (ctx.allocator == nullptr) {
     return Status::InitFailed("create_image: 后端分配器未接入(L1 之后不允许裸分配)");
   }
+
+  // ---- 【t52 t20-②】memoryless 可行性三道闸门 ----
+  //
+  // 全部在**建图之前**判断，任何一道不过就降级为普通图像并留日志。理由：memoryless
+  // 省的是整整 291,600 KB（4×MSAA颜色 194,400 + 4×深度 97,200），但用错会直接崩
+  // 或渲染全黑 —— 那比省内存重要得多，所以判据宁严勿宽。
+  //
+  // 第一道：VK_FORMAT_FEATURE_TRANSIENT_ATTACHMENT_BIT。
+  //   注意 NDK sysroot 的 vulkan_core.h **没有这个宏**（实测 grep 零命中），
+  //   但 VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT(0x40) 与
+  //   VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT(0x10) 都有定义。所以这里用字面值，
+  //   值取自 Vulkan 1.1 规范 VkFormatFeatureFlagBits：
+  //   VK_FORMAT_FEATURE_TRANSIENT_ATTACHMENT_BIT = 0x00000400。
+  constexpr VkFormatFeatureFlags kTransientAttachmentFeature = 0x00000400u;
+  bool memoryless = false;
+  if (allow_transient_attachment) {
+    const char* why = nullptr;
+    // 闸门一：usage 里不能有传输位。memoryless 图像只能处于 GENERAL /
+    // COLOR_ATTACHMENT_OPTIMAL / DEPTH_STENCIL_ATTACHMENT_OPTIMAL，
+    // 做不了 vkCmdCopyImage/vkCmdCopyImageToBuffer 的源或目的。
+    if ((usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0) {
+      why = "usage 里带 TRANSFER_SRC/DST，memoryless 图像不能做传输源/目的";
+    } else {
+      VkFormatProperties fp{};
+      vkGetPhysicalDeviceFormatProperties(ctx.phys, fmt, &fp);
+      // 闸门二：格式本身得支持 transient attachment。
+      if ((fp.optimalTilingFeatures & kTransientAttachmentFeature) == 0) {
+        why = "该格式不支持 VK_FORMAT_FEATURE_TRANSIENT_ATTACHMENT";
+      }
+    }
+    if (why == nullptr) memoryless = true;
+    if (!memoryless) {
+#if defined(__ANDROID__)
+      __android_log_print(ANDROID_LOG_WARN, "MagicBlocks",
+                          "[MEMLESS] %s 降级为普通图像，原因: %s",
+                          (name != nullptr ? name : "(unnamed)"), why);
+#else
+      std::fprintf(stderr, "[MEMLESS] %s 降级为普通图像，原因: %s\n",
+                   (name != nullptr ? name : "(unnamed)"), why);
+#endif
+    }
+  }
+  VkImageUsageFlags effective_usage = usage;
+  if (memoryless) effective_usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 
   VkImageCreateInfo ici{};
   ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -63,7 +117,7 @@ Status create_image(const VulkanContext& ctx, VkFormat fmt, VkImageUsageFlags us
   ici.arrayLayers = 1;
   ici.samples = samples;
   ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-  ici.usage = usage;
+  ici.usage = effective_usage;
   ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   ici.initialLayout = initial_layout;
   VkResult r = vkCreateImage(ctx.device, &ici, nullptr, out_image);
@@ -79,6 +133,21 @@ Status create_image(const VulkanContext& ctx, VkFormat fmt, VkImageUsageFlags us
   page_req.alignment = req.alignment;
   page_req.memory_type_bits = req.memoryTypeBits;
   page_req.device_local = true;
+  page_req.name = name;  // 【t52 t19】溯源名(可为 nullptr)
+  // 【t52 t20】用途分类 + 是否真需 CPU 访问。这里的图像全都是附件/采样源：
+  // 颜色附件、深度附件、只采样纹理 —— GPU 读或写，CPU 一律不碰。
+  // 具体用途由 name 决定（"swapchain.ms" / "swapchain.depth" / 其它→"texture"）。
+  if (name != nullptr && std::strstr(name, "swapchain.ms") != nullptr) {
+    page_req.purpose = "msaa-color";
+  } else if (name != nullptr && std::strstr(name, "swapchain.depth") != nullptr) {
+    page_req.purpose = "depth";
+  } else {
+    page_req.purpose = "texture";
+  }
+  page_req.needs_cpu_access = false;
+  // 【t52 t20-②】上面三道闸门过了才把 memoryless 交给分配器；否则它保持普通路径。
+  page_req.memoryless = memoryless;
+  if (memoryless) page_req.purpose = "memoryless-attachment";
   auto page = ctx.allocator->allocate_image_page(page_req);
   if (!page.ok()) {
     vkDestroyImage(ctx.device, *out_image, nullptr);
@@ -256,6 +325,12 @@ Status OffscreenTarget::readback_rgba8(std::uint8_t* out, std::size_t size_bytes
     page_req.alignment = req.alignment;
     page_req.memory_type_bits = req.memoryTypeBits;
     page_req.device_local = false;  // HOST_VISIBLE|COHERENT,CPU 可读
+    page_req.name = "readback.color";  // 【t52 t19】进 VMA stats JSON 的可读名
+    // 【t52 t20】用途:读回缓冲 —— **真需要 CPU 访问**(CPU 要读像素)。
+    // 注意:读写模式是"GPU 写、CPU 读",规范上应优先 HOST_CACHED 而不是 HOST_COHERENT。
+    // 本设备 Type1 = DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED 正好对应,见改造③。
+    page_req.purpose = "readback";
+    page_req.needs_cpu_access = true;
     auto page = ctx_.allocator->allocate_image_page(page_req);
     if (!page.ok()) {
       vkDestroyBuffer(ctx_.device, buf, nullptr);

@@ -123,6 +123,12 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
   // 判读：活页字节 ≈ 下限而 meminfo 仍暴涨 ⇒ 不在本分配器账上（VMA 块/驱动侧）；
   //       活页字节本身就是 GB 级 ⇒ 重复分配或 release_image_page 没还真。
   void log_chain_footprint(std::uint32_t image_count) const;
+  // 【t52 t20】LAZILY_ALLOCATED / TRANSIENT_ATTACHMENT 能力探针（只读，不改状态）。
+  //
+  // 打三件事：设备 feature、逐 memoryType 的真实 flags、逐格式的
+  // optimalTilingFeatures（重点看 VK_FORMAT_FEATURE_TRANSIENT_ATTACHMENT_BIT）。
+  // MSAA 颜色 + 深度共 291,600 KB 全在 Type0；能否改 memoryless 完全取决于这份读数。
+  void log_transient_attachment_probe() const;
   std::size_t swapchain_image_count() const { return views_.size(); }
   std::size_t msaa_image_count() const { return msaa_images_.size(); }
   // 越界返回 0（0 不是合法的 VkImage 句柄值）。
