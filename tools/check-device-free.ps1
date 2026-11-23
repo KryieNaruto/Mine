@@ -106,9 +106,20 @@ for ($i = 0; $i -lt $CpuSamples; $i++) {
 $cpu = -1.0
 $cpuNote = 'n/a'
 if ($cpus.Count -gt 0) {
-    $cpu = ($cpus | Measure-Object -Minimum).Minimum
     $cpuMax = ($cpus | Measure-Object -Maximum).Maximum
-    $cpuNote = "min=${cpu}% max=${cpuMax}% n=$($cpus.Count) [$($cpus -join ',')]"
+    # 【2026-11-23 修正之 4】原来取 Minimum，是错的：
+    # 实测样本 [107, 0, 74, 59.2, 48.1] 里有**一个** 0（应用在两次忙之间打盹），
+    # Minimum=0 ⇒ 判 FREE，而该应用实际在持续渲染 48~107% CPU。
+    # 反之取 Maximum 也错：一次瞬时尖峰（如切前台那一下 107%）会把一台真空闲的机器判 BUSY。
+    # 正解取**中位数**：对偶发打盹和偶发尖峰都稳健。
+    $sorted = $cpus | Sort-Object
+    $n = $sorted.Count
+    if ($n % 2 -eq 1) {
+        $cpu = $sorted[[int](($n - 1) / 2)]
+    } else {
+        $cpu = ($sorted[$n / 2 - 1] + $sorted[$n / 2]) / 2.0
+    }
+    $cpuNote = "median=${cpu}% max=${cpuMax}% n=$n [$($cpus -join ',')]"
 }
 
 # 阈值 5%：完全静止的挂在后台的界面通常 0.0；真在画/在滚会明显高于此。
