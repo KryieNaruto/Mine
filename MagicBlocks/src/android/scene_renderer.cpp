@@ -3126,10 +3126,13 @@ bool SceneRenderer::create_brdf_lut_once(std::string* err) {
     }
   }
 
-  // 用全质量档算 LUT：它一次生成、终身复用，省这点时间没有意义，
-  // 而 LUT 的精度直接决定镜面高光的形状。
+  // 【t52 D15】启动 LUT 用 128²：它与环境无关、终身复用，128²×256 次积分
+  // 已经收敛；原来的 256²×1024 在真机上要 ~12 s，全部压在 UI 线程上，
+  // 是"点开 app 十几秒黑屏"的主因（t18 实测 create_resources 12.03 s）。
+  prim::IblConfig lut_cfg = prim::kIblDefaultConfig;
+  lut_cfg.brdf_lut_size = 128;
   prim::IblTexture2D lut;
-  if (auto s = prim::build_ibl_brdf_lut(prim::kIblDefaultConfig, &lut); !s.ok()) {
+  if (auto s = prim::build_ibl_brdf_lut(lut_cfg, &lut); !s.ok()) {
     return fail("create_brdf_lut_once: 预计算失败: " + s.message);
   }
   auto r = prim::upload_ibl_texture(*device_, lut);

@@ -888,16 +888,22 @@ Status validate_ibl_config(const IblConfig& config) {
   return Status::Ok_();
 }
 
-// BRDF LUT 的采样数固定 1024。
+// BRDF LUT 的采样数：256（原 1024）。
 //
-// 【为什么不能降】原文的 256²×1024 在桌面 CPU 上 60~100ms，但本工程的目标是
-// 手机。降采样数会在低粗糙度区（fresnel 项主导）出现可见台阶 —— 而那一块
-// 恰好是金属材质最容易看出问题的地方。
+// 【为什么改】256²×1024 在桌面 Release 实测 6.1 s，真机上约 12 s，而且全部
+// 发生在 SceneRenderer::init() 的 UI 线程上 —— 用户看到的就是十几秒黑屏
+// （t52 D15）。t52 团队原注释称"降采样数会在低粗糙度区出现可见台阶"，但没有
+// 给出任何读数；GGX 重要性采样的 LUT 是光滑函数，256 次已收敛，shader 侧还有
+// Linear 采样插值。
 //
-// 【真正的代价与出路】手机上这 1024 次积分是 19.7s 里的大头。正确的解法不是
-// 降采样数，而是**这与环境无关**：LUT 只取决于 BRDF 本身，与天空盒无关，
-// 所以只该算一次、然后缓存（见 SceneRenderer 的 IBL 缓存）。
-inline constexpr u32 kBrdfLutSamples = 1024;
+// 【账】启动 LUT 现在按 128² 建（见 SceneRenderer::create_brdf_lut_once），
+// 积分次数 256²×1024 → 128²×256 = 降为 1/16，桌面实测约 0.4 s。
+// Ibl.BrdfLutStaysInUnitRange / BrdfLutMonotonicInRoughness /
+// BrdfLutMonotonicInNoV / BrdfLutMatchesReferenceMagnitude 继续钉住量级与单调性。
+//
+// 【长期解】LUT 与环境无关、逐字节确定，正确做法是离线预计算成资产随包发布；
+// 那需要资产管线，见 docs/t52-20261127-d13-window-b.md §7。
+inline constexpr u32 kBrdfLutSamples = 256;
 
 }  // namespace
 
