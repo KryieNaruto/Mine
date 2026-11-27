@@ -57,6 +57,10 @@ BLASTBufferQueue 开始刷 `Failed to acquire a buffer, err=NO_BUFFER_AVAILABLE`
       (`= session.attachSurface(` 或 `val x = session.attachSurface(`)。
       丢掉之后"建链失败"与"建链成功"下游完全无法区分。
 
+  R5  **销毁路径不得在线程未退出时拆链**:`surfaceDestroyed` / `dispose` 的函数体
+      在调用 `detachSurface(` / `session.destroy(` 之前,必须有一个
+      `renderThread != null` 的守卫,且守卫分支内以裸 `return` 结束。
+
 == 判定口径的三处**故意窄化**(避免把正确写法判红) ==
 
   · **只认调用,不认定义**。`MbRenderer.kt` 里的 `fun attachSurface(...)` 是 JNI
@@ -83,7 +87,7 @@ BLASTBufferQueue 开始刷 `Failed to acquire a buffer, err=NO_BUFFER_AVAILABLE`
 
 == 撞车豁免 ==
 
-无。R1~R4 没有任何合法的反例 —— 这个工程的交换链生命周期只有一条路。
+无。R1~R5 没有任何合法的反例 —— 这个工程的交换链生命周期只有一条路。
 """
 import ast
 import re
@@ -284,6 +288,34 @@ def check_file(path: Path) -> list[str]:
                 f"这正是 D1 的现形。重建必须无条件走单一入口。"
             )
 
+    # R5:surfaceDestroyed / dispose 在线程没停干净时不得销毁 native 侧。
+    #
+    # 判据:这两个函数体内第一次出现 detachSurface( / session.destroy( 之前,
+    # 必须有一个 `renderThread != null` 的守卫,并且守卫与销毁语句之间有一条
+    # 裸 `return` —— 即"线程还在就提前返回,不往下销毁"。
+    for name, start, end in function_bodies(clean):
+        if name not in ("surfaceDestroyed", "dispose"):
+            continue
+        destroy_lines = [
+            k for k in range(start, end + 1)
+            if DETACH_CALL in lines[k] or "session.destroy(" in lines[k]
+        ]
+        if not destroy_lines:
+            continue
+        first_destroy = destroy_lines[0]
+        guard = None
+        for k in range(start, first_destroy):
+            if "renderThread != null" in lines[k]:
+                guard = k
+        if guard is None or not any(
+            BARE_RETURN.match(lines[k]) for k in range(guard + 1, first_destroy)
+        ):
+            problems.append(
+                f"{path}:{first_destroy+1}: [R5] 函数 `{name}` 在销毁 native 侧之前"
+                f"没有 `renderThread != null` + 早退守卫 —— 渲染线程卡在 present 时"
+                f"销毁交换链/窗口会让它 use-after-free(D13)。"
+            )
+
     # R3:建链调用点必须收敛到一处。
     if path.name == "EngineSurfaceView.kt" and len(rebuild_entry_functions) > 1:
         where = ", ".join(f"`{n}`(第 {l} 行)" for n, l in rebuild_entry_functions)
@@ -312,9 +344,9 @@ def main() -> int:
             print("  " + p)
         return 1
 
-    print(f"[D1D13] OK 交换链重建已收敛为单一入口: 扫描 {len(files)} 个 Kotlin 文件,")
+    print(f"[D1D13] OK 交换链重建/销毁路径已收敛: 扫描 {len(files)} 个 Kotlin 文件,")
     print("[D1D13]    未发现\"建新链不拆旧链\"、\"按尺寸跳过重建\"、\"多处置建链\"、")
-    print("[D1D13]    \"丢弃 attachSurface 返回值\" 四类问题。")
+    print("[D1D13]    \"丢弃 attachSurface 返回值\"、\"线程未退出就销毁\" 五类问题。")
     return 0
 
 

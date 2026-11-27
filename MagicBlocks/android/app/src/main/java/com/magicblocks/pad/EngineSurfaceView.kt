@@ -293,13 +293,24 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         // （见它的注释）：那一刻 `mb-render` 还卡在 QueuePresentKHR 里等 BufferQueue 的
         // fence，用着**这一块** surface。此时 detach 就是 use-after-free。
         // 先只观测不改行为，把"到底会不会停不干净"变成真机可直读的事实。
-        val stuck = renderThread
-        if (stuck != null) {
+        // 【t52 D13 窗口 B，2026-11-24】线程没停下来时**绝不 detach**。
+        //
+        // stopRenderThread() 在 join 超时时会**故意保留** renderThread 引用：那一刻
+        // `mb-render` 还卡在 QueuePresentKHR 里等 BufferQueue 的 fence，而它正用着
+        // **这一块** surface。detachSurface() → swapchain_.reset() → ANativeWindow_release
+        // 会把 present 正在使用的窗口释放掉，崩溃点就是
+        // Fence::waitForever ← BufferQueueProducer::queueBuffer ← QueuePresentKHR。
+        //
+        // 不 detach 时窗口引用仍被 session 持有，在飞的那次 present 能正常走完；
+        // 线程退出后的下一次 surface 事件会走 rebuildSurface 的“先拆后建”清理旧链
+        // （attach_surface 入口本来就会先 swapchain_.reset()）。
+        if (renderThread != null) {
             Log.e(
                 MbRenderer.TAG,
-                "surfaceDestroyed：渲染线程 5s 内未退出（仍在 present 中），本次照样 detach —— " +
-                    "这是 D13 的待证实窗口，抓这段日志即可确认"
+                "surfaceDestroyed：渲染线程 5s 内未退出（仍在 present 中），" +
+                    "本次不 detach —— 避免释放它正在使用的 ANativeWindow（D13）"
             )
+            return
         }
         session.detachSurface()
         surfaceLeftAttached = false
@@ -1676,6 +1687,17 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     fun dispose() {
         stopMotion()
         stopRenderLoop()
+        // 【t52 D13 窗口 B】同 surfaceDestroyed：线程还在 present 里时销毁会话，
+        // 会在 SceneRenderer 析构里释放它正在使用的 ANativeWindow。
+        // 极端情况下把释放推迟到进程退出，好过崩溃。
+        if (renderThread != null) {
+            Log.e(
+                MbRenderer.TAG,
+                "dispose：渲染线程 5s 内未退出（仍在 present 中），本次不销毁引擎 —— " +
+                    "避免释放它正在使用的 ANativeWindow（D13）"
+            )
+            return
+        }
         session.destroy()
         // 会话已整体销毁，"有没有挂着交换链"这件事不再成立。
         // 不复位的话，若之后还有一次 surfaceChanged 落到这个已销毁的 session 上，
