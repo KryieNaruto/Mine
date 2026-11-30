@@ -566,6 +566,11 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         // 对 sky 那条"只靠内建序号出图"的路径，绑 0,1,2 恰好就是它要的语义。
         if (bound_vertex_bindings.find(0) == bound_vertex_bindings.end() &&
             current_pipeline_binds_location0) {
+          // 兜底缓冲内容是 0..N-1。它对"单序号注入流"（1 个 uint、stride 4，如 sky）
+          // 语义正确；对 {vertexIndex,instanceIndex} 交错流（2 个 uint、stride 8）
+          // 只能保证"binding 有东西"，内容不对 —— 真实绘制入口必须自己绑载体并摊平
+          // 成 draw(顶点数×实例数, 1)。运行期不做拦截：同步/槽位类用例会故意空手绘制，
+          // 它们不关心像素，拦下来会把两类契约混在一起。
           if (fallback_index_vb == VK_NULL_HANDLE) {
             s = fail_cmd(idx, "draw",
                          ": 管线需要顶点 binding 0 但调用方没绑，且设备没有兜底索引缓冲"

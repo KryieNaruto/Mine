@@ -131,7 +131,17 @@ class PrimitiveRenderer final : public IPrimitiveRenderer {
   // ------------------------------------------------------------ 实例化绘制（R-SK-11 / A11）
 
   Status draw_mesh_instanced(resources::ICommandList& cmd, u64 pipeline_key, const IMesh* mesh,
-                             const InstanceAttribs* instances, u32 instance_count) override {
+                             const InstanceAttribs* instances, u32 instance_count,
+                             const DrawUniformBinding* uniforms, u32 uniform_count) override {
+    if (uniform_count > 0 && uniforms == nullptr) {
+      return Status::Invalid("draw_mesh_instanced: uniform_count>0 但 uniforms 为空");
+    }
+    for (u32 i = 0; i < uniform_count; ++i) {
+      if (uniforms[i].buffer == nullptr) {
+        return Status::Invalid("draw_mesh_instanced: 第 " + std::to_string(i) +
+                               " 个 UBO 的 buffer 为空");
+      }
+    }
     if (mesh == nullptr) {
       return Status::Invalid("draw_mesh_instanced: mesh 为空");
     }
@@ -174,6 +184,15 @@ class PrimitiveRenderer final : public IPrimitiveRenderer {
       return Status(s.code, std::string("draw_mesh_instanced: bind_pipeline: ") + s.message);
     }
     ++stats_.pipeline_binds;
+
+    // 帧级 UBO：必须在 bind_pipeline 之后（命令层契约），在 draw 之前。
+    for (u32 i = 0; i < uniform_count; ++i) {
+      s = cmd.bind_uniform_buffer(uniforms[i].buffer->id(), uniforms[i].binding);
+      if (!s.ok()) {
+        return Status(s.code, std::string("draw_mesh_instanced: bind_uniform_buffer(") +
+                                  std::to_string(uniforms[i].binding) + "): " + s.message);
+      }
+    }
 
     s = cmd.bind_vertex_buffer(vb->id(), 0, 0);
     if (!s.ok()) return s;

@@ -113,9 +113,11 @@ res::u32 assign_reflected_slots(res::PipelineDesc* d,
 //   - 缓冲必须是 BufferUsage::Uniform，且要先 reserve_pages(Uniform)。
 //
 // 缓冲以 unique_ptr 出参交出：命令流只记句柄，缓冲必须活到 submit 之后。
-dev::Status bind_frame_ubo(res::ICommandList& cmd, res::u32 binding, const void* data,
-                           std::size_t bytes, dev::IRenderDevice& device,
-                           std::unique_ptr<res::IBuffer>* owner) {
+//
+// 只上传、不绑定：返回的缓冲交给调用方，由通用绘制（draw_mesh_instanced 的
+// uniforms 参数）在 bind_pipeline 之后绑定。
+dev::Status upload_frame_ubo(const void* data, std::size_t bytes, dev::IRenderDevice& device,
+                             std::unique_ptr<res::IBuffer>* owner) {
   res::IMemoryAllocator* alloc = device.memory_allocator();
   if (alloc == nullptr) {
     return dev::Status::Invalid("UBO: 设备没有内存分配器");
@@ -139,9 +141,16 @@ dev::Status bind_frame_ubo(res::ICommandList& cmd, res::u32 binding, const void*
   if (!b.ok()) return b.status();
   if (auto us = b.value()->upload(buf.data(), size); !us.ok()) return us;
   b.value()->flush_pending();
-  if (auto bs = cmd.bind_uniform_buffer(b.value()->id(), binding); !bs.ok()) return bs;
   *owner = std::move(b.value());
   return dev::Status::Ok_();
+}
+
+dev::Status bind_frame_ubo(res::ICommandList& cmd, res::u32 binding, const void* data,
+                           std::size_t bytes, dev::IRenderDevice& device,
+                           std::unique_ptr<res::IBuffer>* owner) {
+  const dev::Status up = upload_frame_ubo(data, bytes, device, owner);
+  if (!up.ok()) return up;
+  return cmd.bind_uniform_buffer(owner->get()->id(), binding);
 }
 
 // 场景管线：开深度测试 + 写、剔除背面。
@@ -504,8 +513,7 @@ class BlockRenderer final : public IBlockRenderer {
       return dev::Status::Invalid("record_frame: set_scissor 失败: " + s.message);
     }
 
-    // push constant 必须在**已绑定管线**之后推（录制期校验）。
-    // draw_mesh_instanced 自己会绑管线，所以这里先显式绑一次再推。
+    // 本帧常量放进 UBO；管线绑定由 draw_mesh_instanced 负责（先绑管线再绑 UBO）。
     struct ScenePC {
       float view_proj[16];
       float normal_matrix[16];
@@ -522,10 +530,6 @@ class BlockRenderer final : public IBlockRenderer {
     pc.normal_matrix[10] = 1.0f;
     pc.normal_matrix[15] = 1.0f;
 
-    if (auto s = cmd.bind_pipeline(scene_pipeline_.get(), kScenePipelineKey); !s.ok()) {
-      return dev::Status::Invalid("record_frame: bind_pipeline(scene) 失败: " + s.message);
-    }
-    ++stats_.pipeline_binds;
     // 【t34 B】view_proj + normal_matrix 从 push constant 改成 UBO（binding 0）。
     //
     // 每帧一次：record_frame 每帧只走这里一遍，写入落在当前 in-flight 帧共享的
@@ -533,13 +537,14 @@ class BlockRenderer final : public IBlockRenderer {
     // 本路径成立（128B 常量对整帧的所有积木都一样）。
     //
     // 缓冲交给调用方保管：命令流只记句柄，submit 之前析构 = 描述符指向已释放内存。
+    //
+    // UBO 只上传；绑定交给 draw_mesh_instanced 在 bind_pipeline 之后做。
     {
-      if (auto s = bind_frame_ubo(cmd, /*binding=*/0, &pc, sizeof(pc), *device_,
-                                  &scene_ubo_);
-          !s.ok()) {
-        return dev::Status::Invalid("record_frame: 绑定场景 UBO 失败: " + s.message);
+      if (auto s = upload_frame_ubo(&pc, sizeof(pc), *device_, &scene_ubo_); !s.ok()) {
+        return dev::Status::Invalid("record_frame: 上传场景 UBO 失败: " + s.message);
       }
     }
+    const mbp::DrawUniformBinding scene_ubo_binding{scene_ubo_.get(), /*binding=*/0};
 
     // ---- 网格底面（BL-7）----
     if (desc.draw_grid_plane && plane_mesh_ != nullptr) {
@@ -560,7 +565,8 @@ class BlockRenderer final : public IBlockRenderer {
       inst.roughness = 0.9f;
       inst.metallic = 0.0f;
       if (auto s = primitive_renderer()->draw_mesh_instanced(cmd, kScenePipelineKey, plane_mesh_.get(),
-                                                             &inst, 1); !s.ok()) {
+                                                             &inst, 1, &scene_ubo_binding, 1);
+          !s.ok()) {
         return dev::Status::Invalid("record_frame: 地面 draw 失败: " + s.message);
       }
       ++stats_.draw_calls;
@@ -581,7 +587,7 @@ class BlockRenderer final : public IBlockRenderer {
       ++stats_.shape_groups;
       if (auto s = primitive_renderer()->draw_mesh_instanced(
               cmd, kScenePipelineKey, shape_mesh_[i].get(), inst.data(),
-              static_cast<u32>(inst.size()));
+              static_cast<u32>(inst.size()), &scene_ubo_binding, 1);
           !s.ok()) {
         return dev::Status::Invalid("record_frame: 外形 " +
                                     std::string(block_shape_name(static_cast<BlockShape>(i))) +

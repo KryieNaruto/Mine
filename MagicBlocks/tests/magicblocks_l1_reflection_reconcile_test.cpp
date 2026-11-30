@@ -667,3 +667,40 @@ TEST(VertexAttributeName, LocationIsTheOnlyIdentityEnginesMayUse) {
   }
 }
 
+// ==================== UBO 成员表逐字段对账（规则 1 的闭合点） ====================
+
+TEST(UniformBlockDecl, DeclaredFieldLayoutMatchesReflection) {
+  // 正向：l3SceneVS 的 UBO（set=0 binding=0）在 .slang 里是
+  //   +0  view_proj     float4x4（64B）
+  //   +64 normal_matrix float4x4（64B）
+  // C++ 侧 PushConstants 用 offsetof 声明同一份布局，必须逐字段对上。
+  const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
+  auto ubo = rfl::find_uniform_block(key, 0, 0);
+  ASSERT_TRUE(ubo.ok()) << ubo.status().message;
+  ASSERT_NE(ubo.value()->uniform_fields, nullptr) << "UBO 成员表没有被反射出来";
+  ASSERT_EQ(ubo.value()->uniform_field_count, 2u);
+
+  const rfl::StructBlockField fields[] = {
+      {"view_proj", 0u, 64u},
+      {"normal_matrix", 64u, 64u},
+  };
+  const rfl::StructBlockDecl decl{ubo.value()->name, 128u, fields, 2u};
+  auto r = rfl::check_uniform_block_decl(key, 0, 0, decl);
+  EXPECT_TRUE(r.ok()) << r.status().message;
+}
+
+TEST(UniformBlockDecl, SwappedFieldOffsetsFailLoud) {
+  // 反向：总大小不变（仍是 128），但两个字段的偏移互换 —— 这正是
+  // "只比总大小"永远抓不到的错法。必须硬失败并报出字段名与两侧偏移。
+  const rfl::EntryKey key{"scene", "l3SceneVS", "vertex"};
+  auto ubo = rfl::find_uniform_block(key, 0, 0);
+  ASSERT_TRUE(ubo.ok()) << ubo.status().message;
+  const rfl::StructBlockField fields[] = {
+      {"view_proj", 64u, 64u},
+      {"normal_matrix", 0u, 64u},
+  };
+  const rfl::StructBlockDecl decl{ubo.value()->name, 128u, fields, 2u};
+  auto r = rfl::check_uniform_block_decl(key, 0, 0, decl);
+  EXPECT_FALSE(r.ok()) << "偏移互换必须被逐字段对账抓住";
+}
+

@@ -1079,8 +1079,8 @@ Status UiOverlayPass::render_offscreen() {
   }
   // 规则 I 的索引载体：管线声明了 binding 0（Location 0/1 的 gl_VertexIndex /
   // gl_InstanceIndex），绘制时必须**真的绑着**一个缓冲，否则校验层报
-  // VUID-vkCmdDraw-None-04007，驱动侧行为未定义。内容恒为 {0,0}，读到的就是
-  // 基址 0 —— UI 的 4 个顶点索引正是 0..3。
+  // VUID-vkCmdDraw-None-04007，驱动侧行为未定义。载体内容由
+  // ensure_index_carrier() 按 (顶点, 实例) 逐元素写好，本处只负责绑定。
   constexpr VkDeviceSize kCarrierOffset = 0;
   vkCmdBindVertexBuffers(cmd, 0, 1, &index_carrier_buffer_, &kCarrierOffset);
   // push 的数据长度必须与布局里声明的 range **逐字节相等**。
@@ -1112,8 +1112,13 @@ Status UiOverlayPass::render_offscreen() {
     const Status us = write_overlay_ubo(desc_ring_slot_, ubo_raw.data(), ubo_bytes_);
     if (!us.ok()) return us;
   }
-  // 一次 drawInstanced 画完全部 UI 图元(单 drawcall,合批完成)
-  vkCmdDraw(cmd, 4, instance_count(), 0, 0);
+  // 一次 draw 画完全部 UI 图元(单 drawcall,合批完成)。
+  //
+  // 载体是 VERTEX-rate 的 {vertexIndex, instanceIndex} 单流，顶点属性取址只按
+  // vertexIndex 走、不按实例偏移；因此必须摊平：顶点数 × 实例数 个顶点、
+  // 实例数为 1。写成 vkCmdDraw(4, N) 时每个实例都读载体前 4 个元素，
+  // gl_InstanceIndex 恒为 0 —— 所有图元叠到第 0 条实例上，校验层零报错。
+  vkCmdDraw(cmd, kUiVertexCount * instance_count(), 1, 0, 0);
   vkCmdEndRenderPass(cmd);
   vkEndCommandBuffer(cmd);
   draw_calls_ = 1;

@@ -296,6 +296,12 @@ struct VertexStream {
   std::string name;   // 流名（"v" / "i"），取自入口参数名
 };
 
+struct UniformField {
+  std::string name;
+  unsigned offset = 0;
+  unsigned size_bytes = 0;
+};
+
 struct DescriptorBinding {
   std::string name;
   unsigned set = 0;
@@ -306,6 +312,10 @@ struct DescriptorBinding {
   bool is_cube = false;
   int slang_binding_type = -1;    // slang::BindingType 原值（对账用）
   unsigned block_bytes = 0;       // t26:UNIFORM_BUFFER 的块大小；其它类型为 0
+  // UNIFORM_BUFFER 的成员表（名字/偏移/宽度）。其它描述符类型为空。
+  // 反射来源：slang TypeLayoutReflection::getFieldByIndex + getOffset(Uniform)。
+  // 消费侧用它做"C++ 结构体逐字段对账"，不再只能比总大小。
+  std::vector<UniformField> uniform_fields;
 };
 
 struct PushField {
@@ -2616,6 +2626,18 @@ bool ReflectDescriptors(slang::ProgramLayout* program, SlangStage stage,
       }
       if (block != nullptr) {
         b.block_bytes = static_cast<unsigned>(block->getSize());
+        // 成员表：顶层成员的 name / offset / size。嵌套结构体只记顶层一项
+        // （对账也按顶层做；要逐层展开是另一件事，不在这里糊）。
+        for (unsigned f = 0; f < block->getFieldCount(); ++f) {
+          slang::VariableLayoutReflection* field = block->getFieldByIndex(f);
+          if (field == nullptr) continue;
+          UniformField uf;
+          uf.name = field->getName() != nullptr ? field->getName() : "?";
+          uf.offset = static_cast<unsigned>(
+              field->getOffset(slang::ParameterCategory::Uniform));
+          uf.size_bytes = static_cast<unsigned>(field->getTypeLayout()->getSize());
+          b.uniform_fields.push_back(uf);
+        }
       }
     }
     out->push_back(b);
@@ -3518,6 +3540,12 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
       "  const char* cpu_struct;  // 这条流描述的 CPU 结构体名（宽度与填充的事实来源）",
       "};",
       "",
+      "struct UniformField {",
+      "  const char* name;   // UNIFORM_BUFFER 的成员名（Slang 反射）",
+      "  std::uint32_t offset;  // 块内字节偏移（std140）",
+      "  std::uint32_t size;    // 成员字节宽度",
+      "};",
+      "",
       "struct DescriptorBinding {",
       "  const char* name;",
       "  std::uint32_t set;",
@@ -3527,6 +3555,8 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
       "  std::uint32_t stage_flags;      // 见 namespace stage",
       "  bool is_cube;                   // 立方体贴图（shader 里的 SamplerCube）",
       "  std::uint32_t block_bytes;      // t26:UNIFORM_BUFFER 的着色器块字节数；其它类型为 0",
+      "  const UniformField* uniform_fields;  // UNIFORM_BUFFER 的成员表；其它类型为 nullptr",
+      "  std::uint32_t uniform_field_count;",
       "};",
       "",
       "struct PushConstantField {",
@@ -3620,12 +3650,28 @@ std::string GenerateReflectionHeader(const std::vector<EntryReflection>& entries
              " count=" + std::to_string(b.count) +
              " stageFlags=0x" + ToHex(b.stage_flags) + "\n";
       }
+      for (const DescriptorBinding& b : e.bindings) {
+        if (b.uniform_fields.empty()) continue;
+        const std::string arr = "k" + id + "Set" + std::to_string(b.set) + "Binding" +
+                                std::to_string(b.binding) + "Fields";
+        t += "inline constexpr UniformField " + arr + "[] = {\n";
+        for (const UniformField& f : b.uniform_fields) {
+          t += "    {\"" + f.name + "\", " + std::to_string(f.offset) + ", " +
+               std::to_string(f.size_bytes) + "},\n";
+        }
+        t += "};\n";
+      }
       t += "inline constexpr DescriptorBinding k" + id + "Bindings[] = {\n";
       for (const DescriptorBinding& b : e.bindings) {
         t += "    {\"" + b.name + "\", " + std::to_string(b.set) + ", " +
              std::to_string(b.binding) + ", " + std::to_string(b.descriptor_type) + ", " +
              std::to_string(b.count) + ", " + std::to_string(b.stage_flags) + ", " +
-             (b.is_cube ? "true" : "false") + ", " + std::to_string(b.block_bytes) + "},\n";
+             (b.is_cube ? "true" : "false") + ", " + std::to_string(b.block_bytes) + ", " +
+             (b.uniform_fields.empty()
+                  ? std::string("nullptr, 0")
+                  : ("k" + id + "Set" + std::to_string(b.set) + "Binding" +
+                     std::to_string(b.binding) + "Fields, " +
+                     std::to_string(b.uniform_fields.size()))) + "},\n";
       }
       t += "};\n";
     }

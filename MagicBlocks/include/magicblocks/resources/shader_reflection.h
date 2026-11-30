@@ -195,6 +195,13 @@ enum DescriptorTypeValue : u32 {
   kUniformBuffer = 6,
 };
 
+// UNIFORM_BUFFER 的一个成员（名字 + 块内字节偏移 + 字节宽度）。
+struct UniformField {
+  const char* name = "";
+  u32 offset = 0;
+  u32 size = 0;
+};
+
 // 一个烘焙好的描述符绑定。
 struct DescriptorBinding {
   const char* name = "";
@@ -208,6 +215,11 @@ struct DescriptorBinding {
   // 后端拿它做 range 下限校验 —— buffer 开小了着色器会读到块尾之外的未定义值,
   // 而那不报错、只表现为"位置/颜色不对"。
   u32 block_bytes = 0;
+  // UNIFORM_BUFFER 的成员表（名字/偏移/宽度）。非 UBO 时为空。
+  // 与 block_bytes 的关系：后者只说明"多大"，这里说明"每一段在哪" ——
+  // 没有它时，C++ 结构体的成员偏移只能手写，且与 .slang 之间没有任何校验。
+  const UniformField* uniform_fields = nullptr;
+  u32 uniform_field_count = 0;
 };
 
 struct DescriptorSpec {
@@ -346,6 +358,22 @@ device::Result<u32> check_struct_block_decl(const EntryKey& key, const StructBlo
 // 后端的 validate() 手里只有 ShaderModule::entry_point，拿不到 (module, stage)。
 device::Result<u32> check_struct_block_decl_by_entry(const char* entry_name,
                                                      const StructBlockDecl& decl);
+
+// 把一份开发者声明与**某个 UNIFORM_BUFFER 槽位**的反射成员表逐字段对账。
+//
+// 这是规则 1 的闭合点：块总大小对得上，不代表成员布局相同 ——
+// 两个 128 字节的块可以把 view_proj 和 normal_matrix 调换位置，总大小仍相等，
+// 而 shader 读到的是另一个矩阵，画面错且校验层零报错。
+//
+// 判据（任一不满足 → Invalid，不猜、不跳过）：
+//   · set/binding 上确实是一个 UNIFORM_BUFFER；
+//   · 反射块名 == decl.block；
+//   · 块总字节数 == decl.total_bytes；
+//   · 字段个数相等；
+//   · 逐字段：名字逐字节相等、offset 相等、size 相等。
+// 返回声明值（= 反射值）。
+device::Result<u32> check_uniform_block_decl(const EntryKey& key, u32 set, u32 binding,
+                                             const StructBlockDecl& decl);
 
 // ---------------------------------------------------------------- 查询入口
 //

@@ -67,6 +67,17 @@ struct RenderStats {
   Status last_status = Status::Ok_();
 };
 
+// 通用绘制前要绑定的帧级 uniform 缓冲。
+//
+// 为什么要有它：draw_mesh_instanced 原本只装配管线/顶点/索引，UBO 由调用方
+// 自己 bind —— 于是每个绘制点都重复一遍"先绑管线、再绑 UBO、再 draw"。
+// 顺序写错不会报错，只会画出错图（block_render 的旧注释就是现场证据）。
+// 把 UBO 纳入通用绘制后，调用方只描述"这一批用什么常量"。
+struct DrawUniformBinding {
+  const resources::IBuffer* buffer = nullptr;
+  u32 binding = 0;
+};
+
 class IPrimitiveRenderer {
  public:
   IPrimitiveRenderer() = default;
@@ -111,9 +122,24 @@ class IPrimitiveRenderer {
   //   instances    : N 条实例属性；nullptr + count>0 → Invalid，count==0 → 不录 draw（Ok）。
   //
   // 不引入几何着色器（G1）：本接口只做实例化，几何仍来自 mesh 本身。
+  // 无帧级 UBO 的便捷形态；等价于 uniforms=nullptr / uniform_count=0。
   virtual Status draw_mesh_instanced(resources::ICommandList& cmd, u64 pipeline_key,
                                      const IMesh* mesh, const InstanceAttribs* instances,
-                                     u32 instance_count) = 0;
+                                     u32 instance_count) {
+    return draw_mesh_instanced(cmd, pipeline_key, mesh, instances, instance_count, nullptr, 0);
+  }
+
+  // 带帧级 UBO 的形态：实现内部必须按
+  //   bind_pipeline → 逐个 bind_uniform_buffer → bind_vertex_buffer(0/1) →
+  //   bind_index_buffer → draw_indexed
+  // 的顺序录制（bind_uniform_buffer 的契约要求先绑管线）。
+  //
+  // uniforms 里的 buffer 为空或 count>0 但指针为空 → Invalid（不静默跳过：
+  // 跳过会让 shader 读到上一帧残留值，画面错且校验层零报错）。
+  virtual Status draw_mesh_instanced(resources::ICommandList& cmd, u64 pipeline_key,
+                                     const IMesh* mesh, const InstanceAttribs* instances,
+                                     u32 instance_count, const DrawUniformBinding* uniforms,
+                                     u32 uniform_count) = 0;
 
   // 注入设备：draw_mesh_instanced 需要它来创建/扩容复用实例缓冲
   // （L1 规矩：资源一律经 IRenderDevice::create_buffer，不允许旁路分配）。

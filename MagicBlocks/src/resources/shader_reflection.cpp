@@ -17,6 +17,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 // 反射契约的**唯一**数据源：构建期由 mb_shader_tool 用 slang 反射 + SPIR-V
@@ -347,6 +348,11 @@ u64 table_fingerprint() {
       // t26:块大小进哈希。否则两份只差 UBO 块大小的管线描述会撞同一个哈希,
       // 拿到同一份缓存管线 —— 而那正是 range 下限校验读的字段。
       mix_u32(d.block_bytes);
+      // UBO 成员布局也进哈希：总大小相同、成员错位的两份契约不能共用一个指纹。
+      for (u32 f = 0; f < d.uniform_field_count; ++f) {
+        mix_u32(d.uniform_fields[f].offset);
+        mix_u32(d.uniform_fields[f].size);
+      }
     }
     mix_u32(e.push_constants.size_bytes);
     mix_u32(e.push_constants.stage_flags);
@@ -1337,6 +1343,63 @@ device::Result<u32> check_struct_block_decl_by_entry(const char* entry_name,
   return decl.total_bytes;
 }
 
+device::Result<u32> check_uniform_block_decl(const EntryKey& key, u32 set, u32 binding,
+                                             const StructBlockDecl& decl) {
+  const std::string ctx = "reflect::check_uniform_block_decl(" + describe_key(key) + ", set=" +
+                          num(set) + ", binding=" + num(binding) + ")";
+  // 空块名无法认领：跳过它等于让这条检查对"忘了填名字"失效。
+  if (decl.block == nullptr || decl.block[0] == '\0') {
+    return Status::Invalid(ctx + ": StructBlockDecl::block 为空 —— 块名是声明与反射"
+                                 "对上的唯一凭据（填 .slang 里那个 ConstantBuffer 变量名）");
+  }
+  if (decl.field_count > 0 && decl.fields == nullptr) {
+    return Status::Invalid(ctx + " 块 '" + decl.block + "': 声明了 " + num(decl.field_count) +
+                           " 个成员但 fields 为空指针");
+  }
+  const Status shape = validate_block_decl_shape(decl, ctx + " 块 '" + decl.block + "'");
+  if (!shape.ok()) return shape;
+
+  auto blk = find_uniform_block(key, set, binding);
+  if (!blk.ok()) return blk.status();
+  const DescriptorBinding& d = *blk.value();
+
+  const std::string reflected_name = d.name == nullptr ? std::string("<null>") : d.name;
+  if (reflected_name != decl.block) {
+    return Status::Invalid(ctx + ": 块名不一致 —— 反射是 '" + reflected_name + "'，声明是 '" +
+                           decl.block + "'");
+  }
+  if (d.block_bytes != decl.total_bytes) {
+    return Status::Invalid(ctx + " 块 '" + decl.block + "': 声明 " + num(decl.total_bytes) +
+                           " 字节，反射 " + num(d.block_bytes) +
+                           " 字节 —— 声明的 struct 布局与 shader 里的块不是同一份内存");
+  }
+  if (d.uniform_field_count != decl.field_count) {
+    return Status::Invalid(ctx + " 块 '" + decl.block + "': 反射 " + num(d.uniform_field_count) +
+                           " 个成员，声明 " + num(decl.field_count) +
+                           " 个 —— 数量不一致必有字段错位");
+  }
+  for (u32 i = 0; i < decl.field_count; ++i) {
+    const UniformField& rf = d.uniform_fields[i];
+    const StructBlockField& df = decl.fields[i];
+    const std::string where = ctx + " 块 '" + decl.block + "' 成员[" + num(i) + "]";
+    const std::string rname = rf.name == nullptr ? std::string("<unnamed>") : rf.name;
+    const std::string dname = df.name == nullptr ? std::string("<unnamed>") : df.name;
+    if (rname != dname) {
+      return Status::Invalid(where + ": 名字不一致 —— 反射 '" + rname + "'，声明 '" + dname + "'");
+    }
+    if (rf.offset != df.offset) {
+      return Status::Invalid(where + " '" + rname + "': 偏移不一致 —— 反射 " + num(rf.offset) +
+                             "，声明 " + num(df.offset) +
+                             "（总大小对得上也不能放行：成员互换后 shader 读到的是另一段数据）");
+    }
+    if (rf.size != df.size) {
+      return Status::Invalid(where + " '" + rname + "': 宽度不一致 —— 反射 " + num(rf.size) +
+                             "，声明 " + num(df.size));
+    }
+  }
+  return decl.total_bytes;
+}
+
 // ---------------------------------------------------------------- 校验器
 
 std::string describe_field(const StructDecl& decl, u32 index) {
@@ -1775,6 +1838,7 @@ struct AdaptedEntry {
   std::vector<VertexInputParam> params;
   std::vector<VertexStream> streams;
   std::vector<DescriptorBinding> bindings;
+  std::vector<UniformField> uniform_fields;  // 所有 binding 的成员表摊平存放
   std::vector<PushConstantField> push_fields;
 };
 
@@ -1868,6 +1932,16 @@ void BuildTable() {
 
     // ---- 描述符
     e.bindings.reserve(g->binding_count);
+    // 成员表摊平进 e.uniform_fields（所有 binding 连续存放）。必须先 reserve 到
+    // 最终总数：任何一次中途扩容都会让已经取出的 data() 指针失效。
+    u32 total_fields = 0;
+    for (u32 b = 0; b < g->binding_count; ++b) {
+      total_fields += g->bindings[b].uniform_field_count;
+    }
+    e.uniform_fields.reserve(total_fields);
+    // 第一遍：复制描述符与成员，并记下每个 binding 在摊平数组里的 (begin, count)。
+    std::vector<std::pair<u32, u32>> field_ranges;
+    field_ranges.reserve(g->binding_count);
     for (u32 b = 0; b < g->binding_count; ++b) {
       const gen::DescriptorBinding& gb = g->bindings[b];
       DescriptorBinding d;
@@ -1883,7 +1957,25 @@ void BuildTable() {
       // `uniform_block_bytes != 0` 判断)—— 于是防线还在、但永远不生效。
       // 这条漏搬正是 t26 第一次跑测试时 s.uniform_block_bytes==0 的原因。
       d.block_bytes = gb.block_bytes;
+      const u32 field_begin = static_cast<u32>(e.uniform_fields.size());
+      for (u32 f = 0; f < gb.uniform_field_count; ++f) {
+        const gen::UniformField& gf = gb.uniform_fields[f];
+        UniformField uf;
+        uf.name = gf.name;
+        uf.offset = gf.offset;
+        uf.size = gf.size;
+        e.uniform_fields.push_back(uf);
+      }
+      d.uniform_fields = nullptr;
+      d.uniform_field_count = static_cast<u32>(e.uniform_fields.size()) - field_begin;
+      field_ranges.emplace_back(field_begin, d.uniform_field_count);
       e.bindings.push_back(d);
+    }
+    // 第二遍：所有 push_back 完成之后才取 data()，回填每个 binding 的成员表指针。
+    for (u32 b = 0; b < g->binding_count; ++b) {
+      const u32 begin = field_ranges[b].first;
+      const u32 count = field_ranges[b].second;
+      e.bindings[b].uniform_fields = count == 0 ? nullptr : e.uniform_fields.data() + begin;
     }
 
     // ---- push constant

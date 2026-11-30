@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -138,6 +139,24 @@ class IMaterialTable {
   // 登记一个材质:相同 desc → **同一个槽位**(去重,返回已有槽位)。
   // 槽位 0 恒为默认材质(白、Unlit、不透明),在工厂里预置。
   virtual Result<MaterialSlot> intern(const MaterialDesc& desc) = 0;
+
+  // 用一段代码填充参数:先应用 writer 改写 params,再按**填充后**的值去重。
+  //
+  // 为什么挂在这里而不是 MaterialDesc 上:MaterialDesc 是**规范化的纯值**,
+  // 它参与哈希(hash_material_desc)、快照(snapshot/restore)与命令流回放。
+  // 往它里面塞 std::function 会让"同一个值"变得不可比较、不可序列化,
+  // 而这些正是回放可复现的前提。
+  //
+  // 自由度:调用方可以按任意规则算参数(读配置、按索引取色、做渐变),
+  // 不需要为每种组合新增枚举或结构体字段。
+  //
+  // 默认实现:拷贝 desc → writer(params) → 调纯虚 intern(desc)。派生表无需改。
+  using ParamWriter = std::function<void(StandardParams&)>;
+  virtual Result<MaterialSlot> intern(const MaterialDesc& desc, const ParamWriter& fill) {
+    MaterialDesc filled = desc;
+    if (fill) fill(filled.params);
+    return intern(filled);
+  }
 
   // 按槽位取。槽位不存在 → nullptr(不抛)。
   virtual const IMaterial* material(MaterialSlot slot) const = 0;

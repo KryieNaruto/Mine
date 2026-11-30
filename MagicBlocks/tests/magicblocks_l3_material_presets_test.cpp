@@ -936,3 +936,39 @@ TEST(MaterialParamUpload, ClearcoatOccupiesInMaterial2Z) {
   EXPECT_EQ(sizeof(mbp::InstanceAttribs), 112u)
       << "clearcoat 借用的是原有填充，不得把结构体撑大";
 }
+
+// ---------------------------------------------------------------- 参数填充挂点
+//
+// 用户要求 U5 的缺口：材质参数只能靠调用方手写 `desc.params.xxx = ...`，
+// 没有"用一段代码填充结构体"的入口。挂点放在 `intern` 的重载上而不是
+// `MaterialDesc` 里 —— MaterialDesc 参与哈希/快照/回放，必须是纯值。
+TEST(MaterialParamFill, LambdaFillsParamsBeforeDedup) {
+  auto table = mbp::create_material_table();
+  ASSERT_NE(table, nullptr);
+
+  mbp::MaterialDesc desc = mbp::default_material_desc();
+
+  // 同一个 desc + 同一段填充逻辑 → 填充后的值相同 → 必须去重到同一槽位。
+  mbp::IMaterialTable::ParamWriter fill = [](mbp::StandardParams& p) {
+    p.base_color[0] = 0.25f;
+    p.roughness = 0.125f;
+  };
+  auto a = table->intern(desc, fill);
+  ASSERT_TRUE(a.ok()) << a.status().message;
+  const mbp::MaterialDesc* da = table->desc_of(a.value());
+  ASSERT_NE(da, nullptr);
+  EXPECT_FLOAT_EQ(da->params.base_color[0], 0.25f);
+  EXPECT_FLOAT_EQ(da->params.roughness, 0.125f);
+
+  auto b = table->intern(desc, fill);
+  ASSERT_TRUE(b.ok());
+  EXPECT_EQ(a.value(), b.value()) << "填充后值相同必须命中同一槽位（去重）";
+
+  // 不同填充 → 不同材质。
+  auto c = table->intern(desc, [](mbp::StandardParams& p) { p.roughness = 0.75f; });
+  ASSERT_TRUE(c.ok());
+  EXPECT_NE(a.value(), c.value()) << "不同的填充结果必须是不同材质";
+
+  // 原始 desc 不得被改写（纯值语义）。
+  EXPECT_FLOAT_EQ(desc.params.roughness, 0.5f) << "intern 不能改调用方的 desc";
+}

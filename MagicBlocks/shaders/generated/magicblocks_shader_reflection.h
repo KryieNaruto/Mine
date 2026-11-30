@@ -111,6 +111,12 @@ struct VertexStream {
   const char* cpu_struct;  // 这条流描述的 CPU 结构体名（宽度与填充的事实来源）
 };
 
+struct UniformField {
+  const char* name;   // UNIFORM_BUFFER 的成员名（Slang 反射）
+  std::uint32_t offset;  // 块内字节偏移（std140）
+  std::uint32_t size;    // 成员字节宽度
+};
+
 struct DescriptorBinding {
   const char* name;
   std::uint32_t set;
@@ -120,6 +126,8 @@ struct DescriptorBinding {
   std::uint32_t stage_flags;      // 见 namespace stage
   bool is_cube;                   // 立方体贴图（shader 里的 SamplerCube）
   std::uint32_t block_bytes;      // t26:UNIFORM_BUFFER 的着色器块字节数；其它类型为 0
+  const UniformField* uniform_fields;  // UNIFORM_BUFFER 的成员表；其它类型为 nullptr
+  std::uint32_t uniform_field_count;
 };
 
 struct PushConstantField {
@@ -176,8 +184,12 @@ inline constexpr VertexStream kL3SceneVSStreams[] = {
     {1, 112, true, kL3SceneVSStream1Attributes, 7, "primitives::InstanceAttribs"},
 };
 //   set=0 binding=0 l3SceneVSpc UNIFORM_BUFFER count=1 stageFlags=0x11
+inline constexpr UniformField kL3SceneVSSet0Binding0Fields[] = {
+    {"view_proj", 0, 64},
+    {"normal_matrix", 64, 64},
+};
 inline constexpr DescriptorBinding kL3SceneVSBindings[] = {
-    {"l3SceneVSpc", 0, 0, 6, 1, 17, false, 128},
+    {"l3SceneVSpc", 0, 0, 6, 1, 17, false, 128, kL3SceneVSSet0Binding0Fields, 2},
 };
 // push constant：无
 inline constexpr Entry kL3SceneVS{
@@ -228,9 +240,13 @@ inline constexpr VertexStream kL3SceneTexturedVSStreams[] = {
 };
 //   set=0 binding=1 l3SceneTexturedVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 //   set=0 binding=0 l3SceneTexturedVSuStampTex COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
+inline constexpr UniformField kL3SceneTexturedVSSet0Binding1Fields[] = {
+    {"view_proj", 0, 64},
+    {"normal_matrix", 64, 64},
+};
 inline constexpr DescriptorBinding kL3SceneTexturedVSBindings[] = {
-    {"l3SceneTexturedVSpc", 0, 1, 6, 1, 1, false, 128},
-    {"l3SceneTexturedVSuStampTex", 0, 0, 1, 1, 17, false, 0},
+    {"l3SceneTexturedVSpc", 0, 1, 6, 1, 1, false, 128, kL3SceneTexturedVSSet0Binding1Fields, 2},
+    {"l3SceneTexturedVSuStampTex", 0, 0, 1, 1, 17, false, 0, nullptr, 0},
 };
 // push constant：无
 inline constexpr Entry kL3SceneTexturedVS{
@@ -247,7 +263,7 @@ inline constexpr Entry kL3SceneTexturedVS{
 // 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
 //   set=0 binding=0 l3SceneTexturedFSuStampTex COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
 inline constexpr DescriptorBinding kL3SceneTexturedFSBindings[] = {
-    {"l3SceneTexturedFSuStampTex", 0, 0, 1, 1, 17, false, 0},
+    {"l3SceneTexturedFSuStampTex", 0, 0, 1, 1, 17, false, 0, nullptr, 0},
 };
 // push constant：无
 inline constexpr Entry kL3SceneTexturedFS{
@@ -283,8 +299,14 @@ inline constexpr VertexStream kPbrSceneVSStreams[] = {
     {1, 112, true, kPbrSceneVSStream1Attributes, 7, "primitives::InstanceAttribs"},
 };
 //   set=0 binding=0 pbrSceneVSpc UNIFORM_BUFFER count=1 stageFlags=0x11
+inline constexpr UniformField kPbrSceneVSSet0Binding0Fields[] = {
+    {"view_proj", 0, 64},
+    {"viewport", 64, 16},
+    {"misc", 80, 16},
+    {"lighting", 96, 16},
+};
 inline constexpr DescriptorBinding kPbrSceneVSBindings[] = {
-    {"pbrSceneVSpc", 0, 0, 6, 1, 17, false, 112},
+    {"pbrSceneVSpc", 0, 0, 6, 1, 17, false, 112, kPbrSceneVSSet0Binding0Fields, 4},
 };
 // push constant：无
 inline constexpr Entry kPbrSceneVS{
@@ -303,11 +325,17 @@ inline constexpr Entry kPbrSceneVS{
 //   set=0 binding=0 pbrSceneFSuIrradiance COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
 //   set=0 binding=1 pbrSceneFSuPrefiltered COMBINED_IMAGE_SAMPLER count=5 stageFlags=0x10
 //   set=0 binding=6 pbrSceneFSuBrdfLut COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+inline constexpr UniformField kPbrSceneFSSet0Binding7Fields[] = {
+    {"view_proj", 0, 64},
+    {"viewport", 64, 16},
+    {"misc", 80, 16},
+    {"lighting", 96, 16},
+};
 inline constexpr DescriptorBinding kPbrSceneFSBindings[] = {
-    {"pbrSceneFSpc", 0, 7, 6, 1, 16, false, 112},
-    {"pbrSceneFSuIrradiance", 0, 0, 1, 1, 17, true, 0},
-    {"pbrSceneFSuPrefiltered", 0, 1, 1, 5, 16, true, 0},
-    {"pbrSceneFSuBrdfLut", 0, 6, 1, 1, 16, false, 0},
+    {"pbrSceneFSpc", 0, 7, 6, 1, 16, false, 112, kPbrSceneFSSet0Binding7Fields, 4},
+    {"pbrSceneFSuIrradiance", 0, 0, 1, 1, 17, true, 0, nullptr, 0},
+    {"pbrSceneFSuPrefiltered", 0, 1, 1, 5, 16, true, 0, nullptr, 0},
+    {"pbrSceneFSuBrdfLut", 0, 6, 1, 1, 16, false, 0, nullptr, 0},
 };
 // push constant：无
 inline constexpr Entry kPbrSceneFS{
@@ -344,9 +372,12 @@ inline constexpr Entry kSkyVS{
 // 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
 //   set=0 binding=1 skyFSpc UNIFORM_BUFFER count=1 stageFlags=0x10
 //   set=0 binding=0 skyFSuSkyCube COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+inline constexpr UniformField kSkyFSSet0Binding1Fields[] = {
+    {"inv_proj_rot", 0, 64},
+};
 inline constexpr DescriptorBinding kSkyFSBindings[] = {
-    {"skyFSpc", 0, 1, 6, 1, 16, false, 64},
-    {"skyFSuSkyCube", 0, 0, 1, 1, 16, true, 0},
+    {"skyFSpc", 0, 1, 6, 1, 16, false, 64, kSkyFSSet0Binding1Fields, 1},
+    {"skyFSuSkyCube", 0, 0, 1, 1, 16, true, 0, nullptr, 0},
 };
 // push constant：无
 inline constexpr Entry kSkyFS{
@@ -370,9 +401,12 @@ inline constexpr VertexStream kUiOverlayVSStreams[] = {
 };
 //   set=0 binding=1 uiOverlayVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 //   set=0 binding=0 uiOverlayVSkInstances STORAGE_BUFFER count=1 stageFlags=0x1
+inline constexpr UniformField kUiOverlayVSSet0Binding1Fields[] = {
+    {"viewport", 0, 8},
+};
 inline constexpr DescriptorBinding kUiOverlayVSBindings[] = {
-    {"uiOverlayVSpc", 0, 1, 6, 1, 1, false, 16},
-    {"uiOverlayVSkInstances", 0, 0, 7, 1, 1, false, 0},
+    {"uiOverlayVSpc", 0, 1, 6, 1, 1, false, 16, kUiOverlayVSSet0Binding1Fields, 1},
+    {"uiOverlayVSkInstances", 0, 0, 7, 1, 1, false, 0, nullptr, 0},
 };
 // push constant：无
 inline constexpr Entry kUiOverlayVS{
@@ -409,8 +443,11 @@ inline constexpr VertexStream kOverlay2dVSStreams[] = {
     {0, 24, false, kOverlay2dVSStream0Attributes, 2, "primitives::OverlayVertex"},
 };
 //   set=0 binding=0 overlay2dVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
+inline constexpr UniformField kOverlay2dVSSet0Binding0Fields[] = {
+    {"viewport_size", 0, 8},
+};
 inline constexpr DescriptorBinding kOverlay2dVSBindings[] = {
-    {"overlay2dVSpc", 0, 0, 6, 1, 1, false, 16},
+    {"overlay2dVSpc", 0, 0, 6, 1, 1, false, 16, kOverlay2dVSSet0Binding0Fields, 1},
 };
 // push constant：无
 inline constexpr Entry kOverlay2dVS{
@@ -447,8 +484,12 @@ inline constexpr VertexStream kStrokeRibbonVSStreams[] = {
     {0, 32, false, kStrokeRibbonVSStream0Attributes, 2, "primitives::StrokeVertex"},
 };
 //   set=0 binding=0 strokeRibbonVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
+inline constexpr UniformField kStrokeRibbonVSSet0Binding0Fields[] = {
+    {"viewport_size", 0, 8},
+    {"pad", 8, 8},
+};
 inline constexpr DescriptorBinding kStrokeRibbonVSBindings[] = {
-    {"strokeRibbonVSpc", 0, 0, 6, 1, 1, false, 16},
+    {"strokeRibbonVSpc", 0, 0, 6, 1, 1, false, 16, kStrokeRibbonVSSet0Binding0Fields, 2},
 };
 // push constant：无
 inline constexpr Entry kStrokeRibbonVS{
@@ -557,8 +598,12 @@ inline constexpr VertexStream kCubeVSStreams[] = {
     {0, 48, false, kCubeVSStream0Attributes, 4, "primitives::Vertex"},
 };
 //   set=0 binding=0 cubeVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
+inline constexpr UniformField kCubeVSSet0Binding0Fields[] = {
+    {"view_proj", 0, 64},
+    {"world", 64, 64},
+};
 inline constexpr DescriptorBinding kCubeVSBindings[] = {
-    {"cubeVSpc", 0, 0, 6, 1, 1, false, 128},
+    {"cubeVSpc", 0, 0, 6, 1, 1, false, 128, kCubeVSSet0Binding0Fields, 2},
 };
 // push constant：无
 inline constexpr Entry kCubeVS{
@@ -629,8 +674,11 @@ inline constexpr VertexStream kSolidVSStreams[] = {
     {0, 28, false, kSolidVSStream0Attributes, 2, "screen::SolidVertex"},
 };
 //   set=0 binding=0 solidVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
+inline constexpr UniformField kSolidVSSet0Binding0Fields[] = {
+    {"view_proj", 0, 64},
+};
 inline constexpr DescriptorBinding kSolidVSBindings[] = {
-    {"solidVSpc", 0, 0, 6, 1, 1, false, 64},
+    {"solidVSpc", 0, 0, 6, 1, 1, false, 64, kSolidVSSet0Binding0Fields, 1},
 };
 // push constant：无
 inline constexpr Entry kSolidVS{
@@ -666,8 +714,12 @@ inline constexpr VertexStream kUboProbeVSStreams[] = {
     {0, 8, false, kUboProbeVSStream0Attributes, 1, "primitives::UiVertex"},
 };
 //   set=0 binding=0 uboProbeVSparams UNIFORM_BUFFER count=1 stageFlags=0x11
+inline constexpr UniformField kUboProbeVSSet0Binding0Fields[] = {
+    {"base_color", 0, 16},
+    {"tint_offset", 16, 16},
+};
 inline constexpr DescriptorBinding kUboProbeVSBindings[] = {
-    {"uboProbeVSparams", 0, 0, 6, 1, 17, false, 32},
+    {"uboProbeVSparams", 0, 0, 6, 1, 17, false, 32, kUboProbeVSSet0Binding0Fields, 2},
 };
 // push constant：无
 inline constexpr Entry kUboProbeVS{
@@ -683,8 +735,12 @@ inline constexpr Entry kUboProbeVS{
 // ===== ubo_probe（fragment）
 // 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
 //   set=0 binding=0 uboProbeFSparams UNIFORM_BUFFER count=1 stageFlags=0x11
+inline constexpr UniformField kUboProbeFSSet0Binding0Fields[] = {
+    {"base_color", 0, 16},
+    {"tint_offset", 16, 16},
+};
 inline constexpr DescriptorBinding kUboProbeFSBindings[] = {
-    {"uboProbeFSparams", 0, 0, 6, 1, 17, false, 32},
+    {"uboProbeFSparams", 0, 0, 6, 1, 17, false, 32, kUboProbeFSSet0Binding0Fields, 2},
 };
 // push constant：无
 inline constexpr Entry kUboProbeFS{

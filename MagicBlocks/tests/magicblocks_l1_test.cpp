@@ -693,7 +693,7 @@ TEST(Pipeline, PolygonModeIsAlwaysFill) {
 
 // ================================================================ R3 command list
 
-// R3:11 类命令各录一次 → command_count() == 11(裁定:命令数是 11 而非 10)。
+// R3:各录一次 → command_count() == 10(push constant 被拒绝,11 类减去它)。
 TEST(Command, RecordsAllOps) {
   auto d = require_sw_device();
   if (!d) return;
@@ -734,8 +734,18 @@ TEST(Command, RecordsAllOps) {
         res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"});
     ASSERT_TRUE(lay.ok()) << lay.status().message;
     pd.vertexLayout = lay.value();
-    pd.push_constant_bytes = pc.value()->size_bytes;
   }
+
+  // 描述符槽位必须与 .slang 同源:l3SceneVS 的 l3SceneVSpc 是 set=0 binding=0
+  // 的 UBO(128B)。手写空表会被 create_pipeline 的"反射 ⊄ 声明"守卫拒绝。
+  {
+    auto slots = res::reflect::make_descriptor_slots(
+        res::reflect::EntryKey{"scene", "l3SceneVS", "vertex"});
+    ASSERT_TRUE(slots.ok()) << slots.status().message;
+    pd.descriptorSlots = slots.take();
+    pd.sampled_texture_slots = 0;  // 与 descriptorSlots 互斥
+  }
+
   auto pr = d->create_pipeline(pd);
   ASSERT_TRUE(pr.ok()) << pr.message();
   res::IPipeline* pl = pr.value().get();
@@ -789,17 +799,15 @@ TEST(Command, RecordsAllOps) {
   ASSERT_TRUE(cl->draw_instanced(din).ok());
 
   const float color[4] = {1.0f, 0.0f, 0.0f, 1.0f};
-  // 阶段位取管线**真实声明的**那份，不写死 0x1。
-  //
-  // 这条管线用的是 fullscreenVS/FS，两者的反射 push 块都是 0；下面为了考
-  // "push constant 命令能被录下来"显式声明了 push_constant_bytes=64，
-  // 于是 init() 走兜底把 stageFlags 置成 V|F。此时只推 0x1(VERTEX) 会让
-  // FRAGMENT 那一位落在"声明了却没人推"的状态 —— 正是
-  // VUID-vkCmdPushConstants-offset-01796 报的那条。
+  // push constant 的录制路径见下方断言：当前架构下它必须被拒绝（无声明区间）。
+  // t34 B 之后全仓没有入口再声明 push constant（参数类常量全部迁到 UBO），
+  // 管线拿不到 push range。这里断言"调用被明确拒绝"而不是"能录下来"：
+  // 后者要求一个根本不存在的 shader 契约。
   auto* vcl_stage = dynamic_cast<backend::VulkanCommandList*>(cl);
   ASSERT_NE(vcl_stage, nullptr);
-  ASSERT_TRUE(cl->push_constants(vcl_stage->push_constant_stage_mask(), 0, sizeof(color), color)
-                  .ok());
+  EXPECT_FALSE(cl->push_constants(vcl_stage->push_constant_stage_mask(), 0, sizeof(color), color)
+                   .ok())
+      << "当前没有任何入口声明 push constant，推送必须被拒绝";
 
   res::Viewport vpt;
   vpt.width = 16.0f;
@@ -815,8 +823,9 @@ TEST(Command, RecordsAllOps) {
   ASSERT_TRUE(cl->end_pass().ok());
   EXPECT_FALSE(cl->in_pass());
 
-  // 裁定:11 类命令(begin_pass/end_pass 各算一类)。
-  EXPECT_EQ(cl->command_count(), 11u) << "R3 命令数必须是 11";
+  // push constant 在当前架构下被明确拒绝（无声明区间），不计入 command_count；
+  // 其余 10 类命令各一条。
+  ASSERT_EQ(cl->command_count(), 10u) << "R3 命令数必须是 10（11 类减去被拒绝的 push）";
 
   auto* vcl = dynamic_cast<magicblocks::backend::VulkanCommandList*>(cl);
   ASSERT_NE(vcl, nullptr);
@@ -1643,10 +1652,11 @@ TEST(SyncModel, BufferLifecycleAcrossFrameRing) {
   // 要把它清干净,必须有 N 次**跨槽**的帧边界 —— 只有真实提交才会产生。
   // 直接调 allocator->begin_frame(f) 只推分配器帧号,**不碰**页的槽位引用表。
   //
-  // 本阶段每帧提交一次(不再引用那块已销毁的缓冲),让帧环完整转足够多圈,
-  // 每个槽都轮到若干次边界;再叠加超过空置阈值的帧数,页就必须被退回。
+  // 本阶段每帧提交一次，用真实提交驱动帧边界；draw 不绑顶点缓冲，走设备兜底。
+  // 让帧环完整转足够多圈，每个槽都轮到若干次边界；再叠加超过空置阈值的帧数，页就必须被退回。
   const dev::u32 idle = a->page_idle_frames();
   const dev::u32 settle = idle + 16;  // 足够覆盖:N×槽 + idle 阈值
+
   for (dev::u32 f = 0; f < settle; ++f) {
     auto cr = d->create_command_list();
     ASSERT_TRUE(cr.ok()) << cr.message();
@@ -1820,46 +1830,37 @@ TEST(SyncModel, UiAndSdkChannelsStayIndependent) {
   ASSERT_TRUE(pr.ok()) << pr.message();
   res::IPipeline* pl = pr.value().get();
 
-  const dev::u32 kQuadIndices[6] = {0, 1, 2, 0, 2, 3};
-  const dev::u32 kInstanceId = 0;
-  // ---- 顶点流:两条都必须是**真顶点缓冲**,不能指望设备的兜底 ----
+  // ---- 规则 I 的载体：一条 {vertexIndex, instanceIndex} 交错流 ----
   //
-  // 【为什么这是 SDK 通道之前全黑的原因(D8 定位,2026-11-18)】
-  // 见上面 `pd.vertexLayout = ...` 那段:迁移到 Slang 之后 fullscreenVS 有
-  // **两个** R32_UINT 顶点属性(Location 0 = gl_VertexIndex、Location 1 =
-  // gl_InstanceIndex),所以管线**必须**声明布局。但只声明布局还不够:
-  //   - 设备只对 binding 0 有兜底(`vulkan_device_frame.cpp` 的 Draw 分支,
-  //     兜底缓冲内容是 0..N-1),而**没有** binding 1 的兜底;
-  //   - 缺 binding 1 时实例号读成 0/未定义,16 个实例全落在实例 0 的位置,
-  //     整张图只剩清屏色 —— 正好表现为 `sdk_lu[0] == 0`。
-  // 所以这里按"顶点布局只认反射"(本次迁移的核心口径)把两条流都绑上。
-  //
-  // Vertex / Staging 桶都按 64 KiB 整页分配,必须先各预取一页
-  // (否则 create_buffer 与 upload 都会直接报内存不足)。
+  // 载体是 VERTEX-rate 的单流（stride 8），Vulkan 对顶点率属性只按 vertexIndex
+  // 取址，**不会**按实例偏移，所以多实例绘制必须摊平成 draw(顶点数×实例数, 1)。
+  // 内容按 shaders/RULE_I_DECISION.md：
+  //   fullscreenVS 的角点表只有 3 项 ⇒ 6 顶点的顶点序号必须是 0,1,2,0,1,2
+  //   （写成 0..5 会越界读角点表，且校验层零报错）；实例号逐实例递增。
+  const dev::u32 kQuadCorner[6] = {0, 1, 2, 0, 1, 2};
+  const dev::u32 kQuadVertexCount = 6;
+  const dev::u32 kQuadInstanceCount = kCols * kRows;
+  std::vector<dev::u32> carrier;
+  carrier.reserve(kQuadVertexCount * kQuadInstanceCount * 2u);
+  for (dev::u32 n = 0; n < kQuadInstanceCount; ++n) {
+    for (dev::u32 i = 0; i < kQuadVertexCount; ++i) {
+      carrier.push_back(kQuadCorner[i]);
+      carrier.push_back(n);
+    }
+  }
   ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Vertex, 1).ok());
   ASSERT_TRUE(d->memory_allocator()->reserve_pages(res::MemoryKind::Staging, 1).ok());
   res::BufferDesc vbd0;
-  vbd0.size = sizeof(kQuadIndices);
+  vbd0.size = carrier.size() * sizeof(dev::u32);
   vbd0.usage = res::BufferUsage::Vertex;
   auto vb0r = d->create_buffer(vbd0);
   ASSERT_TRUE(vb0r.ok()) << vb0r.message();
   std::unique_ptr<res::IBuffer> vb0 = std::move(vb0r.value());
   {
-    auto us = vb0->upload(kQuadIndices, sizeof(kQuadIndices));
+    auto us = vb0->upload(carrier.data(), vbd0.size);
     ASSERT_TRUE(us.ok()) << us.message;
   }
   vb0->flush_pending();
-  res::BufferDesc vbd1;
-  vbd1.size = sizeof(kInstanceId);
-  vbd1.usage = res::BufferUsage::Vertex;
-  auto vb1r = d->create_buffer(vbd1);
-  ASSERT_TRUE(vb1r.ok()) << vb1r.message();
-  std::unique_ptr<res::IBuffer> vb1 = std::move(vb1r.value());
-  {
-    auto us = vb1->upload(&kInstanceId, sizeof(kInstanceId));
-    ASSERT_TRUE(us.ok()) << us.message;
-  }
-  vb1->flush_pending();
 
   auto submit_sdk_frame = [&](res::IRenderTarget* tgt) -> dev::Status {
     auto cr = d->create_command_list();
@@ -1872,13 +1873,12 @@ TEST(SyncModel, UiAndSdkChannelsStayIndependent) {
     if (!s.ok()) return s;
     s = cl->bind_vertex_buffer(vb0->id(), 0, 0);
     if (!s.ok()) return s;
-    s = cl->bind_vertex_buffer(vb1->id(), 1, 0);
-    if (!s.ok()) return s;
     s = cl->bind_pipeline(pl, pl->hash());
     if (!s.ok()) return s;
     res::DrawArgs da;
-    da.vertex_count = 6;          // fullscreen.vert 的 6 顶点四边形
-    da.instance_count = kCols * kRows;  // 4x4 色块;实例 0 = 左上角纯红标定点
+    // 载体是顶点率单流 ⇒ 摊平成 draw(顶点数×实例数, 1)，实例号从载体里读。
+    da.vertex_count = kQuadVertexCount * kQuadInstanceCount;  // 6 × 16 = 96
+    da.instance_count = 1;                                    // 实例 0 = 左上角纯红标定点
     s = cl->draw(da);
     if (!s.ok()) return s;
     s = cl->end_pass();
@@ -2118,6 +2118,7 @@ TEST(SyncCore, FrameRingAdvancesPerSubmit) {
   // N 帧刚好绕一圈回到起点;多 1 帧作为区分"轮转"与"原地不动"的对照。
   std::vector<dev::u32> submitted_slots;
   const dev::u32 frames = n + 1;
+
   for (dev::u32 f = 0; f < frames; ++f) {
     auto cr = d->create_command_list();
     ASSERT_TRUE(cr.ok()) << cr.message();
@@ -2379,7 +2380,7 @@ TEST(SyncCore, AllocatorFrameBoundaryIsActuallyDriven) {
            "恒假 = mark_pages_in_flight 没有生效,trim() 会在 GPU 还在读内存时整页退给 VMA";
   }
 
-  // 空转提交:同一条命令流,但**不绑** vb,因此不会重新标记它的页。
+  // 空转提交:不绑任何顶点/索引缓冲,因此不会重新标记 vb 的页。
   auto submit_without_vb = [&]() -> dev::Status {
     auto cr = d->create_command_list();
     if (!cr.ok()) return cr.status();
@@ -2393,8 +2394,7 @@ TEST(SyncCore, AllocatorFrameBoundaryIsActuallyDriven) {
     if (!s.ok()) return s;
     res::DrawArgs da;
     da.vertex_count = 6;
-    da.instance_count = 16;
-    s = cl->draw(da);  // fullscreen.vert 不读顶点缓冲:不绑 vb 也能正常出图
+    s = cl->draw(da);
     if (!s.ok()) return s;
     s = cl->end_pass();
     if (!s.ok()) return s;
