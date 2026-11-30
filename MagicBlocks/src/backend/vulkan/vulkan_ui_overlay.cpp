@@ -1112,16 +1112,24 @@ Status UiOverlayPass::render_offscreen() {
     const Status us = write_overlay_ubo(desc_ring_slot_, ubo_raw.data(), ubo_bytes_);
     if (!us.ok()) return us;
   }
-  // 一次 draw 画完全部 UI 图元(单 drawcall,合批完成)。
+  // 每个 UI 图元是一条 4 顶点的 TRIANGLE_STRIP，载体按
+  // (0,n) (1,n) (2,n) (3,n) 逐实例连续排列（见 shaders/RULE_I_DECISION.md）。
   //
-  // 载体是 VERTEX-rate 的 {vertexIndex, instanceIndex} 单流，顶点属性取址只按
-  // vertexIndex 走、不按实例偏移；因此必须摊平：顶点数 × 实例数 个顶点、
-  // 实例数为 1。写成 vkCmdDraw(4, N) 时每个实例都读载体前 4 个元素，
-  // gl_InstanceIndex 恒为 0 —— 所有图元叠到第 0 条实例上，校验层零报错。
-  vkCmdDraw(cmd, kUiVertexCount * instance_count(), 1, 0, 0);
+  // 不能把 N 个实例摊平成一条 4N 顶点的 strip：strip 会把相邻矩形的边界顶点
+  // 也连成三角形（出现跨图元的错三角形）。也不能写成 vkCmdDraw(4, N)：
+  // 顶点属性是 VERTEX-rate，取址只按 vertexIndex 走，每个实例都会读载体前
+  // 4 个元素，gl_InstanceIndex 恒为 0。
+  //
+  // 正确形态是按实例分组、用 firstVertex 定位到该实例的 4 个元素：
+  //   vkCmdDraw(vertexCount=4, instanceCount=1, firstVertex=n*4, 0)
+  // 代价是 N 次 draw；换来的是每个图元独立成条、语义正确。
+  const std::uint32_t n_inst = instance_count();
+  for (std::uint32_t n = 0; n < n_inst; ++n) {
+    vkCmdDraw(cmd, kUiVertexCount, 1, n * kUiVertexCount, 0);
+  }
   vkCmdEndRenderPass(cmd);
   vkEndCommandBuffer(cmd);
-  draw_calls_ = 1;
+  draw_calls_ = n_inst;
   // 4) 提交(离屏路径;UI 层 Presenter 不再为它提交)
   //
   // 【2026-11-11】原来这里是 vkQueueSubmit(…, VK_NULL_HANDLE) + vkQueueWaitIdle ——
