@@ -108,6 +108,10 @@ class MainActivity : ComponentActivity() {
     // 直到松手才变 —— 用它避免"松手时值没变也重建一次交换链"。
     private var appliedRenderScale by mutableStateOf(-1f)
 
+    // 帧率上限（60–240fps），默认 120。与上屏分辨率一样带记忆：
+    // 初值只能是常量（原因同 renderScale），真实值在 onCreate 里 restoreTargetFps() 读回。
+    private var targetFps by mutableStateOf(120)
+
     // ---------------------------------------------------------------- 玩法
     //
     // 四个玩法按钮对应 `src/features/` 里的四套实现，id 原样传给引擎。
@@ -177,6 +181,8 @@ class MainActivity : ComponentActivity() {
         // 先把上次运行的上屏分辨率读回来 —— 必须赶在 EngineSurfaceView.attach()
         // 之前，否则第一帧会按 100% 建交换链，然后立刻被重建一次（白掉一次链）。
         restoreRenderScale()
+        // 帧率上限同理，也必须赶在引擎 attach 之前读回来。
+        restoreTargetFps()
 
         // 全屏沉浸 + edge-to-edge。
         //
@@ -237,6 +243,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+
+            // 帧率上限同样必须在渲染循环启动前推进引擎：否则首帧会按默认
+            // 120fps 跑一拍，之后才被 UI 侧纠正 —— 与分辨率同理。
+            applyTargetFps(this@MainActivity.targetFps)
         }
 
         // 2D 画布：**必须在 composeView 之后 addView**（也就是压在最上层）。
@@ -325,6 +335,14 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         if (prev != renderScale) viewRevision++
+                    },
+                    targetFps = targetFps,
+                    onTargetFpsChange = { next, commit ->
+                        val applied = surfaceView.applyTargetFps(next)
+                        if (applied != targetFps) targetFps = applied
+                        // 松手才落盘：拖动过程中每格都写 SharedPreferences 没有意义。
+                        if (commit) saveTargetFps(targetFps)
+                        viewRevision++
                     },
                     modelScan = modelScan,
                     modelError = modelError,
@@ -830,6 +848,25 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun restoreTargetFps() {
+        val saved = try {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getInt(KEY_TARGET_FPS, DEFAULT_TARGET_FPS)
+        } catch (e: Throwable) {
+            Log.w(MbRenderer.TAG, "读帧率上限偏好失败，按 $DEFAULT_TARGET_FPS 处理: ${e.message}")
+            DEFAULT_TARGET_FPS
+        }
+        targetFps = saved.coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
+        Log.i(MbRenderer.TAG, "恢复帧率上限 ${targetFps}fps")
+    }
+
+    private fun saveTargetFps(fps: Int) {
+        try {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(KEY_TARGET_FPS, fps).apply()
+        } catch (e: Throwable) {
+            Log.w(MbRenderer.TAG, "保存帧率上限偏好失败: ${e.message}")
+        }
+    }
+
     override fun onDestroy() {
         Log.i(MbRenderer.TAG, "MainActivity.onDestroy")
         surfaceView.dispose()
@@ -842,6 +879,12 @@ class MainActivity : ComponentActivity() {
 
         /** 上屏分辨率缩放比（Float，0.25~1.0）。跨进程重启保留。 */
         private const val KEY_RENDER_SCALE = "render_scale"
+
+        /** 帧率上限（Int，60~240）。跨进程重启保留。 */
+        private const val KEY_TARGET_FPS = "target_fps"
+        private const val DEFAULT_TARGET_FPS = 120
+        private const val MIN_TARGET_FPS = 60
+        private const val MAX_TARGET_FPS = 240
     }
 }
 
@@ -919,6 +962,8 @@ private fun OverlayUi(
     renderScale: Float,
     renderSize: String,
     onRenderScaleChange: (Float, Boolean) -> Unit,
+    targetFps: Int,
+    onTargetFpsChange: (Int, Boolean) -> Unit,
     modelScan: ModelScan?,
     modelError: String?,
     selectedModel: ModelItem?,
@@ -1014,6 +1059,8 @@ private fun OverlayUi(
             onToggleHudVisible = onToggleHudVisible,
             onSelectMsaa = onSelectMsaa,
             onRenderScaleChange = onRenderScaleChange,
+            targetFps = targetFps,
+            onTargetFpsChange = onTargetFpsChange,
             onSelectPlayMode = onSelectPlayMode,
             sketch3D = sketch3D,
             sketchTool = sketchTool,
@@ -1234,6 +1281,8 @@ private fun FunctionPanel(
     msaaCurrent: Int,
     renderScale: Float,
     renderSize: String,
+    targetFps: Int,
+    onTargetFpsChange: (Int, Boolean) -> Unit,
     hudVisible: Boolean,
     playMode: PlayMode,
     onZoomIn: () -> Unit,
@@ -1338,6 +1387,32 @@ private fun FunctionPanel(
             },
             valueRange = 0.25f..1.0f,
             steps = 14,  // 25%..100% 每 5% 一档
+            modifier = Modifier.fillMaxWidth().height(28.dp),
+            colors = SliderDefaults.colors(
+                thumbColor = kAccent,
+                activeTrackColor = kAccent,
+                inactiveTrackColor = kButtonBg
+            )
+        )
+
+        // ---- 帧率上限 ----
+        //
+        // 与上屏分辨率一样：拖动时只更新数值（滑块跟手 + 文本实时变化），
+        // 松手才落盘。区别是帧率切换很轻（不重建交换链、下一拍生效），
+        // 所以拖动中就可以一直推给引擎，用户能即时看到画面帧率的变化。
+        SectionLabel("帧率上限")
+        Text(
+            "${targetFps} fps",
+            color = kTextDim,
+            fontSize = 9.sp,
+            modifier = Modifier.padding(bottom = 2.dp)
+        )
+        Slider(
+            value = targetFps.toFloat(),
+            onValueChange = { onTargetFpsChange(it.roundToInt(), false) },
+            onValueChangeFinished = { onTargetFpsChange(targetFps, true) },
+            valueRange = 60f..240f,
+            steps = 179,   // 60..240 每 1fps 一档
             modifier = Modifier.fillMaxWidth().height(28.dp),
             colors = SliderDefaults.colors(
                 thumbColor = kAccent,
