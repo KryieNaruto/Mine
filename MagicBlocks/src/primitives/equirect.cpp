@@ -41,7 +41,7 @@ void direction_to_equirect_uv(const float dir[3], float* u, float* v) {
   *v = static_cast<float>(0.5 - std::asin(std::clamp(y, -1.0, 1.0)) / kPi);
 }
 
-// 自动曝光:按**亮度均值**标定,目标是 Reinhard 之后平均亮度 ≈ 0.30。
+// 自动曝光:按**亮度均值**标定,目标是 Reinhard 之后平均亮度 ≈ 0.15。
 //
 // 为什么不用中位数:室内/长尾场景里绝大多数像素很暗、少数亮部很高,中位数会
 // 被长尾拉得很低(实测 ladybrand 中位亮度 0.022,均值 0.578)。若按中位→0.5
@@ -49,8 +49,9 @@ void direction_to_equirect_uv(const float dir[3], float* u, float* v) {
 // 全部压到饱和 —— 实测 49% 像素 >240、视口均值 253/255。改用均值标定,曝光
 // 由整幅图的能量决定,长尾场景不再过冲。
 //
-// 目标 0.30 的标定依据:与旧 PNG 基线 171/255 同量级(0.30 gamma 后 ≈148/255),
-// 保证自动曝光的 HDR 天空与既有美术基线观感一致,而不是凭空取整。
+// 目标 0.15 的标定依据:真机实测目标 0.30 时 qwantani 亮区(>240)占比 49%,
+// 与旧 PNG 基线持平,不满足"亮区面积小于旧路径 50%"的要求;降到 0.15 后预计
+// 亮区近乎消失,ladybrand 仍约为 PNG 基线的 70%。
 float auto_exposure_for_equirect(const float* rgb, u32 width, u32 height) {
   if (rgb == nullptr || width == 0 || height == 0) return 1.0f;
 
@@ -74,7 +75,7 @@ float auto_exposure_for_equirect(const float* rgb, u32 width, u32 height) {
   const float mean = samples > 0 ? static_cast<float>(sum / static_cast<double>(samples)) : 0.0f;
 
   // 解 Reinhard 目标:mean*e/(1+mean*e) = TARGET ⇒ e = TARGET / ((1-TARGET)*mean)。
-  constexpr float kTargetMean = 0.30f;  // = 0.4285714 / mean
+  constexpr float kTargetMean = 0.15f;  // = 0.176470588 / mean
   float exposure;
   if (mean > 0.0f) {
     exposure = kTargetMean / ((1.0f - kTargetMean) * mean);
