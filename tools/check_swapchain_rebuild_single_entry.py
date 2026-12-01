@@ -61,6 +61,11 @@ BLASTBufferQueue 开始刷 `Failed to acquire a buffer, err=NO_BUFFER_AVAILABLE`
       在调用 `detachSurface(` / `session.destroy(` 之前,必须有一个
       `renderThread != null` 的守卫,且守卫分支内以裸 `return` 结束。
 
+  R6  **同一 Surface 上不得重建交换链**（真机 Mali 实测必崩）：
+      `rebuildSurface` 函数体内，`session.detachSurface(` 之前必须出现
+      `session.reconfigureSurface(`（同一 Surface 的附件级重建分支）；
+      `applyMsaa` / `applyRenderScale` 的函数体内不得直接出现 `detachSurface(`。
+
 == 判定口径的三处**故意窄化**(避免把正确写法判红) ==
 
   · **只认调用,不认定义**。`MbRenderer.kt` 里的 `fun attachSurface(...)` 是 JNI
@@ -316,6 +321,38 @@ def check_file(path: Path) -> list[str]:
                 f"销毁交换链/窗口会让它 use-after-free(D13)。"
             )
 
+    # R6:同一 Surface 上不得重建交换链。
+    #
+    # 真机 XCD1205AF826201978（Mali-G57, Android 14）实测：同一 Surface 上
+    # 销毁/重建 VkSwapchainKHR 后，新链第一帧 present 必 SIGSEGV
+    # （libui Fence::waitForever ← BufferQueueProducer::queueBuffer）。
+    # 应用侧已排除 surface/旧链生存期、oldSwapchain 交接、延迟、image 数量；
+    # 换一块 Surface 新建交换链则完全正常。所以：
+    #   · 同一 Surface 的参数变化只允许 reconfigureSurface(（附件级重建）；
+    #   · detach→attach 只允许出现在"Surface 身份变了"的路径上。
+    if path.name == "EngineSurfaceView.kt":
+        for name, start, end in function_bodies(clean):
+            if name == "rebuildSurface":
+                detach_at = [k for k in range(start, end + 1) if DETACH_CALL in lines[k]]
+                if not detach_at:
+                    continue
+                first_detach = detach_at[0]
+                if not any("reconfigureSurface(" in lines[k] for k in range(start, first_detach)):
+                    problems.append(
+                        f"{path}:{first_detach + 1}: [R6] `rebuildSurface` 在 "
+                        f"`{DETACH_CALL}` 之前没有 `reconfigureSurface(` 分支 —— "
+                        f"同一 Surface 上的 MSAA/参数变化会走 detach→attach，"
+                        f"真机上重建交换链后第一帧 present 必崩。"
+                    )
+            if name in ("applyMsaa", "applyRenderScale"):
+                for k in range(start, end + 1):
+                    if DETACH_CALL in lines[k]:
+                        problems.append(
+                            f"{path}:{k + 1}: [R6] 函数 `{name}` 里直接调用了 "
+                            f"`{DETACH_CALL}` —— 必须交给 `rebuildSurface()` 的 "
+                            f"`reconfigureSurface(` 分支，禁止自己 detach→attach。"
+                        )
+
     # R3:建链调用点必须收敛到一处。
     if path.name == "EngineSurfaceView.kt" and len(rebuild_entry_functions) > 1:
         where = ", ".join(f"`{n}`(第 {l} 行)" for n, l in rebuild_entry_functions)
@@ -346,7 +383,7 @@ def main() -> int:
 
     print(f"[D1D13] OK 交换链重建/销毁路径已收敛: 扫描 {len(files)} 个 Kotlin 文件,")
     print("[D1D13]    未发现\"建新链不拆旧链\"、\"按尺寸跳过重建\"、\"多处置建链\"、")
-    print("[D1D13]    \"丢弃 attachSurface 返回值\"、\"线程未退出就销毁\" 五类问题。")
+    print("[D1D13]    \"丢弃 attachSurface 返回值\"、\"线程未退出就销毁\" 六类问题。")
     return 0
 
 

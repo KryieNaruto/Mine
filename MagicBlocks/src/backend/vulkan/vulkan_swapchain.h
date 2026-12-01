@@ -93,6 +93,10 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
   // 绝不因为 MSAA 不可用而挡住上屏。
   std::uint32_t msaa_samples() const { return msaa_samples_; }
 
+  // 只重建 MS/深度图与 image view，**交换链与 surface 完全不动**。
+  // MSAA / 深度开关变化必须走这里：真机在同一 Surface 上重建交换链必崩。
+  device::Status reconfigure_attachments(std::uint32_t samples, bool with_depth);
+
   // ---- 给测试用的无 Vk 探针（G3：backend 之外不许出现 Vk* 类型名）----
   //
   // 为什么需要它们：per-image MSAA 的正确性就是"每张交换链图配一张自己的 MS 图"，
@@ -203,7 +207,14 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
 
  private:
   device::Status destroy_swapchain();
-  device::Status create_swapchain_objects(device::Extent2D extent);
+  // old_swapchain 非空时走 VkSwapchainCreateInfoKHR::oldSwapchain 交接：
+  // 新链创建成功后由调用方销毁旧链，创建期间旧链始终保持有效。
+  device::Status create_swapchain_objects(device::Extent2D extent,
+                                          VkSwapchainKHR old_swapchain = VK_NULL_HANDLE);
+
+  // 按 requested_msaa_/requested_depth_ 创建 MS 与深度图（每张交换链图一份）。
+  // create_swapchain_objects() 与 reconfigure_attachments() 共用。
+  device::Status create_attachments();
 
   // 本交换链的"帧环"是否与设备的同步核心对齐(acquire 拿到了信号量)。
   //
@@ -223,6 +234,8 @@ class VulkanSwapchain final : public device::ISwapchain, public SwapchainImagePr
   std::uint32_t current_index_ = 0;
   device::Extent2D extent_{};
   device::Format format_ = device::Format::BGRA8_UNORM;
+  // 交换链真实颜色格式。重建附件（MS/深度图）时要用，故单独留存。
+  VkFormat image_format_ = VK_FORMAT_UNDEFINED;
   device::PresentMode present_mode_ = device::PresentMode::Fifo;
   std::vector<device::PresentMode> modes_;
   // 每张 image 包一个只读 IRenderTarget 视图(不拥有图像)

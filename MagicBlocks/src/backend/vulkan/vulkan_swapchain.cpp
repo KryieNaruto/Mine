@@ -206,7 +206,8 @@ Status VulkanSwapchain::init(Extent2D extent) {
   return Status::Ok_();
 }
 
-Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
+Status VulkanSwapchain::create_swapchain_objects(Extent2D extent,
+                                                 VkSwapchainKHR old_swapchain) {
   VkSurfaceCapabilitiesKHR caps{};
   VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx_.phys, surface_, &caps);
   if (r != VK_SUCCESS) return Status::InitFailed(fmt_err("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", r));
@@ -318,6 +319,7 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
                      : (present_mode_ == PresentMode::Immediate)  ? VK_PRESENT_MODE_IMMEDIATE_KHR
                                                                   : VK_PRESENT_MODE_FIFO_KHR;
   scci.clipped = VK_TRUE;
+  scci.oldSwapchain = old_swapchain;
   r = vkCreateSwapchainKHR(ctx_.device, &scci, nullptr, &swapchain_);
   // MAILBOX 虽被 surface 声明支持，个别驱动仍会拒绝它。此时回退 FIFO 重建一次，
   // 而不是让整个 Surface 初始化失败(那样用户看到的是黑屏，比 60fps 严重得多)。
@@ -352,6 +354,34 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
                       extent_.width, extent_.height, ic, pre_transform_);
 #endif
 
+  image_format_ = chosen.format;
+
+  // MS 与深度附件（每张交换链图一份）。抽成 create_attachments()：MSAA 变化时
+  // 只重建附件，绝不重建交换链（真机同 Surface 重建交换链必崩）。
+  (void)create_attachments();
+
+  views_.clear();
+  for (std::uint32_t i = 0; i < ic; ++i) {
+    // 每张交换链图像对应一个视图，且必须带上自己的 VkImage ——
+    // submit_device_frame 就是靠它把 render pass 建在这张图上。
+    // MS 图也按 i 取，不能所有 view 共用 msaa_images_[0]。
+    const VkImage msaa_for_i = (i < msaa_images_.size()) ? msaa_images_[i] : VK_NULL_HANDLE;
+    const VkImage depth_for_i = (i < depth_images_.size()) ? depth_images_[i] : VK_NULL_HANDLE;
+    views_.push_back(std::make_unique<SwapchainImageView>(extent_, images_[i], format_, msaa_for_i,
+                                                          msaa_samples_, depth_for_i));
+  }
+  log_chain_footprint(ic);
+  // 【t52 t20】能力探针放在交换链建好之后：此时 chosen.format / extent 都是真值，
+  // 探针里的格式清单也只是"设备支持什么"，与本次建链结果并列可读。
+  log_transient_attachment_probe();
+  return Status::Ok_();
+}
+
+// 按 requested_msaa_/requested_depth_ 创建 MS 与深度图（每张交换链图一份）。
+// create_swapchain_objects() 与 reconfigure_attachments() 共用。
+Status VulkanSwapchain::create_attachments() {
+  const std::uint32_t ic = static_cast<std::uint32_t>(images_.size());
+
   // ---- MSAA：每张交换链图配一张自己的 MS 图 ----
   //
   // 共用一张 MS 图的后果：swapchain 图有 3~4 张，GPU 可能同时持有 2~3 帧在飞。
@@ -385,11 +415,11 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
     // 用户设备上静默降级:UI 显示 8x,实际 MS 图不能用,棱边依旧锯齿且零日志。
     //
     // 这里主动查,不依赖任何调试组件,任何构建、任何设备都生效。
-    if (ok_msaa && !color_format_supports_samples(ctx_.phys, chosen.format, requested_msaa_)) {
+    if (ok_msaa && !color_format_supports_samples(ctx_.phys, image_format_, requested_msaa_)) {
       char buf[192];
       std::snprintf(buf, sizeof(buf),
                     "颜色格式 %u 不支持 %ux 采样(驱动会「成功」返回一张无效图,所以必须在建图前拦)",
-                    static_cast<unsigned>(chosen.format), static_cast<unsigned>(requested_msaa_));
+                    static_cast<unsigned>(image_format_), static_cast<unsigned>(requested_msaa_));
       msaa_status = Status::Unsupported(buf);
       ok_msaa = false;
     }
@@ -414,7 +444,7 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
       //   TRANSIENT_ATTACHMENT **不能降低实际驻留，反而更贵**。不采用。
       // ⇒ 代码路径保留（含三道闸门与降级日志），这是"精准请求内存"的有价值否证；
       //   换驱动/换设备时可直接改回 true 复测，不必重写。
-      msaa_status = create_image(ctx_, chosen.format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      msaa_status = create_image(ctx_, image_format_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                  VK_IMAGE_LAYOUT_UNDEFINED, extent_.width, extent_.height,
                                  &msaa_images_[i], &msaa_pages_[i], bits, "swapchain.ms",
                                  /*allow_transient_attachment=*/false);
@@ -489,20 +519,6 @@ Status VulkanSwapchain::create_swapchain_objects(Extent2D extent) {
     }
   }
 
-  views_.clear();
-  for (std::uint32_t i = 0; i < ic; ++i) {
-    // 每张交换链图像对应一个视图，且必须带上自己的 VkImage ——
-    // submit_device_frame 就是靠它把 render pass 建在这张图上。
-    // MS 图也按 i 取，不能所有 view 共用 msaa_images_[0]。
-    const VkImage msaa_for_i = (i < msaa_images_.size()) ? msaa_images_[i] : VK_NULL_HANDLE;
-    const VkImage depth_for_i = (i < depth_images_.size()) ? depth_images_[i] : VK_NULL_HANDLE;
-    views_.push_back(std::make_unique<SwapchainImageView>(extent_, images_[i], format_, msaa_for_i,
-                                                          msaa_samples_, depth_for_i));
-  }
-  log_chain_footprint(ic);
-  // 【t52 t20】能力探针放在交换链建好之后：此时 chosen.format / extent 都是真值，
-  // 探针里的格式清单也只是"设备支持什么"，与本次建链结果并列可读。
-  log_transient_attachment_probe();
   return Status::Ok_();
 }
 
@@ -759,14 +775,59 @@ void VulkanSwapchain::destroy_depth_images() {
   depth_pages_.clear();
 }
 
+Status VulkanSwapchain::reconfigure_attachments(std::uint32_t samples, bool with_depth) {
+  if (swapchain_ == VK_NULL_HANDLE) {
+    return Status::Invalid("reconfigure_attachments: 交换链未创建");
+  }
+  requested_msaa_ = samples == 0 ? 1u : samples;
+  requested_depth_ = with_depth;
+  Status idle = wait_device_frames_idle(ctx_);
+  if (!idle.ok()) return idle;
+  frame_acquired_ = false;
+  destroy_msaa_images();
+  destroy_depth_images();
+  Status s = create_attachments();
+  if (!s.ok()) return s;
+  // view 缓存了 MS/深度句柄，必须跟着换。
+  views_.clear();
+  for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(images_.size()); ++i) {
+    const VkImage msaa_for_i = (i < msaa_images_.size()) ? msaa_images_[i] : VK_NULL_HANDLE;
+    const VkImage depth_for_i = (i < depth_images_.size()) ? depth_images_[i] : VK_NULL_HANDLE;
+    views_.push_back(std::make_unique<SwapchainImageView>(extent_, images_[i], format_,
+                                                          msaa_for_i, msaa_samples_, depth_for_i));
+  }
+  return Status::Ok_();
+}
+
 Status VulkanSwapchain::rebuild(Extent2D new_extent) {
   if (new_extent.width == 0 || new_extent.height == 0) {
     return Status::Invalid("rebuild: extent 必须 > 0");
   }
   if (!surface_) return Status::DeviceLost("rebuild: surface 已失效(SurfaceDestroyed 之后需重建)");
-  Status s = destroy_swapchain();
-  if (!s.ok()) return s;
-  return create_swapchain_objects(new_extent);
+
+  // 【2026-11-30 真机实测】同一块 Surface 上重建交换链后，新链第一帧
+  // vkQueuePresentKHR 必崩在 BufferQueueProducer::queueBuffer → Fence::waitForever。
+  // 这里仍采用 oldSwapchain 交接（先建后毁，比"先毁后建"更符合规范），
+  // 但它**不能**消除上面的崩溃 —— 该崩溃已用"先毁后建 / 保留旧链 / 延迟 /
+  // 沿用 image 数量"逐条排除过。正常路径不再走本函数：
+  //   · MSAA/深度变化 → reconfigure_attachments()（只重建附件）；
+  //   · 同 Surface 尺寸变化 → 上层直接跳过（保留旧链由合成器缩放）；
+  //   · 本函数只留给 OUT_OF_DATE 兜底与"新 Surface"以外的极端情形。
+  Status idle = wait_device_frames_idle(ctx_);
+  frame_acquired_ = false;
+  views_.clear();
+  destroy_depth_images();
+  destroy_msaa_images();
+  images_.clear();
+
+  VkSwapchainKHR old = swapchain_;
+  swapchain_ = VK_NULL_HANDLE;
+  Status s = create_swapchain_objects(new_extent, old);
+  if (old != VK_NULL_HANDLE) {
+    // 新链已创建成功（oldSwapchain 交接完成），旧链可以立刻销毁。
+    vkDestroySwapchainKHR(ctx_.device, old, nullptr);
+  }
+  return s;
 }
 
 IRenderTarget* VulkanSwapchain::current_target() {
