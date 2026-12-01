@@ -86,7 +86,9 @@ function Invoke-CubeMapDownsample {
 $failed = 0
 foreach ($f in $lock.files) {
   $rel = $f.path -replace '/', '\'
-  $src = Join-Path $Source $rel
+  # 有些资产不在 $Source 树下（例如 .hdr 母版在 PbrViewer 子项目里），
+  # 条目可用 source 覆盖成绝对路径；其余仍按 source_root + path 拼。
+  if ($f.PSObject.Properties.Name -contains 'source') { $src = $f.source } else { $src = Join-Path $Source $rel }
   $dst = Join-Path $Dest $rel
   $dstDir = Split-Path -Parent $dst
 
