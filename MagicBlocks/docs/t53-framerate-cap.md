@@ -12,7 +12,7 @@
 | 文件 | 改动 |
 |---|---|
 | `android/app/src/main/java/com/magicblocks/pad/EngineSurfaceView.kt` | `@Volatile targetFps`；`renderLoopBody()` 按 `1_000_000_000L / targetFps` 计算目标周期并以纳秒补睡；新增 `applyTargetFps(fps): Int`（夹取 60–240、返回生效值、不重建交换链）与 `currentTargetFps()`；`renderOnce()` 返回值单位由 ms 改为 ns；`MB_PERF` 增加 `cap=` 字段 |
-| `android/app/src/main/java/com/magicblocks/pad/MainActivity.kt` | 右栏「功能」面板新增「帧率上限」滑块（1 fps 步进，60–240）；拖动即时推给引擎，松手写 SharedPreferences（`mb_prefs/target_fps`）；启动时在渲染循环前恢复记忆值 |
+| `android/app/src/main/java/com/magicblocks/pad/MainActivity.kt` | 右栏「功能」面板新增「帧率上限」滑块（1 fps 步进，60–240）；拖动即时推给引擎，松手写 SharedPreferences（`mb_prefs/target_fps`）；启动时在渲染循环前恢复记忆值。HUD 大号数字改为渲染循环**实际出帧率**，引擎换算帧率（`1000/engineMs`）降为副信息行 |
 
 默认值 120 由 `EngineSurfaceView.DEFAULT_TARGET_FPS` 与 `MainActivity.DEFAULT_TARGET_FPS` 共同保证。
 
@@ -47,6 +47,22 @@
 
 截图证据（二进制不入库）：`/tmp/mb_cap60.png`（滑条 60）、`/tmp/mb_cap120_final.png`（滑条 120）。
 
+### 4.1 HUD 显示口径（2026-12-01 修正）
+
+现象：`PerfIndicator` 原先把 `engineFps = 1000/engineMs` 当主数字（上限 120 时显示约 340–543），
+看起来像上限没生效。实际 `MB_PERF fps=`（渲染循环每秒成功 render 次数）在同一时刻是 104–114。
+
+修正：主数字改用 `perf.fps`，标签 `fps`；`engineFps/engineMs` 放到副信息行
+（`引擎 N fps · x.x ms ...`）。真机复核：
+
+| cap | HUD 主数字 | `MB_PERF fps` | HUD 副行引擎 fps | `MB_PERF engine_fps` |
+|---|---|---|---|---|
+| 60 | 57 | 56.47 | 302 | 285.4 |
+| 120 | 105–113 | 104.12–114.05 | 355–543 | 346.6–780.6 |
+
+HUD 主数字与 `MB_PERF fps=` 在采样窗口错位下相差 ≤2；引擎 fps 是工作量换算值，可远高于 cap。
+渲染循环在全仓只有 `EngineSurfaceView.renderLoopBody()` 一处 `while`，没有第二条原生循环。
+
 ## 5. 【已证实】
 
 1. **默认 120**：`target_fps` 键不存在时，启动日志为 `恢复帧率上限 120fps`，`MB_PERF cap=120`。
@@ -55,6 +71,8 @@
 4. **跨启动记忆**：`target_fps` 落盘为 60/240/120；`am force-stop` 后重启，恢复值与 `MB_PERF cap=` 一致。
 5. **编译门**：`clean assembleDebug` 退出码 0，无 Kotlin 编译错误。
 6. **无失败帧**：全部读数 `fails=0`。
+7. **HUD 口径**：主数字=渲染循环实际出帧率，与 `MB_PERF fps=` 同量级且 ≤ cap；
+   引擎换算 fps 在副行，实测 285–780（cap 120 时），不再冒充应用帧率。
 
 ## 6. 【推断】
 
