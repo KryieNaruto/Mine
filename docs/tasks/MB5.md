@@ -2,9 +2,9 @@
 id: MB5
 title: 接入 EXR 派生的 Radiance HDR 资产与 RGBE 解码
 version: main
-status: todo
-owner: ""
-updated: 2026-12-01T20:21:33+08:00
+status: doing
+owner: claude
+updated: 2026-12-01T21:10:12+08:00
 link: E:/workspace/myspace/RayTracing/_install/bin/res/hdrs/*.exr；PbrViewer/tools/t27_build_hdr_from_exr.py
 ---
 
@@ -13,3 +13,4 @@ link: E:/workspace/myspace/RayTracing/_install/bin/res/hdrs/*.exr；PbrViewer/to
 
 ## 记录
 - 2026-12-01T20:21:33+08:00 -: created
+- 2026-12-01T21:10:12+08:00 claude: claim
