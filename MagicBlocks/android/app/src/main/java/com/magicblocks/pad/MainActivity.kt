@@ -1093,8 +1093,11 @@ private fun OverlayUi(
  * fps 性能指示条。
  *
  * 只做"显示"这一件事：数据全部来自 [EngineSurfaceView.currentPerf]，
- * 它是在引擎渲染成功后真实统计出来的（详见那边的注释），
- * 所以这里的数字**反映引擎出帧**，不是 Compose 自己的重绘次数。
+ * 它是在引擎渲染成功后真实统计出来的（详见那边的注释）。
+ *
+ * 大号数字 = 渲染循环实际出帧率（每秒成功 render 次数，受帧率上限约束）；
+ * 引擎 fps = 1000/引擎单帧耗时，是工作量换算值，不是循环节拍
+ * —— 它会高于上限（例如上限 120 时显示 340），不能再拿它当应用帧率。
  *
  * 颜色分档是给人看的门槛，不是精度：
  *   >=50 绿（满帧附近） / 30~49 黄（明显掉帧但还能用） / <30 红（卡）
@@ -1102,28 +1105,29 @@ private fun OverlayUi(
  */
 @Composable
 private fun PerfIndicator(perf: EngineSurfaceView.PerfSnapshot) {
+    val loopFps = perf.fps
     val engineFps = perf.engineFps
     val color = when {
-        engineFps <= 0f -> Color(0xFF666C7A)
-        engineFps >= 50f -> Color(0xFF7FE0A0)
-        engineFps >= 30f -> Color(0xFFE8C15A)
+        loopFps <= 0f -> Color(0xFF666C7A)
+        loopFps >= 50f -> Color(0xFF7FE0A0)
+        loopFps >= 30f -> Color(0xFFE8C15A)
         else -> Color(0xFFE8665A)
     }
     Row(verticalAlignment = Alignment.Bottom) {
         Text(
-            text = if (engineFps <= 0f) "--" else "%.0f".format(engineFps),
+            text = if (loopFps <= 0f) "--" else "%.0f".format(loopFps),
             color = color,
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold
         )
         Spacer(Modifier.size(3.dp))
         Column {
-            Text("fps·引擎", color = color, fontSize = 11.sp)
+            Text("fps", color = color, fontSize = 11.sp)
             // 平均/峰值耗时：平均告诉你稳态，峰值告诉你有没有偶发卡顿。
             if (engineFps > 0f) {
                 Text(
-                    text = "%.1f ms  等上屏 %.1f ms  峰值 %.0f ms".format(
-                        perf.engineMs, perf.waitMs, perf.frameMsMax),
+                    text = "引擎 %.0f fps · %.1f ms  等上屏 %.1f ms  峰值 %.0f ms".format(
+                        engineFps, perf.engineMs, perf.waitMs, perf.frameMsMax),
                     color = kTextDim,
                     fontSize = 9.sp
                 )

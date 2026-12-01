@@ -124,6 +124,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     /** 引擎侧一次采样的性能快照，供 Compose 状态栏展示。 */
     data class PerfSnapshot(
+        /** 渲染循环实际出帧率（每秒成功 render 次数，受帧率上限约束）。 */
         val fps: Float,
         val frameMsAvg: Float,
         val frameMsMax: Float,
@@ -142,7 +143,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
          * —— 它和执行时间一起说明瓶颈在 GPU 还是 CPU。
          */
         val gpuMs: Float = -1f,
-        /** 引擎自身帧率（不含 present 等待）；0 = 还没采到。 */
+        /** 引擎自身帧率（不含 present 等待）；= 1000/engineMs 的换算值，不是循环节拍；0 = 还没采到。 */
         val engineFps: Float = 0f,
         /** 引擎自身每帧耗时(ms)，不含 present 等待。 */
         val engineMs: Float = 0f,
