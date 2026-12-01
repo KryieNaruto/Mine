@@ -2,9 +2,9 @@
 id: MB4
 title: 修复天空盒选择失败：反射系统把同号异类 binding 误判为自相矛盾
 version: main
-status: doing
+status: review
 owner: claude
-updated: 2026-12-01T20:22:12+08:00
+updated: 2026-12-01T21:07:50+08:00
 link: MagicBlocks/src/backend/vulkan/vulkan_pipeline.cpp:1325-1362；设备 logcat 2026-12-01 20:09
 ---
 
@@ -14,3 +14,4 @@ link: MagicBlocks/src/backend/vulkan/vulkan_pipeline.cpp:1325-1362；设备 logc
 ## 记录
 - 2026-12-01T20:21:27+08:00 -: created
 - 2026-12-01T20:22:12+08:00 claude: claim
+- 2026-12-01T21:07:50+08:00 claude: review
