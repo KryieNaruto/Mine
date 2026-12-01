@@ -29,6 +29,11 @@
 // 零依赖 PNG 解码器（IBL 需要 CPU 侧的六面原始像素 —— 立方体贴图没有 readback）。
 #include "core/image_io.h"
 
+// Radiance HDR(.hdr / RGBE)解码 + 等距柱状 → 六面烘焙：天空盒现在可以直接
+// 来自一张 HDR 全景，不必先离线切成六面 PNG。
+#include "magicblocks/primitives/equirect.h"
+#include "magicblocks/resources/hdr_image.h"
+
 // 模型/立方体的顶点定义（48 字节/顶点）。**内置立方体现在也是这个格式**，
 // 所以所有管线都按同一条流去读 —— 详见 build_cube_prim_vertices()。
 // 曾经的 36 字节布局已删除，理由见 scene_renderer.h 里 struct Vertex 的注释。
@@ -2868,10 +2873,12 @@ std::vector<std::string> SceneRenderer::list_sky_boxes(const std::string& cube_m
   std::error_code ec;
   if (!std::filesystem::is_directory(cube_map_dir, ec)) return out;
 
-  // cubeMap 目录里每个场景是一组 `<base>_right.png` … `<base>_back.png` 六个文件。
-  // 扫出"六面齐全"的 base 名。用后缀反推 base 比逐目录猜更稳
+  // cubeMap 目录里每个场景是一组 `<base>_right.png` … `<base>_back.png` 六个文件，
+  // 或者一张等距柱状的 `<base>.hdr`。扫出"六面齐全"的 PNG base 与所有 HDR stem，
+  // 按名字去重后一起列出。用后缀反推 base 比逐目录猜更稳
   // （有的资源是一个子目录，有的是平铺的一堆文件，两种都要认）。
   std::set<std::string> bases;
+  std::set<std::string> hdr_bases;
   const char* const kSuffixes[res::kCubeFaceCount] = {"_right", "_left", "_top",
                                                        "_bottom", "_front", "_back"};
   for (const auto& entry : std::filesystem::directory_iterator(cube_map_dir, ec)) {
@@ -2879,6 +2886,11 @@ std::vector<std::string> SceneRenderer::list_sky_boxes(const std::string& cube_m
     if (!entry.is_regular_file(ec)) continue;
     const std::string name = entry.path().filename().string();
     if (name.size() <= 4) continue;
+    if (name.compare(name.size() - 4, 4, ".hdr") == 0) {
+      // HDR 是一整张等距柱状图，不需要再凑六面。
+      hdr_bases.insert(name.substr(0, name.size() - 4));
+      continue;
+    }
     if (name.compare(name.size() - 4, 4, ".png") != 0) continue;
     const std::string stem = name.substr(0, name.size() - 4);
     for (const char* suf : kSuffixes) {
@@ -2891,6 +2903,7 @@ std::vector<std::string> SceneRenderer::list_sky_boxes(const std::string& cube_m
     }
   }
   // 只保留六面真的都在的（少一面就不是完整的天空盒，列出来只会让用户点了报错）。
+  std::set<std::string> names;
   for (const std::string& base : bases) {
     bool complete = true;
     for (const char* suf : kSuffixes) {
@@ -2899,8 +2912,11 @@ std::vector<std::string> SceneRenderer::list_sky_boxes(const std::string& cube_m
         break;
       }
     }
-    if (complete) out.push_back(base);
+    if (complete) names.insert(base);
   }
+  // 同一 base 同时有 PNG 与 HDR 时只出现一次（set 去重）。
+  names.insert(hdr_bases.begin(), hdr_bases.end());
+  out.assign(names.begin(), names.end());
   return out;
 }
 
@@ -3178,6 +3194,30 @@ bool SceneRenderer::load_cube_faces_to_environment(const std::string& cube_map_d
     return false;
   };
   if (out == nullptr) return fail("load_cube_faces: out 为空");
+
+  // HDR 优先:`<dir>/<base>.hdr`(等距柱状单图)→ CPU 烘成六面 RGBA8。
+  // 只有不存在时才退回原来的六面 PNG 路径。两条路径产出的 IblEnvironment
+  // 形状相同,后面的 IBL 预计算/上传完全不分叉。
+  {
+    const std::string hdr_path = cube_map_dir + "/" + base_name + ".hdr";
+    std::error_code hdr_ec;
+    if (std::filesystem::is_regular_file(hdr_path, hdr_ec)) {
+      auto img = res::load_radiance_hdr(hdr_path);
+      if (!img.ok()) {
+        return fail("load_cube_faces: 读 HDR 失败: " + hdr_path + "（" + img.message() + "）");
+      }
+      const res::HdrImage& hdr = img.value();
+      // 512 是移动端"画质/带宽"的既有折中(与打包进 APK 的六面 PNG 同尺寸)。
+      if (auto s = prim::equirect_to_environment(hdr.rgb.data(), hdr.width, hdr.height, 512, 1.0f,
+                                                 out);
+          !s.ok()) {
+        return fail("load_cube_faces: HDR → 六面失败: " + hdr_path + "（" + s.message + "）");
+      }
+      __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "天空盒 HDR: %s %ux%u -> 512 六面",
+                          base_name.c_str(), hdr.width, hdr.height);
+      return true;
+    }
+  }
 
   std::vector<std::uint8_t> faces[res::kCubeFaceCount];
   std::uint32_t w = 0, h = 0;

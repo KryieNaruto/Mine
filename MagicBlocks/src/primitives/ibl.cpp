@@ -142,13 +142,7 @@ class EncodeTable {
   std::vector<std::uint8_t> buckets_;
 };
 
-void encode_linear_to_rgba8(const float* rgb, std::uint8_t* out) {
-  const EncodeTable& table = EncodeTable::instance();
-  out[0] = table.encode(rgb[0]);
-  out[1] = table.encode(rgb[1]);
-  out[2] = table.encode(rgb[2]);
-  out[3] = 255;
-}
+// 定义在文件末尾的公开区(见"公开接口"之前的内部工具定义),这里只保留调用点。
 
 // ---------------------------------------------------------------- 方向 ↔ 立方体面
 //
@@ -450,13 +444,11 @@ void convolve_irradiance(const EnvironmentSampler& env, u32 size, u32 samples,
     std::vector<std::uint8_t>& out = cube->levels[f][0];
     for (u32 ty = 0; ty < size; ++ty) {
       for (u32 tx = 0; tx < size; ++tx) {
-        // 像素中心 → 面内 [-1,1] → 方向。
+        // 像素中心 → 面内 [-1,1] → 方向(与公开的 face_pixel_direction 同源)。
         const float u = (static_cast<float>(tx) + 0.5f) / static_cast<float>(size) * 2.f - 1.f;
         const float v = (static_cast<float>(ty) + 0.5f) / static_cast<float>(size) * 2.f - 1.f;
-        const FaceBasis& fb = kFaces[f];
         float n[3];
-        for (int c = 0; c < 3; ++c) n[c] = fb.major[c] + u * fb.u_axis[c] + v * fb.v_axis[c];
-        normalize3(n);
+        face_pixel_direction(f, u, v, n);
 
         float t[3], b[3];
         build_basis(n, t, b);
@@ -579,10 +571,8 @@ bool prefilter_specular_step(const EnvironmentSampler& env, const IblConfig& cfg
         for (u32 tx = 0; tx < size; ++tx) {
           const float u = (static_cast<float>(tx) + 0.5f) / static_cast<float>(size) * 2.f - 1.f;
           const float v = (static_cast<float>(ty) + 0.5f) / static_cast<float>(size) * 2.f - 1.f;
-          const FaceBasis& fb = kFaces[f];
           float n[3];
-          for (int c = 0; c < 3; ++c) n[c] = fb.major[c] + u * fb.u_axis[c] + v * fb.v_axis[c];
-          normalize3(n);
+          face_pixel_direction(f, u, v, n);
 
           float acc[3] = {0.f, 0.f, 0.f};
           float weight = 0.f;
@@ -758,6 +748,32 @@ IblTexture2D build_brdf_lut(u32 size, u32 samples) {
 bool is_pow2(u32 v) { return v != 0 && (v & (v - 1)) == 0; }
 
 }  // namespace
+
+// ---------------------------------------------------------------- 同层共享的内部工具
+
+void face_pixel_direction(u32 face, float u, float v, float out_dir[3]) {
+  // 公开入口:越界面不读数组,给一个确定的退化方向而不是 UB。
+  if (out_dir == nullptr) return;
+  if (face >= res::kCubeFaceCount) {
+    out_dir[0] = 0.f;
+    out_dir[1] = 1.f;
+    out_dir[2] = 0.f;
+    return;
+  }
+  // 与上面 kFaces 的注释表逐字一致:n = major + u*u_axis + v*v_axis。
+  const FaceBasis& fb = kFaces[face];
+  for (int c = 0; c < 3; ++c) out_dir[c] = fb.major[c] + u * fb.u_axis[c] + v * fb.v_axis[c];
+  normalize3(out_dir);
+}
+
+void encode_linear_to_rgba8(const float rgb[3], std::uint8_t out[4]) {
+  if (rgb == nullptr || out == nullptr) return;
+  const EncodeTable& table = EncodeTable::instance();
+  out[0] = table.encode(rgb[0]);
+  out[1] = table.encode(rgb[1]);
+  out[2] = table.encode(rgb[2]);
+  out[3] = 255;
+}
 
 // ---------------------------------------------------------------- 公开接口
 
