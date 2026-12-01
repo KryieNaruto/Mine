@@ -673,21 +673,16 @@ TEST(ShaderReflection, IndexStreamsReplaceEmptyLayout) {
 TEST(ShaderReflection, DescriptorTableMirrorsShaderDeclarations) {
   // 反射表必须**如实反映 shader 源**，不能为了迁就 L1 的槽位表而改写数据。
   //
-  // 这条是踩过的：第一版表为了让 make_descriptor_slots 的 "count==1" 约束
-  // 通过，把 `uPrefiltered[5]` 展开成 binding 1..5 写进了表里。结果是表和
-  // 源对不上 —— 用实现倒推事实。现在表按源写（单 binding + count=5），
-  // 消费侧的 DescriptorSlot 也用 count 承载数组长度，**两侧都不展开**。
-  //
-  // 【t34 B】pbrSceneFSpc 从 push constant 迁到 binding 7 的 UBO 之后本入口是 5 条。
-  // 表里的条目顺序**不是契约**（实测是 [0] 常量块(7) / [1] 辐照度(0) /
-  // [2] 预滤波数组(1) / [3] 高光预滤波(2) / [4] BRDF LUT(6)），
-  // 所以按 binding 号取，不按序号猜 —— 前几轮就是按序号猜错的。
+  // 2026-12-01：PBR 的 IBL 绑定改成"每条 binding 一种类型"——
+  //   预滤波从 `uPrefiltered[5]`（binding 1 的数组）拆成 binding 1..5 的
+  //   五条独立标量声明；辐照度从 binding 0 挪到 8（不能和 VS 的 UBO 同号，
+  //   目标真机 Mali-G57 不支持 VK_EXT_mutable_descriptor_type）。
+  // 于是 pbrSceneFS 这个入口现在是 **8 条**声明（1..5 / 6 / 7 / 8）。
   auto spec = rfl::find_descriptors(key_of("pbr_scene.frag"));
   ASSERT_TRUE(spec.ok()) << msg(spec);
   const auto& d = *spec.value();
-  ASSERT_EQ(d.binding_count, 4u)
-      << "源里是 辐照度 + 预滤波数组 + 高光预滤波 + BRDF LUT 四个采样声明"
-         "（常量块 pbrSceneFSpc 的 binding 7 用 find_uniform_block 单独验证）";
+  ASSERT_EQ(d.binding_count, 8u)
+      << "源里是 预滤波五级(1..5) + BRDF LUT(6) + 常量块(7) + 辐照度(8) 八条声明";
 
   auto by_binding = [&d](mbr::u32 b) -> const rfl::DescriptorBinding* {
     for (mbr::u32 i = 0; i < d.binding_count; ++i) {
@@ -696,18 +691,22 @@ TEST(ShaderReflection, DescriptorTableMirrorsShaderDeclarations) {
     return nullptr;
   };
 
-  const rfl::DescriptorBinding* irr = by_binding(0);
-  ASSERT_NE(irr, nullptr) << "辐照度应当在 binding 0";
+  // 辐照度：binding 8，标量 cube。
+  const rfl::DescriptorBinding* irr = by_binding(8);
+  ASSERT_NE(irr, nullptr) << "辐照度应当在 binding 8";
   EXPECT_NAME_EQ(irr->name, "uIrradiance");
   EXPECT_EQ(irr->count, 1u);
   EXPECT_TRUE(irr->is_cube);
 
-  // 关键：单 binding + count=5，不是五个 binding。
-  const rfl::DescriptorBinding* pre = by_binding(1);
-  ASSERT_NE(pre, nullptr) << "预滤波数组应当在 binding 1";
-  EXPECT_NAME_EQ(pre->name, "uPrefiltered");
-  EXPECT_EQ(pre->count, 5u) << "uPrefiltered[5] 必须原样记成 count=5";
-  EXPECT_TRUE(pre->is_cube);
+  // 预滤波：binding 1..5 各一条，count 都是 1（不再是数组）。
+  for (mbr::u32 b = 1; b <= 5; ++b) {
+    const rfl::DescriptorBinding* pre = by_binding(b);
+    ASSERT_NE(pre, nullptr) << "预滤波第 " << (b - 1) << " 级应当在 binding " << b;
+    EXPECT_EQ(pre->count, 1u) << "每级预滤波都是独立标量声明";
+    EXPECT_TRUE(pre->is_cube);
+  }
+  EXPECT_NAME_EQ(by_binding(1)->name, "uPrefiltered0");
+  EXPECT_NAME_EQ(by_binding(5)->name, "uPrefiltered4");
 
   const rfl::DescriptorBinding* lut = by_binding(6);
   ASSERT_NE(lut, nullptr) << "BRDF LUT 应当在 binding 6";
@@ -715,9 +714,7 @@ TEST(ShaderReflection, DescriptorTableMirrorsShaderDeclarations) {
   EXPECT_EQ(lut->count, 1u);
   EXPECT_FALSE(lut->is_cube) << "BRDF LUT 是 2D 纹理";
 
-  // t34 B 迁过来的常量块：binding 7，UNIFORM_BUFFER，std140 下 112 字节。
-  // 7 不是随手挑的 —— 0..6 已被上面四组表占满，而 descriptor set layout 是
-  // 管线级的（VS 的 pbrSceneVSpc 还占 binding 0），两块必须错开。
+  // 常量块：binding 7，UNIFORM_BUFFER，std140 下 112 字节。
   const rfl::DescriptorBinding* fs_pc = by_binding(7);
   ASSERT_NE(fs_pc, nullptr) << "pbrSceneFSpc 应当在 binding 7";
   EXPECT_NAME_EQ(fs_pc->name, "pbrSceneFSpc");
@@ -730,65 +727,47 @@ TEST(ShaderReflection, DescriptorTableMirrorsShaderDeclarations) {
   EXPECT_EQ(ubo.value()->block_bytes, 112u);
 }
 
+// ★ 本条用例曾名 DescriptorSlotsKeepArrayLengthAsCount，断言
+//   `uPrefiltered[5]` 在表里是"一条槽位 + count=5"。那个模型已被推翻：
+//   L1 的槽位契约是"每个 binding 只放 1 个 COMBINED_IMAGE_SAMPLER"，
+//   渲染器按 binding 1..5 逐级绑定；数组声明会让 layout 只有 binding 1 +
+//   descriptorCount=5，绑定 2..5 时被后端按"未声明 binding"拒绝。
+//   现在 shader 侧就是五条独立标量声明，表里也必须是五条 count=1 的槽位。
 // ============================================================================
-// ★ 本条用例曾名 DescriptorSlotsExpandArraysForL1，断言"数组展开成 5 个独立槽位"。
-//   那个断言**本身是错的**，这里把错在哪写清楚，不要当成"为了配合新实现改了断言"。
-//
-//   它守的是一个错误的近似，不是契约：
-//     * shader 里 `uPrefiltered[5]` 是**一个** binding 上的 **5 元素数组**；
-//     * 展开成 binding 1..5 等于说"这个管线有 5 个不相干的 binding"——
-//       那是**改写 shader 的事实**，不是对它的表达；
-//     * 更要命的是展开之后每条 descriptorCount 仍然是 1，
-//         VUID-VkGraphicsPipelineCreateInfo-layout-07991
-//         "binding 1 ... has an array size of 5 in the SPIR-V but
-//          VkDescriptorSetLayoutBinding::descriptorCount of 1"
-//       照样报 —— 只是把错误从"没表达数组"搬到了"表达成了别的东西"。
-//
-//   现在 DescriptorSlot 用 count 承载数组长度：一条槽位对应一条声明，count 就是
-//   shader 里 [N] 的 N。本用例据此重写，并把 count 写进断言 ——
-//   只比 set/binding/kind 的话，"数组长度被写成 1"这个 07991 的成因根本查不出来。
-// ============================================================================
-TEST(ShaderReflection, DescriptorSlotsKeepArrayLengthAsCount) {
+TEST(ShaderReflection, DescriptorSlotsAreScalarPerDeclaration) {
   auto slots = rfl::make_descriptor_slots(key_of("pbr_scene.frag"));
   ASSERT_TRUE(slots.ok()) << msg(slots);
   const auto& s = slots.value();
-  // 四条声明 → 四个槽位。数字 4 来自 .frag 源里的四行 layout 声明，
-  // 不是"渲染器要绑几次"（那是 1 + 5 + 1 + 1 = 8 次，属于执行细节）。
-  ASSERT_EQ(s.size(), 4u)
-      << "辐照度(0) + 预滤波数组(1,count=5) + BRDF LUT(6) + 常量块(7) = 4 条槽位";
+  // 八条声明 → 八个槽位：1..5 预滤波、6 LUT、7 常量块、8 辐照度。
+  ASSERT_EQ(s.size(), 8u)
+      << "预滤波五级(1..5) + BRDF LUT(6) + 常量块(7) + 辐照度(8) = 8 条槽位";
 
-  auto irr = mbr::find_descriptor_slot_in_set(s, 0, 0);
-  ASSERT_NE(irr, nullptr);
+  for (mbr::u32 b = 1; b <= 5; ++b) {
+    auto pre = mbr::find_descriptor_slot_in_set(s, 0, b);
+    ASSERT_NE(pre, nullptr) << "预滤波第 " << (b - 1) << " 级应当在 binding " << b;
+    EXPECT_EQ(pre->kind, mbr::DescriptorKind::Cube);
+    EXPECT_EQ(pre->count, 1u) << "每级预滤波都是独立标量声明，count 必须为 1";
+  }
+
+  auto irr = mbr::find_descriptor_slot_in_set(s, 0, 8);
+  ASSERT_NE(irr, nullptr) << "辐照度应当在 binding 8";
   EXPECT_EQ(irr->kind, mbr::DescriptorKind::Cube);
   EXPECT_EQ(irr->count, 1u) << "标量声明必须是 count=1";
-
-  // 预滤波：**一条**槽位，binding=1，count=5。
-  auto pre = mbr::find_descriptor_slot_in_set(s, 0, 1);
-  ASSERT_NE(pre, nullptr) << "预滤波数组应当在 binding 1";
-  EXPECT_EQ(pre->kind, mbr::DescriptorKind::Cube);
-  EXPECT_EQ(pre->count, 5u)
-      << "uPrefiltered[5] 的数组长度必须原样记进 count；写成 1 就是 07991 的成因";
-
-  // 反过来钉住"不再展开"：binding 2..5 **不能**各自出现一条槽位。
-  // 这一条是本用例改名后新增的核心断言 —— 它把旧行为明确钉成错误。
-  for (mbr::u32 b = 2; b <= 5; ++b) {
-    EXPECT_EQ(mbr::find_descriptor_slot_in_set(s, 0, b), nullptr)
-        << "binding " << b << " 属于预滤波数组覆盖的区间，不应再单独成槽位（数组不再展开）";
-  }
 
   auto lut = mbr::find_descriptor_slot_in_set(s, 0, 6);
   ASSERT_NE(lut, nullptr) << "BRDF LUT 应当在 binding 6";
   EXPECT_EQ(lut->kind, mbr::DescriptorKind::Texture2D);
   EXPECT_EQ(lut->count, 1u);
 
-  // t34 B：常量块也占一条槽位，kind 必须是 UniformBuffer、块大小必须带过来。
-  // uniform_block_bytes 填 0 不会报错，但后端 write_uniform_buffer 的 range
-  // 下限校验会整段跳过 —— 防线还在、永远不生效。
   auto ubo = mbr::find_descriptor_slot_in_set(s, 0, 7);
   ASSERT_NE(ubo, nullptr) << "pbrSceneFSpc 应当在 binding 7";
   EXPECT_EQ(ubo->kind, mbr::DescriptorKind::UniformBuffer);
   EXPECT_EQ(ubo->count, 1u);
   EXPECT_EQ(ubo->uniform_block_bytes, 112u);
+
+  // binding 0 不得再出现在 FS 的视图里（那是 VS 的 pbrSceneVSpc）。
+  EXPECT_EQ(mbr::find_descriptor_slot_in_set(s, 0, 0), nullptr)
+      << "FS 入口不应再声明 binding 0（辐照度已挪到 8）";
 
   std::string why;
   EXPECT_TRUE(mbr::validate_descriptor_slots(s, &why)) << "槽位表不合法: " << why;

@@ -103,15 +103,29 @@ static_assert(sizeof(PbrPushConstants) == 112, "PBR push constant 必须是 112 
 // **这些编号是契约**：shader 里写死 binding，这里必须一字不差。
 // 曾经踩过的坑：shader 里 binding 写 0/1/2、C++ 里按 1/2/3 声明，编译期完全
 // 看不出来，运行时要么描述符写失败、要么采到别的表 —— 画面是"颜色不对但能跑"。
-inline constexpr res::u32 kPbrBindingIrradiance = 0;
-// 预滤波立方体：**每一级粗糙度占一个 binding**（0/4, 1/4, …, 4/4 共 5 个）。
+// 辐照度立方体：binding 8（**必须**和 VS 的 pbrSceneVSpc=0 分开）。
+//
+// 曾经和 VS UBO 共用 binding 0、靠 VK_EXT_mutable_descriptor_type 表达
+// "同号两类型"。但目标真机 Mali-G57 MC2 的设备扩展列表里没有这个扩展
+// （`adb shell cmd gpu vkjson` 实测），于是 PBR 管线根本建不出来 ——
+// 选天空盒时 UI 报"加载失败"，而 IBL 已经算完。
+// 现在 0..8 全部是"一个 binding 一种类型"：
+//   0 = VS 的 pbrSceneVSpc，1..5 = 预滤波五级，6 = BRDF LUT，
+//   7 = FS 的 pbrSceneFSpc，8 = 辐照度立方体。
+inline constexpr res::u32 kPbrBindingIrradiance = 8;
+// 预滤波立方体：**每一级粗糙度占一条独立 binding**（1..5）。
 // 不能像桌面版那样用一张带 mip 链的立方体 —— ICubeMap 的 mipLevels 恒为 1
 // （见 texture.h），索引进 set 里反而是唯一能表达"按粗糙度低通"的形式。
+// 也**不要**写成 `samplerCube uPrefiltered[5]`：L1 的槽位契约是"每个 binding
+// 只放 1 个采样器"，数组声明会让 layout 只有 binding 1 + descriptorCount=5，
+// 而渲染器按 1..5 逐级绑定时会因"未声明 binding"被拒绝。
 inline constexpr res::u32 kPbrBindingPrefilteredBase = 1;
 inline constexpr res::u32 kPbrPrefilterLevels = 5;
 inline constexpr res::u32 kPbrBindingBrdfLut = kPbrBindingPrefilteredBase + kPbrPrefilterLevels;
 static_assert(kPbrBindingBrdfLut < res::kMaxDescriptorSlotsPerSet,
-              "PBR 的 7 个描述符槽位超过了 L1 单集上限");
+              "PBR 的 9 个描述符槽位超过了 L1 单集上限");
+static_assert(kPbrBindingIrradiance < res::kMaxDescriptorSlotsPerSet,
+              "PBR 辐照度槽位超过了 L1 单集上限");
 // 顶点缓冲 binding 号：0 = 逐顶点（48B Vertex），1 = 逐实例（InstanceAttribs）。
 inline constexpr res::u32 kPbrBindingPerVertex = 0;
 inline constexpr res::u32 kPbrBindingPerInstance = 1;
@@ -673,6 +687,11 @@ class SceneRenderer {
   // 校验一个 item 的顶点流与它材质所用 shader 的反射要求是否一致。
   // 走 ShaderKey → 反射入口 → validate_vertex_layout 的完整链路，见 .cpp 里的说明。
   bool check_item_vertex_contract(const SceneItem& item, std::string* err) const;
+  // 建材质表 + 内置立方体 PBR 网格，并装入默认场景 item（只应在 init 调一次）。
+  bool init_material_and_scene(std::string* err);
+  // 按当前物体（model_ 或 default_cube_model_）与 preview_material_slot_ 重建
+  // scene_items_。auto_scene_ 为 false 时是空操作。调用方必须已持 mutex_（或处于 init）。
+  void refresh_auto_scene_item();
   // 按 (模型指针, 首次出现序) 排好序的分组。见 .cpp 里"为什么不用 IMesh::id()"。
   struct ItemGroup {
     const prim::ILoadedModel* model = nullptr;
@@ -850,6 +869,22 @@ class SceneRenderer {
   std::unique_ptr<res::IBuffer> model_ubo_;
   std::unique_ptr<res::IBuffer> pbr_vs_ubo_;
   std::unique_ptr<res::IBuffer> pbr_fs_ubo_;
+
+  // ---- PBR 场景接线（2026-12-01）----
+  //
+  // 材质表：set_material_* / set_scene_items 都依赖它。以前从未创建，于是
+  // 材质 setter 全部返回 false、scene_items_ 恒空 → PBR/天空盒通路从不执行。
+  std::unique_ptr<prim::IMaterialTable> material_table_owner_;
+  // 内置立方体的 PBR 版本（48B primitives::Vertex）的缓冲与模型包装。
+  // ProceduralModel 只持有 IMesh，不持有缓冲，所以缓冲必须由本类持有。
+  std::unique_ptr<res::IBuffer> default_cube_vb_;
+  std::unique_ptr<res::IBuffer> default_cube_ib_;
+  std::unique_ptr<prim::ILoadedModel> default_cube_model_;
+  // 当前编辑/预览材质的槽位（set_material_* intern 的结果）。
+  prim::MaterialSlot preview_material_slot_ = prim::kDefaultMaterialSlot;
+  // 场景是否由渲染器自动管理（单物体：内置立方体或已加载模型）。
+  // 外部调用 set_scene_items 后置 false，材质改动不再自动改写场景。
+  bool auto_scene_ = true;
 
   // 场景：几何 + 材质 + 变换。空 = 没有 PBR 物体可画（**不回落任何默认材质**）。
   std::vector<SceneItem> scene_items_;

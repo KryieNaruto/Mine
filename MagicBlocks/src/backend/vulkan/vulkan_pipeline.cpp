@@ -1352,15 +1352,29 @@ Status VulkanPipeline::init() {
         for (Want& w : wants) {
           if (w.set != d.set || w.binding != d.binding) continue;
           if (w.kind != kind) {
-            if ((w.stage_mask & my_stage) != 0) {
+            // 【判定"自相矛盾"必须看**入口**，不能看 stage_mask】
+            //
+            // stage_mask 在生成期被**模块级并集**过（tools/mb_shader_tool.cpp
+            // 的 t26 合并）：同一个 .slang 里只要任一入口在 (set,binding) 上
+            // 声明过，其它入口的同号声明也会被并进这一位。于是 PBR 的
+            //     pbrSceneVS: set=0/binding=0 = pbrSceneVSpc (UNIFORM_BUFFER)
+            //     pbrSceneFS: set=0/binding=0 = uIrradiance  (COMBINED_IMAGE_SAMPLER)
+            // 在表里**两条都写着 0x11**，用 stage_mask 判"同阶段"必然把这对
+            // 合法的跨阶段异构用法判成矛盾 —— 真机现象是选天空盒时
+            // rebuild_pbr_pipelines 失败、UI 报"加载失败"，而 IBL 已算完。
+            //
+            // 真正自相矛盾的定义是：**同一个入口**在同一 (set,binding) 上
+            // 声明了两种类型（同一份 SPIR-V 自己说不清）。不同入口之间的
+            // 同号异构由 MUTABLE_EXT 布局表达（见下面的 mutable 登记）。
+            if (std::strcmp(w.entry, entry) == 0) {
               return Status::Invalid(
                   std::string("VulkanPipeline: 入口 '") + entry + "' 的 set=" +
                   std::to_string(d.set) + " binding=" + std::to_string(d.binding) +
-                  " 在本阶段里被同一模块声明成了两种类型（kind " +
+                  " 在同一入口里被声明成了两种类型（kind " +
                   std::to_string(static_cast<int>(w.kind)) + " vs " +
                   std::to_string(static_cast<int>(kind)) + "）—— 这不是阶段差异，是自相矛盾");
             }
-            continue;  // 另一个阶段的同号 binding 是**另一个描述符**，各有各的槽位
+            continue;  // 另一个入口的同号 binding 是**另一个描述符**，各有各的槽位
           }
           // 同 (set,binding,kind)：只在**阶段有交集**时才算条目的延展。
           // 阶段不交集就是两条独立声明，别把它们的 count/块大小拿来互比。
@@ -1397,15 +1411,34 @@ Status VulkanPipeline::init() {
       }
     }
 
-    // ---- 与调用方声明对账：同阶段同 binding 的声明必须与反射一致。
+    // ---- 与调用方声明对账：按**layout 槽位**（一个 (set,binding) 一条）对，
+    //      而不是按单个入口的声明逐条要求 kind 相同。
     //
-    // 调用方那一侧不知道"阶段"，所以只比 kind/count/块大小。凡是有**同阶段**
-    // 反射说法与之矛盾的，都说明调用方写错了 —— 不替它兜底。
-    for (const Want& w : wants) {
-      for (const resources::DescriptorSlot& s : descriptor_slots_) {
+    // 调用方那份 `descriptorSlots` 是**管线级 layout 视图**：Vulkan 一个
+    // (set,binding) 只能有一条 binding，同号 binding 上不同阶段的两种类型
+    // 会被折成一条（见 scene_renderer.cpp 的 reflected_pipeline_slots，
+    // kind 取 UniformBuffer 优先）。
+    //
+    // 因此这里**不能**拿另一个入口的 want 去要求调用方同 kind —— 那正是
+    // PBR 的合法形态：
+    //     pbrSceneVS: set=0 binding=0 = pbrSceneVSpc (UNIFORM_BUFFER)
+    //     pbrSceneFS: set=0 binding=0 = uIrradiance  (COMBINED_IMAGE_SAMPLER)
+    // 调用方在这一条上只能写一种 kind（UBO），拿 FS 的采样器 want 去比必然
+    // 误报"两边不一致"—— 真机现象是选天空盒时 PBR 管线建不出来、UI 报
+    // "加载失败"，而 IBL 本身已经算完。
+    //
+    // 对账口径改为：
+    //   · 调用方的 kind 必须是反射在该 (set,binding) 上声明过的**某一种**；
+    //   · 与它同 kind 的反射声明逐项比 count / 块大小（同 kind 才是同一个描述符）。
+    for (const resources::DescriptorSlot& s : descriptor_slots_) {
+      bool binding_seen = false;
+      bool kind_seen = false;
+      for (const Want& w : wants) {
         if (s.set != w.set || s.binding != w.binding) continue;
-        if ((s.stage_mask & w.stage_mask) == 0) continue;  // 不覆盖同一阶段 → 另一个描述符
-        if (s.kind != w.kind || s.count != w.count ||
+        binding_seen = true;
+        if (s.kind != w.kind) continue;
+        kind_seen = true;
+        if (s.count != w.count ||
             (w.kind == resources::DescriptorKind::UniformBuffer &&
              s.uniform_block_bytes != w.block_bytes)) {
           return Status::Invalid(
@@ -1418,6 +1451,14 @@ Status VulkanPipeline::init() {
               " block_bytes=" + std::to_string(s.uniform_block_bytes) +
               "。管线布局跟着 .slang 走，请改 PipelineDesc 那一侧");
         }
+      }
+      if (binding_seen && !kind_seen) {
+        return Status::Invalid(
+            std::string("VulkanPipeline: set=") + std::to_string(s.set) +
+            " binding=" + std::to_string(s.binding) + " 的 kind=" +
+            std::to_string(static_cast<int>(s.kind)) +
+            " 在 .slang 反射里没有任何入口声明过（同号 binding 上反射到的是别的类型）"
+            " —— 管线布局跟着 .slang 走，请改 PipelineDesc 那一侧");
       }
     }
 

@@ -68,18 +68,30 @@ layout(location = 0) out vec4 outColor;
 // ---------------------------------------------------------------- 绑定
 //
 // 命名描述符槽位表（L1 PipelineDesc::descriptorSlots）：
-//   binding 0 : 漫反射辐照度立方体（IBL 表 1，32²）
-//   binding 1 .. 5 : 预滤波环境立方体，**每一级粗糙度一张独立立方体**
-//              （index 0 → roughness 0/4 … index 4 → roughness 4/4）
-//              为什么不是一张带 mip 链的立方体：ICubeMap 的 mipLevels 恒为 1
-//              （见 texture.h），L1 侧根本传不进 mip 链。5 张独立立方体是
-//              这条限制下唯一能表达"按粗糙度低通"的形式。
-//   binding 6 : BRDF LUT           （IBL 表 3，256² 2D）
+//   binding 0      : 顶点着色器的 pbrSceneVSpc 常量块（本文件不声明）
+//   binding 1 .. 5 : 预滤波环境立方体，**每一级粗糙度一条独立绑定**
+//                    （binding 1 → roughness 0/4 … binding 5 → roughness 4/4）
+//                    为什么不是一张带 mip 链的立方体：ICubeMap 的 mipLevels 恒为 1
+//                    （见 texture.h），L1 侧根本传不进 mip 链。
+//   binding 6      : BRDF LUT           （IBL 表 3，256² 2D）
+//   binding 7      : 片元常量块（下面的 PushConstants，std140）
+//   binding 8      : 漫反射辐照度立方体（IBL 表 1，32²）
 //
-// 三者都在 **fragment** 阶段用；stage_mask = 0x10。
-layout(set = 0, binding = 0) uniform samplerCube uIrradiance;
-layout(set = 0, binding = 1) uniform samplerCube uPrefiltered[5];
+// ★ 不要写回 `samplerCube uPrefiltered[5]`：L1 的槽位契约是"每个 binding
+//   只放 1 个 COMBINED_IMAGE_SAMPLER"，渲染器按 binding 1..5 逐级绑定；
+//   声明成数组会让 layout 只有 binding 1 + descriptorCount=5，绑定 2..5 时
+//   被后端按"未声明 binding"拒绝。
+// ★ 辐照度不能回到 binding 0：那会和 VS 的 pbrSceneVSpc 同号异构，需要
+//   VK_EXT_mutable_descriptor_type，而目标真机 Mali-G57 不支持该扩展。
+//
+// 采样器全部只在 **fragment** 阶段用；stage_mask = 0x10。
+layout(set = 0, binding = 1) uniform samplerCube uPrefiltered0;
+layout(set = 0, binding = 2) uniform samplerCube uPrefiltered1;
+layout(set = 0, binding = 3) uniform samplerCube uPrefiltered2;
+layout(set = 0, binding = 4) uniform samplerCube uPrefiltered3;
+layout(set = 0, binding = 5) uniform samplerCube uPrefiltered4;
 layout(set = 0, binding = 6) uniform sampler2D   uBrdfLut;
+layout(set = 0, binding = 8) uniform samplerCube uIrradiance;
 
 // 相机世界位置（片元需要视线 V）。push constant 里塞不下第二个 mat4 之外的东西了，
 // 所以复用前面 l3_scene 的 96B 布局：view_proj(64) + viewport(16) + misc(16)，
@@ -206,14 +218,23 @@ vec3 env_diffuse(vec3 n) {
 // 粗糙度 → 采哪一张立方体：level = roughness * (n-1)，在相邻两级之间
 // **线性插值**（LearnOpenGL 的"预滤波立方体带 mip 链 + 三线性过滤"的等价物）。
 // 不做这一步的话粗糙度只能落在 5 个离散值上，滑条拖到中间会看到硬跳变。
+// 单级采样：level 0..4 对应 binding 1..5 的五张预滤波立方体。
+vec3 sample_prefiltered(int level, vec3 r) {
+  if (level <= 0) return textureLod(uPrefiltered0, r, 0.0).rgb;
+  if (level == 1) return textureLod(uPrefiltered1, r, 0.0).rgb;
+  if (level == 2) return textureLod(uPrefiltered2, r, 0.0).rgb;
+  if (level == 3) return textureLod(uPrefiltered3, r, 0.0).rgb;
+  return textureLod(uPrefiltered4, r, 0.0).rgb;
+}
+
 vec3 prefiltered_at(vec3 r, float roughness) {
   const int levels = 5;
   const float select = clamp(roughness, 0.0, 1.0) * float(levels - 1);
   const int lo = int(floor(select));
   const int hi = min(lo + 1, levels - 1);
   const float f = select - float(lo);
-  vec3 a = textureLod(uPrefiltered[lo], r, 0.0).rgb;
-  vec3 b = textureLod(uPrefiltered[hi], r, 0.0).rgb;
+  vec3 a = sample_prefiltered(lo, r);
+  vec3 b = sample_prefiltered(hi, r);
   return mix(a, b, f);
 }
 

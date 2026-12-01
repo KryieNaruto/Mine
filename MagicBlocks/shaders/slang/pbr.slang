@@ -143,9 +143,17 @@ struct pbrSceneFSPushConstants {
 };
 [[vk::binding(7, 0)]] ConstantBuffer<pbrSceneFSPushConstants> pbrSceneFSpc;
 
-[[vk::binding(0, 0)]] SamplerCube pbrSceneFSuIrradiance;
+[[vk::binding(8, 0)]] SamplerCube pbrSceneFSuIrradiance;
 
-[[vk::binding(1, 0)]] SamplerCube pbrSceneFSuPrefiltered[5];
+[[vk::binding(1, 0)]] SamplerCube pbrSceneFSuPrefiltered0;
+
+[[vk::binding(2, 0)]] SamplerCube pbrSceneFSuPrefiltered1;
+
+[[vk::binding(3, 0)]] SamplerCube pbrSceneFSuPrefiltered2;
+
+[[vk::binding(4, 0)]] SamplerCube pbrSceneFSuPrefiltered3;
+
+[[vk::binding(5, 0)]] SamplerCube pbrSceneFSuPrefiltered4;
 
 [[vk::binding(6, 0)]] Sampler2D pbrSceneFSuBrdfLut;
 
@@ -187,14 +195,22 @@ float3 env_diffuse(float3 n) {
     return pbrSceneFSuIrradiance.Sample(n).rgb;
 }
 
+float3 sample_prefiltered(int level, float3 r) {
+    if (level <= 0) return pbrSceneFSuPrefiltered0.SampleLevel(r, 0.0).rgb;
+    if (level == 1) return pbrSceneFSuPrefiltered1.SampleLevel(r, 0.0).rgb;
+    if (level == 2) return pbrSceneFSuPrefiltered2.SampleLevel(r, 0.0).rgb;
+    if (level == 3) return pbrSceneFSuPrefiltered3.SampleLevel(r, 0.0).rgb;
+    return pbrSceneFSuPrefiltered4.SampleLevel(r, 0.0).rgb;
+}
+
 float3 prefiltered_at(float3 r, float roughness) {
     int levels = 5;
     float select = clamp(roughness, 0.0, 1.0) * float(levels - 1);
     int lo = int(floor(select));
     int hi = min(lo + 1, levels - 1);
     float f = select - float(lo);
-    float3 a = pbrSceneFSuPrefiltered[lo].SampleLevel(r, 0.0).rgb;
-    float3 b = pbrSceneFSuPrefiltered[hi].SampleLevel(r, 0.0).rgb;
+    float3 a = sample_prefiltered(lo, r);
+    float3 b = sample_prefiltered(hi, r);
     return lerp(a, b, f);
 }
 
