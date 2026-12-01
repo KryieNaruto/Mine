@@ -1,13 +1,13 @@
 ---
-name: drive-pipeline
+name: drive-task
 description: 当用户给出一条需求、要求拆成可验收任务并逐条交付时使用。需求 → 任务看板 → 申领 → workspaces/<ID> 隔离工作区 → 实现 → 审阅/测试门 → 合入 main → 推送 → 人工检验点表。触发于「按任务拆解推进」「开任务看板」「一个任务一个工作区」这类请求。
 ---
 
-# /drive-pipeline · 需求驱动交付
+# /drive-task · 需求驱动交付
 
-用户输入：`/drive-pipeline <需求描述>`
+用户输入：`/drive-task <需求描述>`
 
-**位置说明**：本技能在仓库根 `.claude/skills/drive-pipeline/`；下文 `<Mine 根>` = 本仓库根目录。
+**位置说明**：本技能在仓库根 `.claude/skills/drive-task/`；下文 `<Mine 根>` = 本仓库根目录。
 
 ## 硬规则（违反即停下上报）
 
