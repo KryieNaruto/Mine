@@ -2,9 +2,9 @@
 id: MB7
 title: IBL 辐照度/预滤波改从 HDR 输入计算并保留高频
 version: main
-status: doing
+status: review
 owner: claude
-updated: 2026-12-01T21:33:59+08:00
+updated: 2026-12-01T21:43:16+08:00
 link: MagicBlocks/src/primitives/ibl.cpp；MagicBlocks/include/magicblocks/primitives/ibl.h
 ---
 
@@ -14,3 +14,4 @@ link: MagicBlocks/src/primitives/ibl.cpp；MagicBlocks/include/magicblocks/primi
 ## 记录
 - 2026-12-01T20:21:55+08:00 -: created
 - 2026-12-01T21:33:59+08:00 claude: claim
+- 2026-12-01T21:43:16+08:00 claude: review
