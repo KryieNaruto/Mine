@@ -2,9 +2,9 @@
 id: MB8
 title: HDR 天空盒与 IBL 按中位亮度自动曝光
 version: main
-status: todo
-owner: ""
-updated: 2026-12-01T21:49:56+08:00
+status: doing
+owner: claude
+updated: 2026-12-01T21:50:09+08:00
 link: MagicBlocks/src/primitives/equirect.cpp；MagicBlocks/src/primitives/ibl.cpp（MB6/MB7 真机验证发现）
 ---
 
@@ -13,3 +13,4 @@ link: MagicBlocks/src/primitives/equirect.cpp；MagicBlocks/src/primitives/ibl.c
 
 ## 记录
 - 2026-12-01T21:49:56+08:00 -: created
+- 2026-12-01T21:50:09+08:00 claude: claim
