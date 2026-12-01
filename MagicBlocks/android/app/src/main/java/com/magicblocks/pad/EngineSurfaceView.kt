@@ -804,7 +804,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                     "engine_fps=${"%.1f".format(engineFps)} eng_ms=${"%.2f".format(engineMs)} " +
                     "wait_ms=${"%.2f".format(waitMs)} " +
                     "ms_avg=${"%.2f".format(perf.frameMsAvg)} " +
-                    "ms_max=${"%.1f".format(perf.frameMsMax)} msaa=${perf.msaa} " +
+                    "ms_max=${"%.1f".format(perf.frameMsMax)} msaa=${perf.msaa} cap=${targetFps} " +
                     "cpu=${if (cpuPct >= 0) "%.0f".format(cpuPct) else "n/a"}%" +
                     (if (gpuPct >= 0) " gpu=$gpuPct%" else " gpu=n/a") +
                     (if (gpuMs >= 0f) " gpu_ms=${"%.1f".format(gpuMs)}" else " gpu_ms=n/a") +
@@ -827,7 +827,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             // 不刷屏：只在失败时打一次日志（render 内部会把具体原因回调过来）
             Log.w(MbRenderer.TAG, "渲染失败: ${session.status()}")
         }
-        return costNs / 1_000_000L
+        return costNs
     }
 
     // ================================================================ 触摸
@@ -1459,6 +1459,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     private var renderLoopRunning = false
 
+    /** 帧率上限（fps）。主线程经 applyTargetFps 写，渲染线程每拍读，下一拍生效。 */
+    @Volatile
+    private var targetFps: Int = DEFAULT_TARGET_FPS
+
     // ------------------------------------------------------------ 专用渲染线程
     //
     // 为什么**必须**离开主线程：
@@ -1531,23 +1535,22 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     }
 
     private fun renderLoopBody() {
-        // 循环外**不**赌 SDK 的快慢：每一帧都按目标间隔给主线程让路，
-        // 这样即便 SDK 只花 1ms，也不会把渲染线程烧成忙等。
+        // 目标是帧率**上限**，不是固定节拍：渲染耗时低于目标周期时才补睡差额。
+        // 于是两种保护同时成立 ——
+        //   * SDK 变快（关 MSAA 时实测 384fps）：sleep 补足到 targetFps，不把 UI 线程挤死；
+        //   * SDK 变慢（当前 2160x1440 + MSAA4 约 15ms）：sleep 为负、不额外让路，
+        //     与旧的 1ms 预算行为一致（旧预算下 sleep 分支同样从不进入）。
+        //
+        // 帧统计 / 窗口结算 / 失败计数 / MB_PERF 日志都在 renderOnce() 内部，
+        // 它自己计时（t0/costNs）并返回这一帧占用渲染线程的**纳秒数**，这里不再重复计时。
         while (renderLoopRunning) {
-            // 【2026-11-11 修复 · 9416e56 的回归】这里原先直接内联
-            // `session.render(...)` 并丢掉返回值，于是 renderOnce() 里的
-            // 帧统计 / 窗口结算 / 失败计数 / MB_PERF 日志**全部成了死代码**
-            // （9146e56 把帧循环搬到渲染线程时漏搬了度量逻辑）。
-            // 后果：HUD 的 fps 永远停在初值显示 `--`，renderFailCount 永远是 0，
-            // 渲染失败拿不到任何可见信号。
-            //
-            // 现在改为调用 renderOnce()：它内部自己计时（t0/costNs），
-            // 所以下面不再重复计一次 elapsedMs —— 改成用它返回的耗时。
-            val elapsedMs = renderOnce()
-            val sleepMs = FRAME_BUDGET_MS - elapsedMs
-            if (sleepMs > 0) {
+            // 每拍重读：主线程 applyTargetFps() 改完，下一拍立即按新上限跑。
+            val targetPeriodNs = 1_000_000_000L / targetFps
+            val elapsedNs = renderOnce()
+            val sleepNs = targetPeriodNs - elapsedNs
+            if (sleepNs > 0) {
                 try {
-                    Thread.sleep(sleepMs)
+                    Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     return
@@ -1585,6 +1588,17 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         renderLoopRunning = false
         stopRenderThread()
     }
+
+    /**
+     * 设置帧率上限（60–240，默认 120）。返回**实际生效**的值。
+     * 只影响渲染线程下一拍的休眠量，不重建交换链。
+     */
+    fun applyTargetFps(fps: Int): Int {
+        targetFps = fps.coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
+        return targetFps
+    }
+
+    fun currentTargetFps(): Int = targetFps
 
     // ------------------------------------------------------------ 预设模型
 
@@ -1896,35 +1910,18 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         // fps 统计窗口：短于 1 秒数值抖得没法看，长于 1 秒对"拖动时掉帧"反应太慢。
         const val FPS_WINDOW_NS = 1_000_000_000L
 
-        // 渲染线程每帧的目标预算(ms)：1 ≈ 1000Hz 上限，即"几乎不让路"。
+        // 帧率上限的默认值与范围。
         //
-        // 为什么要"目标"而不是"能多快跑多快"：这条循环和 UI 线程是**两个**线程，
-        // 但它们共享 CPU 与内存带宽。渲染线程狂飙会把 UI 线程挤到没时间片，
-        // 又变回"UI 卡"。给一个上界，SDK 再快也不会把 UI 拖死。
+        // 为什么是"上限"而不是"固定帧率"：只有渲染耗时低于目标周期时才补睡差额；
+        // 高负载时 sleep 为负，不额外让路。
         //
-        // 【2026-11-11 8 → 1】原来 8ms 是照着"预算 1/120s"写的，但它算的是
-        // **sleep 之前的剩余量**：sleepMs = 8 - elapsed，于是循环周期是
-        // max(8, elapsed)。
-        //   实测(MAILBOX + 3 帧在飞，2160x1440，MSAA 4x)：
-        //     ms_avg = 15.4ms —— SDK 侧 session.render() 本身就占 15.4ms，
-        //     早超过 8ms，所以那行 sleep 的 sleepMs 恒为负、**一次都没执行**。
-        //   也就是说 64fps 完全不是 sleep 造成的。
-        //
-        // 【2026-11-12 更正】当时把原因归给"每帧整屏 CLEAR 吃掉 ~12ms"是**错的**。
-        // 同设备 A/B 实测（三档 MSAA × 深度开关）证明瓶颈是 **MSAA 的填充率/带宽**，
-        // 与 clear、与深度几乎无关：
-        //     MSAA4 + 深度开 : 63.8fps / 15.55ms
-        //     MSAA4 + 深度关 : 64.5fps / 15.4ms   ← 深度开关只差 1%
-        //     MSAA1 + 深度开 : 384fps / 2.57ms    ← 关掉 MSAA 快 6 倍
-        //     MSAA8 + 深度开 : 36fps  / 27.5ms    ← 2x 像素数 ⇒ 2x 时间，线性
-        // 像素数翻倍时间就翻倍，是典型的带宽受限。这也解释了"只画一个立方体
-        // 却只有 60fps"：代价与**几何量**无关，只与**像素量 × 采样数**有关。
-        //
-        // 对策不是让 CPU 多睡，而是把整屏 clear 在画面静止时省掉
-        // （见 SceneRenderer::content_unchanged），并允许按比例降上屏分辨率。
-        // 保留一个很小的让路量(1ms)只是防止 SDK 变得极快时把主线程饿死；
-        // 当前实测下它同样不会触发（15.4 > 1）。
-        const val FRAME_BUDGET_MS = 1L
+        // 【2026-12-01】原 FRAME_BUDGET_MS = 1L 相当于 1000Hz 上限（"几乎不让路"）。
+        // 实测当前设备渲染约 15ms/帧（<120fps），sleep 分支从不进入，所以换成
+        // 120fps 上限后行为与旧版一致；差别只在性能余量大的场景（关 MSAA 时实测
+        // 384fps）—— "渲染再快也不超过 targetFps"，避免把 UI 线程挤死。
+        const val MIN_TARGET_FPS = 60
+        const val MAX_TARGET_FPS = 240
+        const val DEFAULT_TARGET_FPS = 120
 
         /** 上屏分辨率缩放的下限。再低画面糊到无法判断内容。 */
         const val MIN_RENDER_SCALE = 0.25f
