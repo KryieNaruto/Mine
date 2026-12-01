@@ -3213,8 +3213,15 @@ bool SceneRenderer::load_cube_faces_to_environment(const std::string& cube_map_d
           !s.ok()) {
         return fail("load_cube_faces: HDR → 六面失败: " + hdr_path + "（" + s.message + "）");
       }
-      __android_log_print(ANDROID_LOG_INFO, "MagicBlocks", "天空盒 HDR: %s %ux%u -> 512 六面",
-                          base_name.c_str(), hdr.width, hdr.height);
+      // 六面 RGBA8 只用于天空盒显示；IBL 直接对浮点辐射度积分，保住 8bit
+      // 装不下的小太阳/高频高光。
+      if (auto s2 = prim::set_hdr_source(out, hdr.width, hdr.height, hdr.rgb.data());
+          !s2.ok()) {
+        return fail("load_cube_faces: HDR 浮点源失败: " + s2.message);
+      }
+      __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                          "天空盒 HDR: %s %ux%u -> 512 六面，IBL 走浮点源", base_name.c_str(),
+                          hdr.width, hdr.height);
       return true;
     }
   }

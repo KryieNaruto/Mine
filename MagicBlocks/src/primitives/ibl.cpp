@@ -16,7 +16,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
+#include "magicblocks/primitives/equirect.h"
 #include "magicblocks/resources/handles.h"
 
 namespace magicblocks::primitives {
@@ -231,6 +233,14 @@ void direction_to_face_uv(const float d[3], int* face_out, float* s_out, float* 
 class EnvironmentSampler {
  public:
   explicit EnvironmentSampler(const IblEnvironment& env) : env_(env) {
+    // HDR 浮点源：直接按等距柱状采样线性辐射度，跳过六面 sRGB 解码。
+    // 8bit 路径（hdr_rgb 为空）完全保持原逻辑，输出逐字节不变。
+    if (env.is_hdr() && env.src_width > 0 && env.src_height > 0) {
+      hdr_ = env.hdr_rgb.data();
+      hw_ = env.src_width;
+      hh_ = env.src_height;
+      return;
+    }
     linear_.resize(res::kCubeFaceCount);
     const std::size_t n = env.face_bytes() / 4u;
     for (u32 f = 0; f < res::kCubeFaceCount; ++f) {
@@ -244,6 +254,50 @@ class EnvironmentSampler {
   }
 
   void sample(const float dir[3], float out_rgb[3]) const {
+    if (hdr_ != nullptr) {
+      // 等距柱状双线性：u 取模环绕、v 钳制，像素中心约定与 equirect.cpp 一致
+      // （fx = u*w - 0.5）。
+      float u = 0.f, v = 0.f;
+      direction_to_equirect_uv(dir, &u, &v);
+      const int w = static_cast<int>(hw_);
+      const int h = static_cast<int>(hh_);
+      const float fx = u * static_cast<float>(w) - 0.5f;
+      const float fy = v * static_cast<float>(h) - 0.5f;
+      const int x0 = static_cast<int>(std::floor(fx));
+      const int y0 = static_cast<int>(std::floor(fy));
+      const float ax = fx - static_cast<float>(x0);
+      const float ay = fy - static_cast<float>(y0);
+
+      auto wrap_u = [w](int x) {
+        int m = x % w;
+        if (m < 0) m += w;
+        return m;
+      };
+      auto clamp_v = [h](int y) { return y < 0 ? 0 : (y >= h ? h - 1 : y); };
+      const int xl = wrap_u(x0);
+      const int xr = wrap_u(x0 + 1);
+      const int yt = clamp_v(y0);
+      const int yb = clamp_v(y0 + 1);
+
+      const std::size_t stride = static_cast<std::size_t>(w) * 3u;
+      const std::size_t row0 = static_cast<std::size_t>(yt) * stride;
+      const std::size_t row1 = static_cast<std::size_t>(yb) * stride;
+      for (int c = 0; c < 3; ++c) {
+        const float v00 = hdr_[row0 + static_cast<std::size_t>(xl) * 3u +
+                               static_cast<std::size_t>(c)];
+        const float v10 = hdr_[row0 + static_cast<std::size_t>(xr) * 3u +
+                               static_cast<std::size_t>(c)];
+        const float v01 = hdr_[row1 + static_cast<std::size_t>(xl) * 3u +
+                               static_cast<std::size_t>(c)];
+        const float v11 = hdr_[row1 + static_cast<std::size_t>(xr) * 3u +
+                               static_cast<std::size_t>(c)];
+        const float top = v00 + (v10 - v00) * ax;
+        const float bot = v01 + (v11 - v01) * ax;
+        out_rgb[c] = top + (bot - top) * ay;
+      }
+      return;
+    }
+
     int face = 0;
     float s = 0.f, t = 0.f;
     direction_to_face_uv(dir, &face, &s, &t);
@@ -285,6 +339,10 @@ class EnvironmentSampler {
  private:
   const IblEnvironment& env_;
   std::vector<std::vector<float>> linear_;  // [face] = w*h*3 线性 RGB
+  // HDR 浮点源（非空时 sample 走等距柱状分支）。
+  const float* hdr_ = nullptr;
+  u32 hw_ = 0;
+  u32 hh_ = 0;
 };
 
 // ---------------------------------------------------------------- 数学小件
@@ -822,6 +880,37 @@ Status make_environment(u32 width, u32 height,
     env.faces[f].assign(faces[f], faces[f] + bytes);
   }
   *out = std::move(env);
+  return Status::Ok_();
+}
+
+Status set_hdr_source(IblEnvironment* env, u32 width, u32 height, const float* rgb) {
+  if (env == nullptr) return Status::Invalid("set_hdr_source: env 为空");
+  if (rgb == nullptr) return Status::Invalid("set_hdr_source: rgb 为空");
+  if (width == 0 || height == 0) {
+    return Status::Invalid("set_hdr_source: 宽高必须 > 0,得到 " + std::to_string(width) + "x" +
+                           std::to_string(height));
+  }
+  // 先按 64 位算像素数，再确认 ×3 不越过 size_t —— 两个 u32 相乘本身在 64 位
+  // 上不溢出，但接着乘 3 会。
+  const u64 count = static_cast<u64>(width) * static_cast<u64>(height);
+  if (count > static_cast<u64>(std::numeric_limits<std::size_t>::max()) / 3u) {
+    return Status::Invalid("set_hdr_source: 尺寸过大，width*height*3 超出 size_t");
+  }
+  const std::size_t n = static_cast<std::size_t>(count);
+  env->hdr_rgb.assign(rgb, rgb + n * 3u);
+
+  // 全图最大分量归一化到 1.0：RGBA8 只能表示 [0,1]，不归一化时预滤波输出
+  // 会在编码处整体饱和，小太阳/高光的高频结构全丢。全黑（m==0）原样保留 0。
+  float m = 0.f;
+  for (float v : env->hdr_rgb) {
+    if (v > m) m = v;  // NaN / 负值不参与
+  }
+  if (m > 0.f) {
+    const float inv = 1.f / m;
+    for (float& v : env->hdr_rgb) v *= inv;
+  }
+  env->src_width = width;
+  env->src_height = height;
   return Status::Ok_();
 }
 
