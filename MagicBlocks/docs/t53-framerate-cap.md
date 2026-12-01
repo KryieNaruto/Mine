@@ -12,7 +12,7 @@
 | 文件 | 改动 |
 |---|---|
 | `android/app/src/main/java/com/magicblocks/pad/EngineSurfaceView.kt` | `@Volatile targetFps`；`renderLoopBody()` 用 `lastFrameStartNs` 量「上一拍起点 → 本拍起点」的整段循环耗时，`sleepNs = targetPeriod - loopElapsed`，补睡后把 `lastFrameStartNs` 重置到本拍真正开始渲染的时刻（sleep 唤醒延迟在下一拍被计入并补偿）；新增 `applyTargetFps(fps): Int`（夹取 60–240、返回生效值、不重建交换链）与 `currentTargetFps()`；`MB_PERF` 增加 `cap=` |
-| `android/app/src/main/java/com/magicblocks/pad/MainActivity.kt` | 右栏「功能」面板新增「帧率上限」滑块（1 fps 步进，60–240）；拖动即时推给引擎，松手写 SharedPreferences（`mb_prefs/target_fps`）；启动时在渲染循环前恢复。HUD 大号数字取 `perf.fps`（每秒成功 `render()` 次数），引擎换算帧率 `1000/engineMs` 降为副信息行 |
+| `android/app/src/main/java/com/magicblocks/pad/MainActivity.kt` | 右栏「功能」面板新增「帧率上限」滑块（1 fps 步进，60–240）；拖动即时推给引擎，松手写 SharedPreferences（`mb_prefs/target_fps`）；启动时在渲染循环前恢复。HUD 大号数字取 `perf.fps`（每秒成功 `render()` 次数，即引擎实际渲染帧率），标签「引擎 fps」；副信息行只保留真实耗时（`引擎耗时 / 等上屏 / 峰值`），不再显示 `1000/engineMs` 换算值 |
 
 全仓渲染循环只有 `EngineSurfaceView.renderLoopBody()` 一处 `while`；没有第二条原生循环。
 节拍放在壳层是因为 SDK 按设计不内建时钟（`run_frame` 的时间由外部注入）。
@@ -43,14 +43,18 @@
 
 ### 4.1 HUD 显示口径
 
-`PerfIndicator` 主数字取 `perf.fps`（渲染循环每秒成功 `render()` 次数）；副信息行为
-`引擎 N fps · x.x ms  等上屏 …`。`engineFps = 1000/engineMs` 是工作量换算值，不是循环节拍，
-会高于上限（例如上限 120 时 340–780），不能当应用帧率。真机复核：
+`PerfIndicator` 主数字取 `perf.fps`（渲染循环每秒成功 `render()` 次数），标签「引擎 fps」
+——这就是帧率上限直接约束的「引擎刷新率」。副信息行为 `引擎耗时 x.x ms  等上屏 …  峰值 …`。
 
-| cap | HUD 主数字 | `MB_PERF fps` | HUD 副行引擎 fps |
-|---|---|---|---|
-| 60 | 57 | 56.47 | 302 |
-| ~120 | 105–117 | 104.12–119.07 | 291–543 |
+`engineFps = 1000/engineMs` 只是「单帧工作量折算成每秒能做多少」的**满速能力值**，不是
+实际出帧次数：加不加上限它都停在 340–780（上限 120 时照样显示 ~358），拿它当帧率会
+误判为「上限没生效」。因此 HUD 不再展示它，只保留在 `MB_PERF` 的 `engine_fps=` 里供诊断。
+真机复核：
+
+| cap | HUD 主数字 | `MB_PERF fps` |
+|---|---|---|
+| 60 | 57 | 56.47 |
+| ~120 | 105–117 | 104.12–119.07 |
 
 HUD 主数字与 `MB_PERF fps=` 同量级（采样窗口错位差 ≤2）。
 
@@ -61,7 +65,7 @@ HUD 主数字与 `MB_PERF fps=` 同量级（采样窗口错位差 ≤2）。
 3. **~120**：`cap=119/123` → `fps=114.26–119.07`（≤cap）。
 4. **上限**：`cap=240` → `fps=226.18`（引擎够快时，≤240）。
 5. **引擎变慢时不超上限**：`eng_ms` 升到 4.86–7.42ms 时 `fps` 降到 100–139；全程 `fps ≤ cap`。
-6. **HUD 口径**：主数字=渲染循环实际出帧率，与 `MB_PERF fps=` 同量级；引擎换算 fps 在副行。
+6. **HUD 口径**：主数字=引擎实际每秒渲染帧数，与 `MB_PERF fps=` 同量级；`1000/engineMs` 换算值不再上屏。
 7. **默认 120**：`target_fps` 键不存在时启动日志 `恢复帧率上限 120fps`；持久化读写正常。
 8. **编译门**：`clean assembleDebug` 退出码 0，无 Kotlin 编译错误；全部读数 `fails=0`。
 
