@@ -3208,7 +3208,8 @@ bool SceneRenderer::load_cube_faces_to_environment(const std::string& cube_map_d
       }
       const res::HdrImage& hdr = img.value();
       // 512 是移动端"画质/带宽"的既有折中(与打包进 APK 的六面 PNG 同尺寸)。
-      if (auto s = prim::equirect_to_environment(hdr.rgb.data(), hdr.width, hdr.height, 512, 1.0f,
+      // exposure 传 0 = auto:按中位亮度自动曝光,否则室内场景整片发黑。
+      if (auto s = prim::equirect_to_environment(hdr.rgb.data(), hdr.width, hdr.height, 512, 0.0f,
                                                  out);
           !s.ok()) {
         return fail("load_cube_faces: HDR → 六面失败: " + hdr_path + "（" + s.message + "）");

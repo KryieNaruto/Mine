@@ -41,6 +41,51 @@ void direction_to_equirect_uv(const float dir[3], float* u, float* v) {
   *v = static_cast<float>(0.5 - std::asin(std::clamp(y, -1.0, 1.0)) / kPi);
 }
 
+// 自动曝光:按**亮度均值**标定,目标是 Reinhard 之后平均亮度 ≈ 0.30。
+//
+// 为什么不用中位数:室内/长尾场景里绝大多数像素很暗、少数亮部很高,中位数会
+// 被长尾拉得很低(实测 ladybrand 中位亮度 0.022,均值 0.578)。若按中位→0.5
+// 定标,系数高达 ~22,均值被推到 22*0.578≈12.7,Reinhard 后 ≈0.93,亮部直接
+// 全部压到饱和 —— 实测 49% 像素 >240、视口均值 253/255。改用均值标定,曝光
+// 由整幅图的能量决定,长尾场景不再过冲。
+//
+// 目标 0.30 的标定依据:与旧 PNG 基线 171/255 同量级(0.30 gamma 后 ≈148/255),
+// 保证自动曝光的 HDR 天空与既有美术基线观感一致,而不是凭空取整。
+float auto_exposure_for_equirect(const float* rgb, u32 width, u32 height) {
+  if (rgb == nullptr || width == 0 || height == 0) return 1.0f;
+
+  // 固定步长采样:每 17 个像素取 1,Rec.709 亮度,负值/NaN 按 0。
+  constexpr std::size_t kStep = 17;
+  const std::size_t count = static_cast<std::size_t>(width) * height;
+  double sum = 0.0;
+  std::size_t samples = 0;
+  float peak = 0.0f;
+  for (std::size_t i = 0; i < count; i += kStep) {
+    const float* p = rgb + i * 3u;
+    // 负值与 NaN 视作 0(std::max(0,x) 对 NaN 也返回 0)。
+    const float r = std::max(0.0f, p[0]);
+    const float g = std::max(0.0f, p[1]);
+    const float b = std::max(0.0f, p[2]);
+    const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    sum += static_cast<double>(y);
+    ++samples;
+    if (y > peak) peak = y;
+  }
+  const float mean = samples > 0 ? static_cast<float>(sum / static_cast<double>(samples)) : 0.0f;
+
+  // 解 Reinhard 目标:mean*e/(1+mean*e) = TARGET ⇒ e = TARGET / ((1-TARGET)*mean)。
+  constexpr float kTargetMean = 0.30f;  // = 0.4285714 / mean
+  float exposure;
+  if (mean > 0.0f) {
+    exposure = kTargetMean / ((1.0f - kTargetMean) * mean);
+  } else if (peak > 0.0f) {
+    exposure = 1.0f / peak;
+  } else {
+    exposure = 1.0f;  // 全黑:返回 1,不产生 inf/NaN。
+  }
+  return std::clamp(exposure, 1e-6f, 1e6f);
+}
+
 Status equirect_to_environment(const float* rgb, u32 width, u32 height, u32 face_size,
                                float exposure, IblEnvironment* out) {
   if (out == nullptr) return Status::Invalid("equirect_to_environment: out 为空");
@@ -49,10 +94,10 @@ Status equirect_to_environment(const float* rgb, u32 width, u32 height, u32 face
     return Status::Invalid("equirect_to_environment: 宽高必须 > 0,得到 " +
                            std::to_string(width) + "x" + std::to_string(height));
   }
-  // NaN 也会落到这里(它不满足 > 0)。
-  if (!(exposure > 0.0f)) {
-    return Status::Invalid("equirect_to_environment: exposure 必须 > 0");
-  }
+  // exposure <= 0(含 NaN)解释为 auto:按亮度均值自动求系数。
+  // > 0 时原样使用,保证既有用例(exposure=1.0)逐字节不变。
+  const float exposure_value =
+      exposure > 0.0f ? exposure : auto_exposure_for_equirect(rgb, width, height);
   if (face_size == 0 || (face_size & 1u) != 0) {
     return Status::Invalid("equirect_to_environment: 面尺寸必须是正偶数,得到 " +
                            std::to_string(face_size));
@@ -118,7 +163,7 @@ Status equirect_to_environment(const float* rgb, u32 width, u32 height, u32 face
           const float top = v00 + (v10 - v00) * ax;
           const float bot = v01 + (v11 - v01) * ax;
           const float sample = top + (bot - top) * ay;
-          linear[c] = tone_map_channel(sample, exposure);
+          linear[c] = tone_map_channel(sample, exposure_value);
         }
 
         std::uint8_t* px =

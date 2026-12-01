@@ -31,13 +31,24 @@ using device::u32;
 // 方向(单位向量)→ 等距柱状 uv,u 环绕、v 钳制由调用方负责。
 void direction_to_equirect_uv(const float dir[3], float* u, float* v);
 
+// 自动曝光系数：按亮度均值标定，目标是 Reinhard 后平均亮度 ≈ 0.30。
+// 解 mean*e/(1+mean*e)=0.30 ⇒ e = 0.30 / (0.70*mean) ≈ 0.4285714 / mean。
+// 不用中位数：长尾场景(如室内)中位低、均值高，中位→0.5 会把亮部全推向饱和。
+// 采样步长固定(每 17 个像素取 1)，结果对同一输入逐位确定。
+// 全黑(mean<=0)回落到 1/峰值；峰值也 <=0 时返回 1（不产生 inf/NaN）。
+// 亮度用 Rec.709：0.2126R + 0.7152G + 0.0722B；负值按 0。
+// 返回值 clamp 到 [1e-6, 1e6]。
+float auto_exposure_for_equirect(const float* rgb, u32 width, u32 height);
+
 // 等距柱状线性 HDR(width*height*3,行优先,首行 = 顶部)→ 六面 RGBA8 环境。
 //
 // 采样:u 环绕、v 钳制、双线性;每面 face_size×face_size。
 // 亮度:逐通道 t = max(x,0)*exposure, y = t/(1+t)(Reinhard),再走与 IBL 完全
 // 相同的 encode_linear_to_rgba8(1/2.2 gamma + 上限钳制)。
 //
-// exposure <= 0 / width,height == 0 / face_size 为 0 或奇数 / 指针为空 → Invalid。
+// exposure <= 0(含 NaN)解释为 **auto**：用 auto_exposure_for_equirect 按亮度
+// 均值求系数。exposure > 0 时行为与以前完全一致(既有用例传 1.0,逐字节不变)。
+// width,height == 0 / face_size 为 0 或奇数 / 指针为空 → Invalid。
 // 纯 CPU,不读时钟,零 GPU 依赖。
 Status equirect_to_environment(const float* rgb, u32 width, u32 height, u32 face_size,
                                float exposure, IblEnvironment* out);
