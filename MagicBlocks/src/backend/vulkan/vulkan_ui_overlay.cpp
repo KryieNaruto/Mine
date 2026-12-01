@@ -1065,6 +1065,32 @@ Status UiOverlayPass::render_offscreen() {
   rbi.clearValueCount = 0;
   vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+  // ★【t52 §10-①】viewport UBO 必须在本帧**绑定描述符集之前**写完。
+  //
+  //   vkUpdateDescriptorSets 若发生在 vkCmdBindDescriptorSets 之后（哪怕同一个
+  //   录制中的命令缓冲、哪怕还没提交），本机 NVIDIA 驱动在绑定时就把描述符内容
+  //   落进了命令缓冲，之后的更新对这次 draw 不生效 —— 表现为 GPU 读到
+  //   viewport=(0,0)，shader 里 px/0 得到 inf/NaN，整批图元被裁剪掉：
+  //   **画面全空、校验层零报错**。
+  //
+  //   实测（同一份 shader / 同一构建，只把这段代码从"绑之后"挪到"绑之前"）：
+  //     绑之后：离屏图只有清屏色（ui_Offscreen.* 全红，nonbg=0）
+  //     绑之前：UI 完整出图，颜色直方图与 golden 逐项一致
+  //
+  //   所以描述符集一旦要绑定，它的**全部** write 必须已经完成；
+  //   `set_capacity()` 里 binding 0（实例 SSBO）写在建集时就完成，因此不受影响。
+  if (ubo_bytes_ > 0) {
+    std::vector<std::uint8_t> ubo_raw(ubo_bytes_, 0u);
+    if (ubo_bytes_ < sizeof(float) * 2) {
+      return Status::Invalid("UiOverlayPass: uiOverlayVSpc 的块只有 " +
+                             std::to_string(ubo_bytes_) +
+                             " 字节,容不下 viewport(float2) —— 契约变了,需要同步更新写入代码");
+    }
+    const float dims[2] = {static_cast<float>(ext.width), static_cast<float>(ext.height)};
+    std::memcpy(ubo_raw.data(), dims, sizeof(dims));
+    const Status us = write_overlay_ubo(desc_ring_slot_, ubo_raw.data(), ubo_bytes_);
+    if (!us.ok()) return us;
+  }
   // t15:绑**本帧写的那一份**(desc_ring_slot_),不是 0 号。
   // 绑 0 号会让"写对了、绑错了"变成一次静默的画错图 —— 校验层对绑定一份
   // 没写过的 set 完全不报。
@@ -1100,18 +1126,6 @@ Status UiOverlayPass::render_offscreen() {
   //
   // 写入长度按**反射块大小**(ubo_bytes_,std140 16 字节)来,不写死 8:
   // 写 8 会把剩下 8 字节留成上一帧的残留值,画面随帧漂移而不报错。
-  if (ubo_bytes_ > 0) {
-    std::vector<std::uint8_t> ubo_raw(ubo_bytes_, 0u);
-    if (ubo_bytes_ < sizeof(float) * 2) {
-      return Status::Invalid("UiOverlayPass: uiOverlayVSpc 的块只有 " +
-                             std::to_string(ubo_bytes_) +
-                             " 字节,容不下 viewport(float2) —— 契约变了,需要同步更新写入代码");
-    }
-    const float dims[2] = {static_cast<float>(ext.width), static_cast<float>(ext.height)};
-    std::memcpy(ubo_raw.data(), dims, sizeof(dims));
-    const Status us = write_overlay_ubo(desc_ring_slot_, ubo_raw.data(), ubo_bytes_);
-    if (!us.ok()) return us;
-  }
   // 每个 UI 图元是一条 4 顶点的 TRIANGLE_STRIP，载体按
   // (0,n) (1,n) (2,n) (3,n) 逐实例连续排列（见 shaders/RULE_I_DECISION.md）。
   //

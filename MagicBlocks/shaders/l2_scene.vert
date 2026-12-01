@@ -33,11 +33,12 @@ void main() {
 
   // 每个实例占视口 1/4 的格子,内缩留缝。
   // 实例 0 落在图像**左上角**(通道序标定点)。
-  // NDC 的 y 向上为正,裁剪空间 y=+1 对应图像第 0 行,
-  // 所以 cy=0 这一行要放到 NDC 的 +y 端 → 用 (kCols-1-cy)。
+  // 【t52 §10-①】Vulkan 视口高度为正时 **NDC +y 向下**（NDC y=-1 才是图像第 0 行），
+  // 与像素坐标同向；readback 2026-11-14 起 1:1 拷出、不再翻行，
+  // 因此 cy=0 这一行直接放在 NDC 的 -y 端 → 用 cy 本身，**不能**再取 (kCols-1-cy)。
   vec2 cell = vec2(1.0 / float(kCols), 1.0 / float(kCols));
   vec2 center = vec2((float(cx) + 0.5) * cell.x,
-                     (float(kCols - 1u - cy) + 0.5) * cell.y) * 2.0 - 1.0;
+                     (float(cy) + 0.5) * cell.y) * 2.0 - 1.0;
   vec2 half_extent = cell * 0.42;
 
   vec2 corner = kCorners[gl_VertexIndex];

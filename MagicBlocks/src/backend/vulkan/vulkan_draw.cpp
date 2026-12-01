@@ -77,10 +77,13 @@ VkShaderModule make_module(VkDevice device, const std::uint32_t* code, std::size
 // fullscreenVS / l2SceneVS 里是
 //   kCorners[6] = {(-1,-1),(1,-1),(1,1),(-1,-1),(1,1),(-1,1)}
 //   corner = kCorners[v.gl_VertexIndex]
-// 即"左下、右下、右上"+"左下、右上、左上"两个三角形。所以序号必须是
-// **0,1,2,0,1,2**；写成 0..5 会越界读角点表（第 4、5 个顶点读到表外），
-// 而且不报错 —— 表现为 golden 图对不上（实测 39780 字节差异）。
+// 即"左下、右下、右上"+"左下、右上、左上"两个三角形。这是 6 个角点的
+// TRIANGLE_LIST 排布，所以载体里的顶点序号就是 **0,1,2,3,4,5**；
+// 写成 0,1,2,0,1,2（4 角 strip 时代的产物）只会把第一个三角形画两遍，
+// 四边形只剩一半，而且不报错 —— 只能靠 golden 差异发现。
 constexpr std::uint32_t kSelftestQuadVertices = 6;
+// 自检网格的实例数（shader 里是 4x4 = 16，见 fullscreen.vert / l2_scene.vert 的 kCols）。
+constexpr std::uint32_t kSelftestInstances = 16;
 
 // 载体元素布局：与反射契约逐字段一致（location 0 @0、location 1 @4，stride 8）。
 //
@@ -90,7 +93,7 @@ constexpr std::uint32_t kSelftestQuadVertices = 6;
 // 声明 binding 0 会让第 2 个顶点起全部错位，而且零报错。
 struct SelftestIndexVertex {
   std::uint32_t vertex_index;
-  std::uint32_t instance_index;  // 常量 0：实例号由 vkCmdDraw 的 firstInstance 提供
+  std::uint32_t instance_index;  // 逐 (顶点, 实例) 递增：实例号不是 draw 参数能提供
 };
 static_assert(sizeof(SelftestIndexVertex) == 8,
               "载体必须逐字节等于反射契约的 stride 8，否则顶点从第 2 个起错位且零报错");
@@ -98,18 +101,26 @@ static_assert(sizeof(SelftestIndexVertex) == 8,
 // 自检用的小块顶点缓冲。走 L1 分页分配器（G4「全仓零裸分配」：不许 vkAllocateMemory /
 // vkMapMemory —— 那会让内存路径变成两条，页淘汰与在飞帧统计都漏掉它）。
 // 返回 VkBuffer；page_id 由 out_page 带回，用完必须 release_image_page。
-VkBuffer make_selftest_index_buffer(const VulkanContext& ctx, std::uint32_t* out_page) {
+VkBuffer make_selftest_index_buffer(const VulkanContext& ctx, u64 frame_index,
+                                    std::uint32_t* out_page) {
   constexpr std::uint32_t kNoPage = 0xFFFFFFFFu;
   *out_page = kNoPage;
   if (ctx.allocator == nullptr) return VK_NULL_HANDLE;
 
-  // 序号模式 0,1,2,0,1,2 —— 与 shader 的 kCorners 角点表逐个对应（见上方说明）。
-  // 这不是"随便填个 0..5"，填错不会报错，只会画出残缺的四边形。
-  constexpr std::uint32_t kCornerIndices[kSelftestQuadVertices] = {0u, 1u, 2u, 0u, 1u, 2u};
-  SelftestIndexVertex verts[kSelftestQuadVertices];
-  for (std::uint32_t i = 0; i < kSelftestQuadVertices; ++i) {
-    verts[i].vertex_index = kCornerIndices[i];
-    verts[i].instance_index = 0u;
+  // 顶点序号原样 0..5：shader 的 kCorners 是 6 角点 TRIANGLE_LIST 排布
+  // （(-1,-1),(1,-1),(1,1) / (-1,-1),(1,1),(-1,1)），不是旧的 4 角 strip。
+  // 曾经写成 {0,1,2,0,1,2}（4 角 strip 时代的产物），结果四边形只画出半个三角，
+  // 且不报任何错 —— 只能靠 golden 差异发现。
+  constexpr std::uint32_t kCornerIndices[kSelftestQuadVertices] = {0u, 1u, 2u, 3u, 4u, 5u};
+  // 摊平载体：第 (i, n) 个元素 = { 角点序号[i], 实例号 }。
+  // 实例号带上帧偏移（与原 firstInstance 语义一致：帧 1 从 1 起，实例 16 落到网格外）。
+  SelftestIndexVertex verts[kSelftestQuadVertices * kSelftestInstances];
+  for (std::uint32_t n = 0; n < kSelftestInstances; ++n) {
+    for (std::uint32_t i = 0; i < kSelftestQuadVertices; ++i) {
+      SelftestIndexVertex& v = verts[n * kSelftestQuadVertices + i];
+      v.vertex_index = kCornerIndices[i];
+      v.instance_index = n + static_cast<std::uint32_t>(frame_index & 1u);
+    }
   }
   VkBufferCreateInfo bci{};
   bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -439,7 +450,7 @@ Status draw_selftest_grid(const VulkanContext& ctx, OffscreenTarget* target, u64
     // 记录帧:清屏 → 绑索引缓冲 → 重建 Viewport → 16 个实例一次画完
     constexpr std::uint32_t kNoPage = 0xFFFFFFFFu;
     std::uint32_t vb_page = kNoPage;
-    VkBuffer vb = make_selftest_index_buffer(ctx, &vb_page);
+    VkBuffer vb = make_selftest_index_buffer(ctx, frame_index, &vb_page);
     if (vb == VK_NULL_HANDLE) {
       out = Status::InitFailed("draw: 创建自检索引顶点缓冲失败");
     } else {
@@ -476,8 +487,10 @@ Status draw_selftest_grid(const VulkanContext& ctx, OffscreenTarget* target, u64
     // stride 已由反射契约决定为 8，与 SelftestIndexVertex 逐字节一致。
     const VkDeviceSize vb_offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vb_offset);
-    // 顶点序号现在是属性，必须真画 6 个顶点让属性取到 0..5。
-    vkCmdDraw(cmd, kSelftestQuadVertices, 16, 0, static_cast<std::uint32_t>(frame_index & 1u));
+    // 载体是 VERTEX-rate 单流：实例号必须来自载体本身，不能靠 firstInstance，
+    // 也不能靠 instanceCount —— 顶点属性取址只按 vertexIndex 走。
+    // 所以摊平成一次 draw(顶点数×实例数, 1, 0, 0)。
+    vkCmdDraw(cmd, kSelftestQuadVertices * kSelftestInstances, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
     vkEndCommandBuffer(cmd);
 

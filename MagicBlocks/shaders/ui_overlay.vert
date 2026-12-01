@@ -40,9 +40,13 @@ void main() {
   vec4 color = kInstances[base + 1u];
 
   vec2 c = kCorners[gl_VertexIndex];
-  vec2 px = mix(rect.xy, rect.zw, c);          // 像素空间
+  vec2 px = mix(rect.xy, rect.zw, c);          // 像素空间（原点左上，+y 向下）
+  // Vulkan 的 NDC **+y 向下**（视口高度为正时，NDC y=-1 才是图像第 0 行），
+  // 与像素坐标同向 ⇒ 直接线性映射，**不能**再取反。
+  // 【t52 §10-①】这里曾经写成 `1.0 - px.y / ...`（OpenGL 的 +y 向上约定），
+  // readback 去掉行翻转（2026-11-14）之后整幅 UI 变成上下颠倒。
   vec2 ndc = vec2(px.x / pc.viewport.x * 2.0 - 1.0,
-                  1.0 - px.y / pc.viewport.y * 2.0);  // 唯一一次 y 翻转
+                  px.y / pc.viewport.y * 2.0 - 1.0);
   gl_Position = vec4(ndc, 0.0, 1.0);
   vColor = color;
 }

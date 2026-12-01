@@ -298,12 +298,10 @@ bool build_session(const Args& args, Session* s) {
   // t6 / R1+R2:UI 离屏目标的采样数。**不降级** —— 请求了设备不支持的值
   // 就明确报错退出,绝不悄悄退回 1 采样(那正是"开了没效果"的来源)。
   //
-  // ⚠️ 这个值必须**同时**喂给三处,否则"只有主目标开了 MSAA":
-  //   ① UI 离屏主目标(BasePass 直接画 UI)
-  //   ② SceneResources 里那条实例化管线(attachment.samples)
-  //   ③ 场景/缩略图/天空三张离屏目标(TargetDesc.samples)
-  // 脱节过一次的形态:②③ 恒为 1,场景图先以 1x 画好、再当贴图贴进 4x 主目标,
-  // 合成只是纯纹理采样 → 1x/4x 输出逐字节相同,用例报"MSAA 没生效"。
+  // 【t52 §10-①】这个值**只**喂给 UI 离屏主目标。
+  // 场景/缩略图/天空三张离屏图与 SceneResources 那条管线固定 1x：
+  // 它们作为贴图合成进 UI 目标，采样数不需要一致；而 `--msaa` 的契约是
+  // "UI 路径上唯一的 MSAA 入口"（见 --help 文本）。
   const ui::u32 want_msaa = args.msaa == 0 ? 1u : args.msaa;
   {
     const dev::DeviceCaps caps = s->device->caps();
@@ -324,7 +322,12 @@ bool build_session(const Args& args, Session* s) {
   s->samples = want_msaa;
 
   // 场景资源(缩略图与场景共用一条实例化管线 + 一张实例缓冲)
-  s->scene_res = ui_cli::SceneResources::create(*s->device, want_msaa, /*has_depth=*/true);
+  //
+  // 【t52 §10-①】场景通道**固定 1x**：`--msaa` 按 CLI 帮助只作用于 UI 离屏目标
+  // （"UI 路径上唯一的 MSAA 入口"）。场景若跟着开 MSAA，1x/4x 的差异会外溢到
+  // 场景边沿，UI 边沿抗锯齿的判据（差异只能落在面板矩形内）就无法成立。
+  // 场景图是作为**贴图**合成进 UI 目标的，两边采样数不需要一致。
+  s->scene_res = ui_cli::SceneResources::create(*s->device, 1u, /*has_depth=*/true);
   if (!s->scene_res->ok()) {
     std::fprintf(stderr, "场景资源装配失败: %s\n", s->scene_res->error().c_str());
     return false;
@@ -466,7 +469,7 @@ bool build_session(const Args& args, Session* s) {
     ui_cli::ThumbnailConfig tc;
     tc.width = args.thumb_w;
     tc.height = args.thumb_h;
-    tc.samples = s->samples;
+    tc.samples = 1u;  // 缩略图走场景管线，同为 1x（见 SceneResources::create 处的说明）
     s->thumbnails =
         ui_cli::render_thumbnails(*s->device, *s->scene_res, model_names, model_paths, tc);
     std::size_t bad = 0;
@@ -618,8 +621,8 @@ int cmd_render(const Args& args) {
     sc.area_width = static_cast<ui::u32>(scene_area.w);
     sc.area_height = static_cast<ui::u32>(scene_area.h);
     sc.draw_sky = s.sky.ok;
-    // 与 SceneResources 那条管线、UI 主目标同采样数(见 Session::samples 的说明)。
-    sc.samples = s.samples;
+    // 场景通道固定 1x（见 SceneResources::create 处的说明）；MSAA 只作用于 UI 目标。
+    sc.samples = 1u;
     std::string serr;
     if (!ui_cli::render_scene_area(*s.device, *s.scene_res, s.sky.pass.get(),
                                    s.sky.cube.get(), s.selected_model_path,

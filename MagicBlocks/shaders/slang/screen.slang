@@ -35,7 +35,8 @@ fullscreenVSMBVertexOutput fullscreenVS(fullscreenVSMBVertexInput v) {
     uint cx = inst % kCols;
     uint cy = inst / kCols;
     float2 cell = float2(1.0 / float(kCols), 1.0 / float(kCols));
-    float2 center = float2((float(cx) + 0.5) * cell.x, (float(kCols - 1u - cy) + 0.5) * cell.y) * 2.0 - 1.0;
+    // 【t52 §10-①】Vulkan NDC +y 向下（与像素坐标同向），cy=0 直接放在 -y 端。
+    float2 center = float2((float(cx) + 0.5) * cell.x, (float(cy) + 0.5) * cell.y) * 2.0 - 1.0;
     float2 half_extent = cell * 0.42;
     float2 corner = fullscreenVSkCorners[v.gl_VertexIndex];
     float2 pos = center + corner * half_extent;
@@ -98,7 +99,8 @@ l2SceneVSMBVertexOutput l2SceneVS(l2SceneVSMBVertexInput v) {
     uint cx = inst % kCols;
     uint cy = inst / kCols;
     float2 cell = float2(1.0 / float(kCols), 1.0 / float(kCols));
-    float2 center = float2((float(cx) + 0.5) * cell.x, (float(kCols - 1u - cy) + 0.5) * cell.y) * 2.0 - 1.0;
+    // 【t52 §10-①】Vulkan NDC +y 向下（与像素坐标同向），cy=0 直接放在 -y 端。
+    float2 center = float2((float(cx) + 0.5) * cell.x, (float(cy) + 0.5) * cell.y) * 2.0 - 1.0;
     float2 half_extent = cell * 0.42;
     float2 corner = l2SceneVSkCorners[v.gl_VertexIndex];
     float2 pos = center + corner * half_extent;

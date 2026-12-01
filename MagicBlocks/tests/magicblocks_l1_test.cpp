@@ -2012,6 +2012,58 @@ TEST(SyncModel, UiAndSdkChannelsStayIndependent) {
       << "这说明两条通道的布局约定在合并后依然'看起来正常',"
       << "正是白块/丢背景且 validation 不报错的危险形态。";
 }
+
+// ============================================================================
+// 【t52 §10-① 回归】UI 覆盖层必须真的按像素坐标出图，且 y 不翻转
+// ============================================================================
+//
+// 两个曾经同时存在、症状都是「离屏 UI 全空」的缺陷：
+//   ① viewport UBO 的描述符更新发生在 vkCmdBindDescriptorSets **之后**：
+//      本机驱动在绑定时就把描述符内容落进命令缓冲，之后的 write 对这次 draw
+//      不生效 ⇒ shader 读到 viewport=(0,0) ⇒ px/0 = inf/NaN ⇒ 全部图元被裁剪，
+//      校验层零报错。
+//   ② 像素 y → NDC 的映射多做了一次取反（OpenGL 的 +y 向上约定），
+//      readback 去掉行翻转（2026-11-14）之后整幅 UI 上下颠倒。
+//
+// 判据用一条**左上角**的矩形：矩形内必须是绿色，竖直镜像位置必须是背景色。
+//   ① 复发 → 两处都是背景；② 复发 → 绿色跑到镜像位置。
+TEST(SyncModel, UiOverlayPaintsPixelRectWithoutYFlip) {
+  auto d = require_sw_device();
+  if (!d) return;
+
+  const dev::u32 kW = 64, kH = 48;
+  dev::TargetDesc td;
+  td.kind = dev::TargetDesc::Kind::Offscreen;
+  td.extent = {kW, kH};
+  td.samples = 1;
+  td.with_depth = false;
+  auto t = d->create_offscreen_target(td);
+  ASSERT_TRUE(t.ok()) << t.message();
+
+  auto* vkdev = dynamic_cast<magicblocks::backend::VulkanRenderDevice*>(d.get());
+  ASSERT_NE(vkdev, nullptr) << "需要后端子类才能拿到 context()";
+  auto* off = dynamic_cast<magicblocks::backend::OffscreenTarget*>(t.value().get());
+  ASSERT_NE(off, nullptr) << "离屏目标类型不符";
+
+  magicblocks::backend::VulkanFrameRenderer r(vkdev->context(), off);
+  ASSERT_TRUE(r.overlay_pass().append_rect(4.f, 4.f, 24.f, 12.f, 0.f, 1.f, 0.f, 1.f).ok());
+
+  std::vector<std::uint8_t> px(static_cast<std::size_t>(kW) * kH * 4u, 0);
+  ASSERT_TRUE(r.render_to_memory(kW, kH, px.data(), kW * 4u)) << "离屏 UI 渲染失败";
+
+  auto at = [&](dev::u32 x, dev::u32 y) -> const std::uint8_t* {
+    return px.data() + (static_cast<std::size_t>(y) * kW + x) * 4u;
+  };
+  // 矩形内（左上）：绿
+  const std::uint8_t* inside = at(10, 7);
+  EXPECT_GT(inside[1], 200u) << "矩形内没有画上绿色 —— UI pass 根本没出图(viewport UBO 没送达?)";
+  EXPECT_LT(inside[0], 60u) << "矩形内红色分量异常: " << unsigned(inside[0]);
+  // 竖直镜像位置（同一 x，y 关于画面中线对称）：必须是背景（清屏色 16,18,22）
+  const std::uint8_t* mirror = at(10, kH - 1u - 7u);
+  EXPECT_LT(mirror[1], 60u) << "矩形出现在了竖直镜像位置 —— 像素 y 到 NDC 的映射被多翻了一次";
+  EXPECT_LT(mirror[0], 60u) << "竖直镜像位置不是背景色";
+}
+
 // 帧环推进 / 分配器帧边界的**外部可观测**探针(2026-11-11 / t23)
 // 目标:钉住"守卫没人驱动就静默退化成死代码"这一病症
 // ============================================================================

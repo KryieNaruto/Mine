@@ -41,7 +41,9 @@ uiOverlayVSMBVertexOutput uiOverlayVS(uiOverlayVSMBVertexInput v) {
     float4 color = uiOverlayVSkInstances[base + 1u];
     float2 c = uiOverlayVSkCorners[v.gl_VertexIndex];
     float2 px = lerp(rect.xy, rect.zw, c);
-    float2 ndc = float2(px.x / uiOverlayVSpc.viewport.x * 2.0 - 1.0, 1.0 - px.y / uiOverlayVSpc.viewport.y * 2.0);
+    // Vulkan 的 NDC **+y 向下**（视口高度为正时 NDC y=-1 才是图像第 0 行），与像素坐标同向，
+    // 因此这里不能再取反。【t52 §10-①】readback 去掉行翻转（2026-11-14）之后整幅 UI 上下颠倒。
+    float2 ndc = float2(px.x / uiOverlayVSpc.viewport.x * 2.0 - 1.0, px.y / uiOverlayVSpc.viewport.y * 2.0 - 1.0);
     output.position = float4(ndc, 0.0, 1.0);
     output.vColor = color;
     return output;
