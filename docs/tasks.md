@@ -9,7 +9,7 @@
 |---|---|---|---|---|---|
 | MB1 | 引擎渲染节拍支持帧率上限（60–240，默认 120） | review | main | claude | 81851a5 |
 | MB2 | 帧率上限设置界面与跨启动记忆 | review | main | claude | 6c438cd |
-| MB3 | 帧率上限真机/AVD 验证与证据 | doing | main | claude | 4bc08cb |
+| MB3 | 帧率上限真机/AVD 验证与证据 | review | main | claude | 4bc08cb |
 
-统计：todo 0 / doing 1 / review 2 / done 0
-分类：MB doing 1
+统计：todo 0 / doing 0 / review 3 / done 0
+分类：
