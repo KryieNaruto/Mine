@@ -678,19 +678,33 @@ res::Status bind_frame_ubo(res::ICommandList& cmd, res::u32 binding, const void*
                            std::unique_ptr<res::IBuffer>* owner) {
   res::IMemoryAllocator* alloc = device.memory_allocator();
   if (alloc == nullptr) return res::Status::Invalid("UBO: 设备没有内存分配器");
-  if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) return rs;
+  // 【t52 修显存泄漏】本函数每帧调用。原先无条件 reserve_pages(Uniform, 1)：
+  // 每调用一次就新建一张 64 MiB 设备页，而 trim() 全仓无人调用、页永不回收，
+  // 真机实测累计到 61 张 = 4.0 GB，桶内实际占用 0 KB。
+  // 一张 64 MiB 页能装几十万个 16 B 的 UBO，桶里已有页就不再预取。
+  if (alloc->page_count(res::MemoryKind::Uniform) == 0) {
+    if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) return rs;
+  }
   const std::size_t size = (bytes + 15u) & ~static_cast<std::size_t>(15u);
   std::vector<unsigned char> buf(size, 0u);
   std::memcpy(buf.data(), data, bytes);
-  res::BufferDesc bd;
-  bd.size = static_cast<res::u32>(size);
-  bd.usage = res::BufferUsage::Uniform;
-  auto b = device.create_buffer(bd);
-  if (!b.ok()) return b.status();
-  if (auto us = b.value()->upload(buf.data(), size); !us.ok()) return us;
-  b.value()->flush_pending();
-  if (auto bs = cmd.bind_uniform_buffer(b.value()->id(), binding); !bs.ok()) return bs;
-  *owner = std::move(b.value());
+
+  // 【t52 修泄漏】原先每帧 create_buffer 一个新 UBO 对象：对象一换，它内部的
+  // 持久 staging 缓冲也跟着重建，于是每帧仍要新分配一张 staging 图像页
+  // （回归用例实测 8 帧 +8 次分配）。改成复用调用方持有的那块，尺寸够就只重写。
+  // 单队列上 flush_pending() 内部 submit + wait 排在前一帧已提交的绘制之后，
+  // 复写安全（SketchSession::record_draw 早就是这个模式）。
+  if (*owner == nullptr || (*owner)->size() < size) {
+    res::BufferDesc bd;
+    bd.size = static_cast<res::u32>(size);
+    bd.usage = res::BufferUsage::Uniform;
+    auto b = device.create_buffer(bd);
+    if (!b.ok()) return b.status();
+    *owner = std::move(b.value());
+  }
+  if (auto us = (*owner)->upload(buf.data(), size); !us.ok()) return us;
+  (*owner)->flush_pending();
+  if (auto bs = cmd.bind_uniform_buffer((*owner)->id(), binding); !bs.ok()) return bs;
   return res::Status::Ok_();
 }
 

@@ -734,6 +734,14 @@ TEST(BlocksRender, SteadyStateDoesNotGrowInstanceBuffer) {
     ASSERT_TRUE(device->submit_command_list(*cmd).ok());
   }
 
+  // 【t52 泄漏回归】量基线：稳定态下分配器的分配次数与 Uniform 页数都不许再涨。
+  //   · vma_alloc_count +1/帧 = 每帧新建 staging 图像页；
+  //   · Uniform 页 +1/帧   = 每帧无条件预取一张 64 MiB 设备页（trim() 无人调用，永不回收）。
+  res::IMemoryAllocator* alloc = device->memory_allocator();
+  ASSERT_NE(alloc, nullptr);
+  const dev::u64 allocs_before = alloc->stats().vma_alloc_count;
+  const dev::u32 uniform_pages_before = alloc->page_count(res::MemoryKind::Uniform);
+
   // 之后 8 帧：draw 数与 instances 必须恒定（复用缓冲的直接证据）。
   std::vector<mbl::BlockRenderStats> after;
   for (int i = 0; i < 8; ++i) {
@@ -753,6 +761,12 @@ TEST(BlocksRender, SteadyStateDoesNotGrowInstanceBuffer) {
   }
   // 单组外形 = 1 次 draw（+0 地面 +0 选中）
   EXPECT_EQ(after[0].draw_calls, 1u) << "只有 Cube 一种外形时应恰好 1 次 draw";
+
+  // 【t52 泄漏回归】8 帧稳定态不许再新增任何分配、也不许多出 Uniform 页。
+  EXPECT_EQ(alloc->stats().vma_alloc_count, allocs_before)
+      << "稳定态每帧仍在分配（staging 页没有跨帧复用）";
+  EXPECT_EQ(alloc->page_count(res::MemoryKind::Uniform), uniform_pages_before)
+      << "稳定态 Uniform 页数在涨（每帧无条件 reserve_pages）";
 }
 
 // A12：连续 ≥8 帧同一文档，**每帧各自的那一份描述符集都被正确写入**。

@@ -119,6 +119,18 @@ VulkanBuffer::~VulkanBuffer() {
   }
   id_ = ResourceId{};
   mapped_ = nullptr;
+  // 【t52 修泄漏】释放持久 staging 缓冲：先销毁绑定它的 VkBuffer，再还页。
+  // 设备可能已经先于资源析构，所以两处都要判空。
+  if (staging_buf_ != VK_NULL_HANDLE && ctx_.device != VK_NULL_HANDLE) {
+    vkDestroyBuffer(ctx_.device, staging_buf_, nullptr);
+  }
+  staging_buf_ = VK_NULL_HANDLE;
+  staging_mapped_ = nullptr;
+  staging_cap_ = 0;
+  if (staging_page_ != 0xFFFFFFFFu && ctx_.allocator != nullptr) {
+    (void)ctx_.allocator->release_image_page(staging_page_);
+  }
+  staging_page_ = 0xFFFFFFFFu;
 }
 
 // ---------------------------------------------------------------- init
@@ -349,78 +361,100 @@ Status VulkanBuffer::flush_pending_device_pages() {
   const u64 span = hi - lo;
   if (span == 0) return Status::Ok_();
 
-  // 1) 物化一张 HOST_VISIBLE 的临时 staging VkBuffer,把 pending 数据按偏移拷进去。
-  VkBufferCreateInfo bci{};
-  bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-  bci.size = static_cast<VkDeviceSize>(span);
-  bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-  bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  // 1) 把 pending 数据拷进**持久**的 HOST_VISIBLE staging VkBuffer。
+  //
+  // 【t52 修泄漏】原来是每次 flush 都新建 VkBuffer + 新建一张 staging 图像页，
+  // 用完立刻释放。这个函数每帧都跑，导致分配器每帧多一张墓碑页，pages 与
+  // 审计表无限增长。现在按需增长、跨帧复用：submit_once_sync 会等 GPU 完成，
+  // 所以下一次 flush 覆盖同一块缓冲区是安全的。
+  if (staging_buf_ == VK_NULL_HANDLE || staging_cap_ < span) {
+    // 容量不够才重建（只增不减）。重建前先销毁旧对象，再还页 ——
+    // Vulkan 要求所有绑定到该内存的对象先销毁，才能释放内存。
+    if (staging_buf_ != VK_NULL_HANDLE) {
+      vkDestroyBuffer(ctx_.device, staging_buf_, nullptr);
+      staging_buf_ = VK_NULL_HANDLE;
+      staging_mapped_ = nullptr;
+      staging_cap_ = 0;
+    }
+    if (staging_page_ != 0xFFFFFFFFu) {
+      (void)ctx_.allocator->release_image_page(staging_page_);
+      staging_page_ = 0xFFFFFFFFu;
+    }
 
-  VkBuffer staging_buf = VK_NULL_HANDLE;
-  VkResult vr = vkCreateBuffer(ctx_.device, &bci, nullptr, &staging_buf);
-  if (vr != VK_SUCCESS) {
-    return Status::OOM(std::string("flush_pending: 创建 staging VkBuffer 失败: ") +
-                       std::to_string(static_cast<int>(vr)));
-  }
+    const u64 want = span > 65536ull ? span : 65536ull;
 
-  VkMemoryRequirements req{};
-  vkGetBufferMemoryRequirements(ctx_.device, staging_buf, &req);
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = static_cast<VkDeviceSize>(want);
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-  // L1:G4「全仓零裸分配」—— staging 的 VkDeviceMemory **也**必须从分页分配器要专用页,
-  // 不允许出现 vkAllocateMemory / vkMapMemory(vkBindBufferMemory 用 bind_buffer_page)。
-  // device_local=false 拿到的是 HOST_VISIBLE|COHERENT 且 MAPPED 常驻的页。
-  VulkanPagingAllocator::ImagePageRequest page_req;
-  page_req.size = req.size;
-  page_req.alignment = req.alignment;
-  page_req.memory_type_bits = req.memoryTypeBits;
-  page_req.device_local = false;
-  // 【t52 t20】用途:staging(CPU 写、GPU 读)—— **真需要 CPU 访问**的少数几处之一。
-  page_req.purpose = "staging";
-  page_req.needs_cpu_access = true;
-  auto page = ctx_.allocator->allocate_image_page(page_req);
-  if (!page.ok()) {
-    vkDestroyBuffer(ctx_.device, staging_buf, nullptr);
-    return Status::OOM("flush_pending: staging 页分配失败: " + page.message());
-  }
-  const std::uint32_t staging_page = page.value().page_id;
+    VkBuffer new_buf = VK_NULL_HANDLE;
+    VkResult vr = vkCreateBuffer(ctx_.device, &bci, nullptr, &new_buf);
+    if (vr != VK_SUCCESS) {
+      return Status::OOM(std::string("flush_pending: 创建 staging VkBuffer 失败: ") +
+                         std::to_string(static_cast<int>(vr)));
+    }
 
-  Status bind = ctx_.allocator->bind_buffer_page(staging_page, reinterpret_cast<std::uintptr_t>(staging_buf));
-  if (!bind.ok()) {
-    ctx_.allocator->release_image_page(staging_page);
-    vkDestroyBuffer(ctx_.device, staging_buf, nullptr);
-    return Status::InitFailed("flush_pending: " + bind.message);
-  }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx_.device, new_buf, &req);
 
-  void* mapped = ctx_.allocator->image_page_mapped_ptr(staging_page);
-  if (mapped == nullptr) {
-    ctx_.allocator->release_image_page(staging_page);
-    vkDestroyBuffer(ctx_.device, staging_buf, nullptr);
-    return Status::InitFailed("flush_pending: staging 页拿不到常驻映射");
+    // L1:G4「全仓零裸分配」—— staging 的 VkDeviceMemory **也**必须从分页分配器要专用页,
+    // 不允许出现 vkAllocateMemory / vkMapMemory(vkBindBufferMemory 用 bind_buffer_page)。
+    // device_local=false 拿到的是 HOST_VISIBLE|COHERENT 且 MAPPED 常驻的页。
+    VulkanPagingAllocator::ImagePageRequest page_req;
+    page_req.size = req.size;
+    page_req.alignment = req.alignment;
+    page_req.memory_type_bits = req.memoryTypeBits;
+    page_req.device_local = false;
+    // 【t52 t20】用途:staging(CPU 写、GPU 读)—— **真需要 CPU 访问**的少数几处之一。
+    page_req.purpose = "staging";
+    page_req.needs_cpu_access = true;
+    auto page = ctx_.allocator->allocate_image_page(page_req);
+    if (!page.ok()) {
+      vkDestroyBuffer(ctx_.device, new_buf, nullptr);
+      return Status::OOM("flush_pending: staging 页分配失败: " + page.message());
+    }
+    const std::uint32_t page_id = page.value().page_id;
+
+    Status bind = ctx_.allocator->bind_buffer_page(
+        page_id, reinterpret_cast<std::uintptr_t>(new_buf));
+    if (!bind.ok()) {
+      // 先销毁绑定这块内存的 VkBuffer，再还页 —— 顺序反了就是"释放仍被绑定的内存"。
+      vkDestroyBuffer(ctx_.device, new_buf, nullptr);
+      (void)ctx_.allocator->release_image_page(page_id);
+      return Status::InitFailed("flush_pending: " + bind.message);
+    }
+
+    void* new_mapped = ctx_.allocator->image_page_mapped_ptr(page_id);
+    if (new_mapped == nullptr) {
+      vkDestroyBuffer(ctx_.device, new_buf, nullptr);
+      (void)ctx_.allocator->release_image_page(page_id);
+      return Status::InitFailed("flush_pending: staging 页拿不到常驻映射");
+    }
+
+    staging_buf_ = new_buf;
+    staging_page_ = page_id;
+    staging_mapped_ = new_mapped;
+    staging_cap_ = want;
   }
 
   for (const PendingUpload& up : pending_) {
     const void* src = allocator_->mapped_ptr(up.staging);
     if (src == nullptr) {
-      ctx_.allocator->release_image_page(staging_page);
-      vkDestroyBuffer(ctx_.device, staging_buf, nullptr);
       return Status::Invalid("flush_pending: 暂存子块映射丢失");
     }
-    std::memcpy(static_cast<std::uint8_t*>(mapped) + (up.dst_offset - lo), src,
+    std::memcpy(static_cast<std::uint8_t*>(staging_mapped_) + (up.dst_offset - lo), src,
                 static_cast<std::size_t>(up.size));
   }
 
   // 2) 用一次性命令缓冲做 vkCmdCopyBuffer,提交并等待完成。
-  auto destroy_staging = [&]() {
-    ctx_.allocator->release_image_page(staging_page);
-    vkDestroyBuffer(ctx_.device, staging_buf, nullptr);
-  };
-
   Status out = submit_once_sync(ctx_, "flush_pending: 设备页上传", [&](VkCommandBuffer cmd) {
     VkBufferCopy region{};
     region.srcOffset = 0;
     region.dstOffset = static_cast<VkDeviceSize>(lo);
     region.size = static_cast<VkDeviceSize>(span);
-    vkCmdCopyBuffer(cmd, staging_buf, vk_buffer_, 1, &region);
+    vkCmdCopyBuffer(cmd, staging_buf_, vk_buffer_, 1, &region);
 
     // 3) 让后续的 GPU 读取看见拷贝结果。
     VkBufferMemoryBarrier barrier{};
@@ -440,8 +474,6 @@ Status VulkanBuffer::flush_pending_device_pages() {
                          0, 0, nullptr, 1, &barrier, 0, nullptr);
     return Status::Ok_();
   });
-
-  destroy_staging();
 
   // 归还每一条的暂存子块(M4:归还本页,不退 VMA)。
   //

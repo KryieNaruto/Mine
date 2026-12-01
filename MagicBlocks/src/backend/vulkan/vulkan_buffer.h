@@ -162,6 +162,16 @@ class VulkanBuffer final : public IBuffer {
   // VkBuffer 的托管票据(见 retire_ticket)。非空 = 销毁已交给帧槽退休栈。
   std::shared_ptr<FrameRetireList::BufferRef> retire_ref_;
 
+  // 【t52 修泄漏】设备页上传用的持久 staging 缓冲。
+  // 原实现每次 flush_pending_device_pages() 都新建一张 staging 图像页 + 一个
+  // VkBuffer，用完就释放；而该函数每帧都跑（实例/Ubo 刷新），于是分配器每帧
+  // 新建一张页、只标墓碑不回收，pages 与审计表随运行时长无上限增长。
+  // 现在按需增长、跨帧复用；submit_once_sync 会等 GPU 完成，复用是安全的。
+  VkBuffer staging_buf_ = VK_NULL_HANDLE;
+  u32 staging_page_ = 0xFFFFFFFFu;  // 0xFFFFFFFF = 无
+  void* staging_mapped_ = nullptr; // 该页的常驻映射
+  u64 staging_cap_ = 0;            // staging_buf_ 的字节容量
+
   std::vector<PendingUpload> pending_;
   std::string upload_commit_error_;  // 最近一次 flush 里第一条失败原因(空 = 全成功)
   u64 pending_bytes_ = 0;

@@ -501,7 +501,13 @@ struct VulkanPagingAllocator::Impl {
     } else {
       a.name = std::string(a.purpose) + "#" + std::to_string(page_id);
     }
-    audit.push_back(std::move(a));
+    // 【t52 修泄漏】审计表是纯诊断数据，从不裁剪。原先每帧一次分配 →
+    // 每帧一条记录（含 std::string）→ 随运行时长无上限增长。封顶后只保留
+    // 前 4096 条（足够覆盖启动期的全部页与交换链），后续分配不再记。
+    static constexpr std::size_t kMaxAuditRecords = 4096;
+    if (audit.size() < kMaxAuditRecords) {
+      audit.push_back(std::move(a));
+    }
   }
 
   // propertyFlags / heapIndex 的缓存（create_vma 里填）。
@@ -1920,6 +1926,32 @@ u64 VulkanPagingAllocator::log_vma_stats(const char* tag, bool dump_json) const 
                static_cast<unsigned long long>(total_page_bytes() / kb),
                static_cast<unsigned long long>(total_page_bytes() ? block_kb * 100ull / (total_page_bytes() / kb) : 0ull));
 #endif
+
+  // 逐桶页数/占用：汇总行只说"一共多少"，这里回答"哪个桶占的"。
+  // 真机上查显存归属全靠它（t52 实测靠它定位到 Uniform 桶 61 张 64 MiB 页 = 4.0 GB）。
+  for (u32 k = 0; k < kKindCount; ++k) {
+    const u64 kind_pages = static_cast<u64>(m.buckets[k].page_idx.size());
+    if (kind_pages == 0) continue;
+    const u64 psz = resources::page_kind_of(static_cast<MemoryKind>(k)) ==
+                            resources::PageKind::Device
+                        ? m.cfg.device_page_size
+                        : m.cfg.host_page_size;
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                        "[PAGES] %s kind=%s pages=%llu pageSize=%lluKB inUse=%lluKB",
+                        t, kind_name(static_cast<MemoryKind>(k)),
+                        static_cast<unsigned long long>(kind_pages),
+                        static_cast<unsigned long long>(psz / 1024ull),
+                        static_cast<unsigned long long>(
+                            m.stats.bucket_bytes_in_use[k] / 1024ull));
+#else
+    std::fprintf(stderr, "[PAGES] %s kind=%s pages=%llu pageSize=%lluKB inUse=%lluKB\n", t,
+                 kind_name(static_cast<MemoryKind>(k)),
+                 static_cast<unsigned long long>(kind_pages),
+                 static_cast<unsigned long long>(psz / 1024ull),
+                 static_cast<unsigned long long>(m.stats.bucket_bytes_in_use[k] / 1024ull));
+#endif
+  }
 
   // ---- 【t52 t20】逐条分配审计 ----
   // 汇总数字回答"一共多少"，这张表回答"每一条向驱动要了什么、实际落在哪、该不该

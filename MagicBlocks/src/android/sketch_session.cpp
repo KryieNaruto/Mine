@@ -565,8 +565,12 @@ bool SketchSession::upload_meshes(const featsketch::SketchMeshSet& set, std::str
   {
     auto* alloc = device_->memory_allocator();
     if (alloc == nullptr) return fail("rebuild: 设备没有内存分配器(无法预取 Uniform 页)");
-    const dev::Status rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1);
-    if (!rs.ok()) return fail("rebuild: 预取 Uniform 页失败: " + rs.message);
+    // 【t52 修显存泄漏】每次 rebuild 都无条件预取 = 每次多一张 64 MiB 设备页，
+    // 而 trim() 全仓无人调用、页永不回收。桶里已有页就不再预取。
+    if (alloc->page_count(res::MemoryKind::Uniform) == 0) {
+      const dev::Status rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1);
+      if (!rs.ok()) return fail("rebuild: 预取 Uniform 页失败: " + rs.message);
+    }
     res::BufferDesc ubd;
     ubd.size = sizeof(float) * 32;  // view_proj(64) + normal_matrix(64)
     ubd.usage = res::BufferUsage::Uniform;

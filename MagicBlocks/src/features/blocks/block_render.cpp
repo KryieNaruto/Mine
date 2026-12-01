@@ -123,8 +123,12 @@ dev::Status upload_frame_ubo(const void* data, std::size_t bytes, dev::IRenderDe
     return dev::Status::Invalid("UBO: 设备没有内存分配器");
   }
   // Uniform 是独立的桶 —— 给 Vertex 预取过页并不能让 Uniform 有位置。
-  if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) {
-    return rs;
+  // 【t52 修显存泄漏】无条件预取 = 每次调用新建一张 64 MiB 设备页，且 trim()
+  // 全仓无人调用、页永不回收。桶里已有页就不再预取（一页装得下几十万个 UBO）。
+  if (alloc->page_count(res::MemoryKind::Uniform) == 0) {
+    if (auto rs = alloc->reserve_pages(res::MemoryKind::Uniform, 1); !rs.ok()) {
+      return rs;
+    }
   }
   // 块大小取"不小于 C++ 结构体"的 16 字节倍数，并以反射为下限（见上面的契约）。
   // 这里直接按调用方给的字节数开，调用方保证它 >= 反射块大小。
@@ -134,14 +138,19 @@ dev::Status upload_frame_ubo(const void* data, std::size_t bytes, dev::IRenderDe
     return dev::Status::Invalid("UBO: 常量字节数超过缓冲大小");
   }
   std::memcpy(buf.data(), data, bytes);
-  res::BufferDesc bd;
-  bd.size = size;
-  bd.usage = res::BufferUsage::Uniform;
-  auto b = device.create_buffer(bd);
-  if (!b.ok()) return b.status();
-  if (auto us = b.value()->upload(buf.data(), size); !us.ok()) return us;
-  b.value()->flush_pending();
-  *owner = std::move(b.value());
+  // 【t52 修泄漏】原先每次都 create_buffer 一个新对象：对象一换，内部的持久
+  // staging 缓冲也跟着重建，每帧仍新分配一张 staging 图像页（回归用例实测
+  // 8 帧 +8 次分配）。改成复用调用方持有的那块，尺寸够就只重写内容。
+  if (*owner == nullptr || (*owner)->size() < size) {
+    res::BufferDesc bd;
+    bd.size = size;
+    bd.usage = res::BufferUsage::Uniform;
+    auto b = device.create_buffer(bd);
+    if (!b.ok()) return b.status();
+    *owner = std::move(b.value());
+  }
+  if (auto us = (*owner)->upload(buf.data(), size); !us.ok()) return us;
+  (*owner)->flush_pending();
   return dev::Status::Ok_();
 }
 
