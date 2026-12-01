@@ -3,5 +3,11 @@
 > 唯一写入方式：`python3 tools/tasks.py <add|claim|set|board>`
 > 详情：`docs/tasks/<ID>.md`
 
-统计：todo 0 / doing 0 / review 0 / done 0
-分类：
+## MB
+
+| ID | 任务 | 状态 | 基线 | 负责人 | 提交 |
+|---|---|---|---|---|---|
+| MB1 | 引擎渲染节拍支持帧率上限（60–240，默认 120） | todo | main |  | — |
+
+统计：todo 1 / doing 0 / review 0 / done 0
+分类：MB todo 1
