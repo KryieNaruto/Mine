@@ -147,6 +147,30 @@
       "path": "cubeMap/tiber_2_1k_top.png",
       "bytes": 345486,
       "sha256": "d8f78a795789a98165c8205ad8fbf238f4a804aa1d290342a805ceff762e1eaf"
+    },
+    {
+      "path": "hdr/ladybrand_heritage_house_1k.hdr",
+      "bytes": 1692151,
+      "sha256": "418cf753657d590a6f8eb91c5ee0118e22af10e8c6cbc2ad29a6f198c0b8000e",
+      "source": "E:\\workspace\\myspace\\Mine\\PbrViewer\\app\\src\\main\\assets\\skybox\\ladybrand_heritage_house_1k.hdr"
+    },
+    {
+      "path": "hdr/qwantani_dusk_2_puresky_1k.hdr",
+      "bytes": 1250106,
+      "sha256": "076dcfc5f0f236c5e1e54a3612a7d205469a4fb17f7e147ca25a96f4893a2651",
+      "source": "E:\\workspace\\myspace\\Mine\\PbrViewer\\app\\src\\main\\assets\\skybox\\qwantani_dusk_2_puresky_1k.hdr"
+    },
+    {
+      "path": "hdr/river_alcove_1k.hdr",
+      "bytes": 1871709,
+      "sha256": "9b60c8f2694a57aeeab55329909999c1678bd290c42ab72e0960b7f88a4de886",
+      "source": "E:\\workspace\\myspace\\Mine\\PbrViewer\\app\\src\\main\\assets\\skybox\\river_alcove_1k.hdr"
+    },
+    {
+      "path": "hdr/tiber_2_1k.hdr",
+      "bytes": 1840704,
+      "sha256": "7290be0ca1d668fd966e5277b10386f6618df9ee1660690c2a73ab701620ff64",
+      "source": "E:\\workspace\\myspace\\Mine\\PbrViewer\\app\\src\\main\\assets\\skybox\\tiber_2_1k.hdr"
     }
   ]
 }

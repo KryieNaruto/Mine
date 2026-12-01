@@ -377,6 +377,8 @@ add_library(magicblocks STATIC
   # 命名槽位表(DescriptorSlot):additive 扩 X1 的单 binding 纹理数组模型,
   # 让 PBR/IBL 能把"天空盒 cube / 辐照度 cube / 预滤波 cube / BRDF LUT"分槽。
   include/magicblocks/resources/descriptor.h
+  # L3:Radiance HDR(.hdr / RGBE)解码 —— 天空盒/PBR 的环境贴图来源
+  include/magicblocks/resources/hdr_image.h
   # --- L2 场景层(spec §4 L2 S1-S9):公开头 ---
   include/magicblocks/scene/types.h
   include/magicblocks/scene/scene.h
@@ -457,6 +459,8 @@ add_library(magicblocks STATIC
   src/scene/recorder.cpp
   # L1 描述符槽位表的纯逻辑部分(校验/查找;与后端无关,故放在 resources 层)
   src/resources/descriptor.cpp
+  # L3 Radiance HDR 解码(纯 CPU,零 Vk*;与资源层同处 L3)
+  src/resources/hdr_image.cpp
   # L1 shader 反射契约: 构建期烘焙的顶点输入/描述符/push constant 表 + 校验器。
   # 表本体在 src/resources/shader_reflection_table.h(与 .cpp 同目录的私有头)。
   # 这一层是"顶点布局的机器可对账来源",取代各处手写 VertexLayout。
@@ -847,6 +851,8 @@ add_executable(magicblocks_test
   tests/magicblocks_l3_model_catalog_test.cpp
   # 2026-11-12：L3 基于图像的照明（IBL）CPU 预计算 —— 辐照度/预滤波/BRDF LUT
   tests/magicblocks_l3_ibl_test.cpp
+  # 2026-12-01：L3 Radiance HDR(RGBE)解码 —— 平坦/新式 RLE/旧式 RLE + 非法输入拒绝
+  tests/magicblocks_l3_hdr_test.cpp
   # 2026-11-12：L3 材质预设集合 —— 命名 PBR 预设/校验/序列化/与材质表联动
   tests/magicblocks_l3_material_presets_test.cpp
   tests/magicblocks_l4_sketch_canvas_test.cpp
