@@ -1,0 +1,15 @@
+---
+id: MB2
+title: 帧率上限设置界面与跨启动记忆
+version: main
+status: todo
+owner: ""
+updated: 2026-12-01T19:57:11+08:00
+link: MagicBlocks/android/app/src/main/java/com/magicblocks/pad/MainActivity.kt FunctionPanel/restoreRenderScale
+---
+
+## 验收
+右栏功能面板提供 60–240 的帧率上限控件，默认 120；调整后下一帧生效并写入 SharedPreferences，重启后恢复
+
+## 记录
+- 2026-12-01T19:57:11+08:00 -: created

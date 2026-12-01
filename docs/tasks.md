@@ -8,6 +8,7 @@
 | ID | 任务 | 状态 | 基线 | 负责人 | 提交 |
 |---|---|---|---|---|---|
 | MB1 | 引擎渲染节拍支持帧率上限（60–240，默认 120） | todo | main |  | — |
+| MB2 | 帧率上限设置界面与跨启动记忆 | todo | main |  | — |
 
-统计：todo 1 / doing 0 / review 0 / done 0
-分类：MB todo 1
+统计：todo 2 / doing 0 / review 0 / done 0
+分类：MB todo 2
