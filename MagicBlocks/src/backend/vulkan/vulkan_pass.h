@@ -54,12 +54,24 @@ struct PassShape {
   // 而 `--grid-overlay off` 时背景正常 #0f121a —— 因为少了一个 pass 就没人擦。
   bool clear_color = true;
   bool clear_depth = true;
+  // 附件内容在本 pass 结束后是否还需要保留。
+  //
+  // 只在**整帧最后一个** pass 上置 true：MS 颜色附件的内容由 resolve 附件带出去，
+  // 深度附件下一帧 begin 时会 CLEAR，所以最后一遍落盘纯属浪费。
+  // 真机实测（Mali-G57 MC2，2160×1440，4x MSAA）：MS 颜色 4x 约 50MB/帧、
+  // 深度 4x 约 25MB/帧 全写回 DRAM，是把 1x 的 ~2ms 推到 ~21ms 的主因。
+  //
+  // ⚠️ 中间 pass 绝不能置 true：同一帧后面的 pass 要 LOAD 前面的结果
+  // （F-VX 的表面 pass → 内面 pass → 网格指示 pass），丢了就是前一遍被擦成清屏色。
+  bool discard_color = false;   // 仅当 samples > 1 时才有意义（1x 时颜色就是上屏图）
+  bool discard_depth = false;
 
   bool operator==(const PassShape& o) const {
     return color_format == o.color_format && has_depth == o.has_depth &&
            depth_format == o.depth_format && samples == o.samples &&
            from_swapchain == o.from_swapchain && clear_color == o.clear_color &&
-           clear_depth == o.clear_depth;
+           clear_depth == o.clear_depth && discard_color == o.discard_color &&
+           discard_depth == o.discard_depth;
   }
   bool operator!=(const PassShape& o) const { return !(*this == o); }
 };

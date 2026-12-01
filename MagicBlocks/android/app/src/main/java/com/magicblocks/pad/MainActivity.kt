@@ -1055,27 +1055,28 @@ private fun OverlayUi(
  */
 @Composable
 private fun PerfIndicator(perf: EngineSurfaceView.PerfSnapshot) {
-    val fps = perf.fps
+    val engineFps = perf.engineFps
     val color = when {
-        fps <= 0f -> Color(0xFF666C7A)
-        fps >= 50f -> Color(0xFF7FE0A0)
-        fps >= 30f -> Color(0xFFE8C15A)
+        engineFps <= 0f -> Color(0xFF666C7A)
+        engineFps >= 50f -> Color(0xFF7FE0A0)
+        engineFps >= 30f -> Color(0xFFE8C15A)
         else -> Color(0xFFE8665A)
     }
     Row(verticalAlignment = Alignment.Bottom) {
         Text(
-            text = if (fps <= 0f) "--" else "%.0f".format(fps),
+            text = if (engineFps <= 0f) "--" else "%.0f".format(engineFps),
             color = color,
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold
         )
         Spacer(Modifier.size(3.dp))
         Column {
-            Text("fps", color = color, fontSize = 11.sp)
+            Text("fps·引擎", color = color, fontSize = 11.sp)
             // 平均/峰值耗时：平均告诉你稳态，峰值告诉你有没有偶发卡顿。
-            if (fps > 0f) {
+            if (engineFps > 0f) {
                 Text(
-                    text = "%.1f ms  峰值 %.0f ms".format(perf.frameMsAvg, perf.frameMsMax),
+                    text = "%.1f ms  等上屏 %.1f ms  峰值 %.0f ms".format(
+                        perf.engineMs, perf.waitMs, perf.frameMsMax),
                     color = kTextDim,
                     fontSize = 9.sp
                 )

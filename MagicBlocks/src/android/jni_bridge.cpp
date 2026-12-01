@@ -117,6 +117,33 @@ Java_com_magicblocks_pad_MbRenderer_nativeSurfaceDestroyed(JNIEnv*, jclass, jlon
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeReconfigureSurface(JNIEnv* env, jclass, jlong handle,
+                                                             jint width, jint height) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  std::string err;
+  if (!r->reconfigure_surface(static_cast<int>(width), static_cast<int>(height), &err)) {
+    log_native(env, "reconfigure_surface 失败: " + err);
+    return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeFrameTiming(JNIEnv* env, jclass, jlong handle) {
+  // 3 个量：0=acquire 等待（上屏侧背压）、1=录制+提交、2=整帧。
+  jlong out[3] = {0, 0, 0};
+  if (auto* r = unpack(handle)) {
+    out[0] = static_cast<jlong>(r->last_frame_acquire_us());
+    out[1] = static_cast<jlong>(r->last_frame_cpu_us());
+    out[2] = static_cast<jlong>(r->last_frame_total_us());
+  }
+  jlongArray arr = env->NewLongArray(3);
+  if (arr != nullptr) env->SetLongArrayRegion(arr, 0, 3, out);
+  return arr;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_magicblocks_pad_MbRenderer_nativeRenderFrame(JNIEnv* env, jclass, jlong handle, jfloat qx,
                                                       jfloat qy, jfloat qz, jfloat qw, jfloat scale,
                                                       jfloat pan_x, jfloat pan_y) {

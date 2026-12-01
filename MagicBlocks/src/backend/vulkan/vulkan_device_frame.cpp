@@ -255,6 +255,18 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
   // 可能正在被 GPU 读 —— 记账必须与实际下发严格对应(与 pages/buffers 同口径)。
   std::vector<std::uint32_t> desc_slots_bound;
 
+  // 整帧最后一个 BeginPass 的下标：只有它可以把附件 storeOp 设为 DONT_CARE。
+  // 同一帧内的多 pass（表面 → 内面 → 网格指示）必须让前面的 pass 落盘，
+  // 后面的 pass 才能 LOAD。设备帧提交要求整帧同一个 target（见 BeginPass 分支注释），
+  // 所以这里按"最后一个 BeginPass"判定即可。
+  std::size_t last_begin_pass = cmds.size();
+  for (std::size_t j = cmds.size(); j > 0; --j) {
+    if (cmds[j - 1].op == CommandOp::BeginPass) {
+      last_begin_pass = j - 1;
+      break;
+    }
+  }
+
   for (std::size_t k = 0; k < cmds.size(); ++k) {
     const RecordedCommand& c = cmds[k];
     const std::uint32_t idx = static_cast<std::uint32_t>(k);
@@ -302,6 +314,11 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
         // （表面 → 内面 → 网格指示），只有第一个 clear，后两个必须 LOAD。
         // 不接这两个标志的话，第三个 pass 会把前两个 pass 画的积木整帧擦成清屏色。
         shape.clear_color = c.f[5] > 0.5f;
+        // 只有最后一个 pass 丢弃附件内容。颜色只在 MSAA 时才丢：1x 时颜色附件
+        // 就是上屏图/离屏结果本身，丢了就没画面了。
+        const bool is_last_pass = (k == last_begin_pass);
+        shape.discard_color = is_last_pass && shape.samples > 1;
+        shape.discard_depth = is_last_pass;
         current_pass_has_depth = shape.has_depth;
         pass_shape = shape;
         pass_shape_valid = true;
@@ -351,7 +368,14 @@ Status submit_device_frame(const VulkanContext& ctx, const VulkanCommandList& li
                             // 会把前两个 pass 的积木整帧擦成清屏色。
                             // 见 resources/pipeline.h 的 AttachmentShape::clear_color 注释。
                             ps.clear_color == shape.clear_color &&
-                            ps.clear_depth == shape.clear_depth;
+                            ps.clear_depth == shape.clear_depth &&
+                            // discard 同理，但这里**不能**写 ps.discard_color：
+                            // 那是 resources::AttachmentShape，它没有 discard 字段，
+                            // 管线内建 pass 恒按 STORE 创建。复用它的后果不是不兼容，
+                            // 而是丢弃被静默忽略 —— 丢弃行为由**被 begin 的那张 pass**
+                            // 决定，不是由管线决定。所以请求 DONT_CARE 时必须走共享缓存
+                            // 单独建一张 shape 一致的 pass。
+                            !shape.discard_color && !shape.discard_depth;
         }
         if (pass_compatible) {
           pr.rp = pass_pipeline->vk_render_pass();

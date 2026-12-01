@@ -1438,6 +1438,67 @@ bool SceneRenderer::attach_surface(void* window, int width, int height, std::str
   return true;
 }
 
+bool SceneRenderer::reconfigure_surface(int width, int height, std::string* err) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto fail = [&](const std::string& m) {
+    if (err) *err = m;
+    last_error_ = m;
+    return false;
+  };
+
+  if (!device_) return fail("reconfigure_surface: 设备未初始化");
+  if (!swapchain_ || !native_window_) {
+    return fail("reconfigure_surface: 当前没有已挂载的 surface");
+  }
+  if (width <= 0 || height <= 0) return fail("reconfigure_surface: 尺寸非法");
+
+  auto* vsc = dynamic_cast<backend::VulkanSwapchain*>(swapchain_.get());
+  if (!vsc) return fail("reconfigure_surface: 交换链不是 VulkanSwapchain");
+
+  surface_width_ = width;
+  surface_height_ = height;
+
+  const int sc_w = std::max(1, static_cast<int>(std::lround(width * render_scale_)));
+  const int sc_h = std::max(1, static_cast<int>(std::lround(height * render_scale_)));
+
+  vsc->set_requested_msaa(msaa_samples_);
+  vsc->set_requested_depth(true);
+
+  const dev::Extent2D sc_extent{static_cast<dev::u32>(sc_w), static_cast<dev::u32>(sc_h)};
+  // 尺寸不变时只重建 MS/深度附件（交换链与 surface 完全不动）——
+  // 真机在同一 Surface 上重建交换链必崩。尺寸变了才走 rebuild。
+  const dev::Extent2D cur = swapchain_->extent();
+  dev::Status s = (cur.width == sc_extent.width && cur.height == sc_extent.height)
+                      ? vsc->reconfigure_attachments(msaa_samples_, true)
+                      : swapchain_->rebuild(sc_extent);
+  if (!s.ok()) return fail("reconfigure_surface: 重建交换链失败: " + s.message);
+
+  // 实际生效的采样数/深度开关：设备不支持时后端会退回（并已打日志）。
+  // 建管线必须用**这个**值，否则管线与 pass 不兼容，vkCmdDraw 被静默丢弃。
+  effective_msaa_samples_ = vsc->msaa_samples();
+  swapchain_has_depth_ = vsc->has_depth();
+
+  width_ = sc_w;
+  height_ = sc_h;
+  frame_count_ = 0;
+
+  // 记录屏幕旋转：把 VkSurfaceTransformFlagBitsKHR 转成角度（与 attach_surface 同口径）。
+  pre_transform_ = 0;
+  rotation_deg_ = 0;
+  {
+    const std::uint32_t pt = vsc->pre_transform();
+    pre_transform_ = pt;
+    if (pt & VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) rotation_deg_ = 90;
+    else if (pt & VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) rotation_deg_ = 180;
+    else if (pt & VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) rotation_deg_ = 270;
+  }
+
+  if (!rebuild_pipeline_for_swapchain(err)) return false;
+
+  last_error_.clear();
+  return true;
+}
+
 bool SceneRenderer::rebuild_pipeline_for_swapchain(std::string* err) {
   auto fail = [&](const std::string& m) {
     if (err) *err = m;
@@ -2034,6 +2095,7 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
 bool SceneRenderer::render_frame(float qx, float qy, float qz, float qw, float scale,
                                  float pan_x, float pan_y, std::string* err) {
   std::lock_guard<std::mutex> lk(mutex_);
+  const auto t_frame0 = std::chrono::steady_clock::now();
   auto fail = [&](const std::string& m) {
     if (err) *err = m;
     last_error_ = m;
@@ -2055,6 +2117,10 @@ bool SceneRenderer::render_frame(float qx, float qy, float qz, float qw, float s
     return fail("acquire 失败: " + ar.message);
   }
 
+  // acquire 的等待是上屏侧（60Hz 面板 / 缓冲回收）的背压，不是引擎开销：
+  // 单独记，避免它把 MSAA 各档的引擎耗时压成同一个数字。
+  const auto t_acquired = std::chrono::steady_clock::now();
+
   // 2) 录进这张 image 并提交
   if (!record_into(ar.target, qx, qy, qz, qw, scale, pan_x, pan_y, err)) {
     // 【录制失败也必须把图还回去】
@@ -2072,7 +2138,15 @@ bool SceneRenderer::render_frame(float qx, float qy, float qz, float qw, float s
   }
 
   // 3) 呈现到 Surface（无回读）
+  const auto t_submit = std::chrono::steady_clock::now();
   const auto ps = swapchain_->present_current();
+  last_frame_acquire_us_ = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(t_acquired - t_frame0).count());
+  last_frame_cpu_us_ = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(t_submit - t_acquired).count());
+  last_frame_total_us_ = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t_frame0).count());
   if (ps == dev::ISwapchain::ImageStatus::OutOfDate) {
     auto rb = swapchain_->rebuild(swapchain_->extent());
     if (!rb.ok()) return fail("present 后重建失败: " + rb.message);

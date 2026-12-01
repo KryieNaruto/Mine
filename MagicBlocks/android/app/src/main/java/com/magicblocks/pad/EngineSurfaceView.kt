@@ -108,6 +108,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     /** 最近一个统计窗口内的帧渲染耗时累加(ns)，用于算平均。 */
     private var frameCostAccNs = 0L
     private var frameCostMaxNs = 0L
+    /** 本窗口"引擎自身"耗时（录制 + 提交，不含 acquire 等待与 present）。 */
+    private var engineCostAccNs = 0L
+    /** 本窗口 acquire 等待累加(ns)：上屏侧背压，不是引擎开销。 */
+    private var waitCostAccNs = 0L
     private var windowStartNs = 0L
     /** 窗口起点的本进程累计 CPU tick（-1 = 该平台读不到）。 */
     private var windowCpuTicks = -1L
@@ -138,6 +142,12 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
          * —— 它和执行时间一起说明瓶颈在 GPU 还是 CPU。
          */
         val gpuMs: Float = -1f,
+        /** 引擎自身帧率（不含 present 等待）；0 = 还没采到。 */
+        val engineFps: Float = 0f,
+        /** 引擎自身每帧耗时(ms)，不含 present 等待。 */
+        val engineMs: Float = 0f,
+        /** 每帧 acquire 等待(ms)：上屏/GPU 背压，不计入引擎耗时。 */
+        val waitMs: Float = 0f,
     )
 
     private var perf = PerfSnapshot(0f, 0f, 0f, 0f, 1)
@@ -400,6 +410,43 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             Log.e(MbRenderer.TAG,
                   "rebuildSurface($why)：渲染线程未退出，本次不拆也不建（避免双交换链/UAF）")
             return
+        }
+
+        // 【2026-11-30 真机实测】同一块 Surface 上的参数变化绝不能 detach→attach：
+        // 在该 Surface 上重建 VkSwapchainKHR 后，新链第一帧 present 必崩在
+        // vkQueuePresentKHR → BufferQueueProducer::queueBuffer → Fence::waitForever。
+        // 已逐条排除：保留/销毁 surface、oldSwapchain 交接、旧链不销毁、延迟 500ms、
+        // 沿用 image 数量 —— 全部照崩；而"新 Surface + 新建交换链"连续两轮正常。
+        // 所以这里只允许"不碰交换链"的两条路：MSAA 变化→只重建附件；
+        // 尺寸变化→保留旧链由合成器缩放（见下面的分支）。
+        if (surfaceLeftAttached && attachedEpoch == surfaceEpoch) {
+            if (w != attachedWidth || h != attachedHeight) {
+                // 【2026-11-30 真机实测】同一 Surface 上重建交换链必崩（新链第一帧
+                // present 在 Fence::waitForever）。尺寸变化只更新触摸/宽高比使用
+                // 的表面尺寸，交换链保持原样，由合成器缩放；下一次真正的 Surface
+                // 重建（切前后台/转屏）会按新尺寸建链。
+                surfaceWidth = w
+                surfaceHeight = h
+                Log.w(MbRenderer.TAG,
+                      "rebuildSurface($why)：同一 Surface 改尺寸 ${attachedWidth}x${attachedHeight} → ${w}x$h，" +
+                          "本机不能原地重建交换链，保留旧链由合成器缩放")
+                return
+            }
+            session.setMsaa(msaaSamples)
+            session.setRenderScale(renderScale)
+            if (session.reconfigureSurface(w, h)) {
+                attachedWidth = w
+                attachedHeight = h
+                attachedMsaa = msaaSamples
+                attachedScale = renderScale
+                msaaEffective = session.msaaSamples()
+                Log.i(MbRenderer.TAG,
+                      "reconfigureSurface($why)：${w}x$h msaa=${msaaEffective}x（只重建 MS/深度附件）")
+                startRenderLoop()
+                post { onEngineAttached?.invoke() }
+                return
+            }
+            Log.e(MbRenderer.TAG, "reconfigureSurface($why) 失败，退回完整重建")
         }
         session.detachSurface()
         surfaceLeftAttached = false
@@ -667,12 +714,19 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         val p = pendingPose
         val ok = session.render(p[0], p[1], p[2], p[3], p[4], p[5], p[6])
         val costNs = System.nanoTime() - t0
+        val timing = session.lastFrameTiming()
+        // nativeFrameTiming 回传 3 个量：[0]=acquire 等待、[1]=录制+提交、[2]=整帧。
+        // 引擎耗时取 [1]，[0] 是上屏侧背压，单独累计以免把 MSAA 各档压成同一个数。
+        val waitNs = if (timing.size >= 3 && timing[0] > 0) timing[0] * 1000L else 0L
+        val engineNs = if (timing.size >= 3 && timing[1] > 0) timing[1] * 1000L else 0L
 
         val now = System.currentTimeMillis()
         if (ok) {
             ++frameCount
             ++frameTotal
             frameCostAccNs += costNs
+            engineCostAccNs += engineNs
+            waitCostAccNs += waitNs
             if (costNs > frameCostMaxNs) frameCostMaxNs = costNs
         } else {
             ++renderFailCount
@@ -714,6 +768,9 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             } else {
                 0f
             }
+            val engineMs = if (frameCount > 0) (engineCostAccNs.toDouble() / frameCount / 1e6).toFloat() else 0f
+            val waitMs = if (frameCount > 0) (waitCostAccNs.toDouble() / frameCount / 1e6).toFloat() else 0f
+            val engineFps = if (engineMs > 0f) 1000f / engineMs else 0f
             perf = PerfSnapshot(
                 fps = fps,
                 frameMsAvg = if (frameCount > 0) (frameCostAccNs.toDouble() / frameCount / 1e6).toFloat() else 0f,
@@ -723,6 +780,9 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                 cpuPct = cpuPct,
                 gpuPct = gpuPct,
                 gpuMs = gpuMs,
+                engineFps = engineFps,
+                engineMs = engineMs,
+                waitMs = waitMs,
             )
             // ── t21 帧率权威判据（每秒一条）──
             //
@@ -740,7 +800,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             Log.i(
                 "MB_PERF",
                 "window_ms=${windowNs / 1_000_000} frames=$frameCount fails=$renderFailCount " +
-                    "fps=${"%.2f".format(fps)} ms_avg=${"%.2f".format(perf.frameMsAvg)} " +
+                    "fps=${"%.2f".format(fps)} " +
+                    "engine_fps=${"%.1f".format(engineFps)} eng_ms=${"%.2f".format(engineMs)} " +
+                    "wait_ms=${"%.2f".format(waitMs)} " +
+                    "ms_avg=${"%.2f".format(perf.frameMsAvg)} " +
                     "ms_max=${"%.1f".format(perf.frameMsMax)} msaa=${perf.msaa} " +
                     "cpu=${if (cpuPct >= 0) "%.0f".format(cpuPct) else "n/a"}%" +
                     (if (gpuPct >= 0) " gpu=$gpuPct%" else " gpu=n/a") +
@@ -751,6 +814,8 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             renderFailCount = 0
             frameCostAccNs = 0L
             frameCostMaxNs = 0L
+            engineCostAccNs = 0L
+            waitCostAccNs = 0L
             windowStartNs = nowNs
         }
 

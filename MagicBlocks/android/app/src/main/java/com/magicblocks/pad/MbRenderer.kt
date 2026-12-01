@@ -65,6 +65,13 @@ object MbRenderer {
     external fun nativeCreate(): Long
     external fun nativeSurfaceCreated(handle: Long, window: Long, width: Int, height: Int): Boolean
     external fun nativeSurfaceDestroyed(handle: Long)
+
+    /** 同一块 Surface 上只重建交换链（保留 VkSurfaceKHR），MSAA/缩放/尺寸变化走这里。 */
+    external fun nativeReconfigureSurface(handle: Long, width: Int, height: Int): Boolean
+
+    /** 上一帧拆分耗时 [cpu_us, total_us]；cpu_us 不含 present 等待。 */
+    external fun nativeFrameTiming(handle: Long): LongArray
+
     external fun nativeRenderFrame(
         handle: Long,
         qx: Float,
@@ -287,6 +294,19 @@ class EngineSession {
         Log.i(MbRenderer.TAG, "attachSurface ${width}x$height -> $ok")
         return ok
     }
+
+    /**
+     * 保留当前 Surface，只按新参数重建交换链。
+     * 失败返回 false，调用方应退回完整 detach→attach 或保持现状。
+     */
+    fun reconfigureSurface(width: Int, height: Int): Boolean {
+        if (handle == 0L || !nativeTouched) return false
+        return MbRenderer.nativeReconfigureSurface(handle, width, height)
+    }
+
+    /** 上一帧拆分耗时 [cpu_us, total_us]；cpu_us 不含 present 等待。 */
+    fun lastFrameTiming(): LongArray =
+        if (handle == 0L) longArrayOf(0, 0) else MbRenderer.nativeFrameTiming(handle)
 
     fun detachSurface() {
         if (handle == 0L || !nativeTouched) return

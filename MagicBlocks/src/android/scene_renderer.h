@@ -275,6 +275,16 @@ class SceneRenderer {
   bool attach_surface(void* window, int width, int height, std::string* err);
   void detach_surface();
 
+  // 同一块 surface 上只重建交换链（保留 VkSurfaceKHR / ANativeWindow）。
+  // MSAA / 上屏缩放 / 同 surface 尺寸变化都走这里，禁止 detach→attach。
+  bool reconfigure_surface(int width, int height, std::string* err);
+
+  // 最近一帧的拆分耗时（微秒）：acquire_us = acquire 等待（上屏侧背压），
+  // cpu_us = 录制 + 提交（不含 acquire 等待、不含 present），total_us = 整帧。
+  std::uint64_t last_frame_acquire_us() const { return last_frame_acquire_us_; }
+  std::uint64_t last_frame_cpu_us() const { return last_frame_cpu_us_; }
+  std::uint64_t last_frame_total_us() const { return last_frame_total_us_; }
+
   // 渲染一帧并直接呈现到 Surface。全程无 CPU 回读。
   //
   // 相机约定（见 record_into 里的说明）：
@@ -608,6 +618,13 @@ class SceneRenderer {
   // 单独成为成员只为让 attach_surface 里的作用域守卫能碰到私有状态。
   void did_attach_();
   bool rebuild_pipeline_for_swapchain(std::string* err);
+  // 最近一帧的拆分耗时（微秒）：
+  //   acquire_us_ = acquire 等待（上屏侧的背压，不是引擎开销）；
+  //   cpu_us_     = 录制 + 提交（不含 acquire 等待、不含 present）；
+  //   total_us_   = 整帧（acquire + 录制 + 提交 + present）。
+  std::uint64_t last_frame_acquire_us_ = 0;
+  std::uint64_t last_frame_cpu_us_ = 0;
+  std::uint64_t last_frame_total_us_ = 0;
   bool record_into(dev::IRenderTarget* target, float qx, float qy, float qz, float qw,
                    float scale, float pan_x, float pan_y, std::string* err);
 

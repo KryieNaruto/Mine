@@ -38,7 +38,10 @@ VkRenderPass create_pass(VkDevice device, const PassShape& shape, std::string* e
   att[0].format = shape.color_format;
   att[0].samples = static_cast<VkSampleCountFlagBits>(shape.samples);
   att[0].loadOp = load_op(shape.clear_color);
-  att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  // 最后一遍的 MS 颜色内容由 resolve 附件带出去，本附件无需落盘。
+  // 中间 pass 必须 STORE，后面的 pass 才能 LOAD（见 PassShape::discard_color 注释）。
+  att[0].storeOp = shape.discard_color ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+                                       : VK_ATTACHMENT_STORE_OP_STORE;
   att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
   att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
   if (shape.from_swapchain) {
@@ -59,7 +62,9 @@ VkRenderPass create_pass(VkDevice device, const PassShape& shape, std::string* e
     att[1].format = shape.depth_format;
     att[1].samples = static_cast<VkSampleCountFlagBits>(shape.samples);
     att[1].loadOp = load_op(shape.clear_depth);
-    att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    // 深度同理：最后一遍之后没有 pass 再读它，下一帧 begin 时会 CLEAR。
+    att[1].storeOp = shape.discard_depth ? VK_ATTACHMENT_STORE_OP_DONT_CARE
+                                         : VK_ATTACHMENT_STORE_OP_STORE;
     att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     // loadOp 与 initialLayout 必须成对自洽(VUID-VkAttachmentDescription-format-06699):
