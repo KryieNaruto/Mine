@@ -48,3 +48,6 @@ MagicBlocks/diffout.txt
 
 # 本次同步/抓帧审计的临时日志(只作证据, 不入库)
 .captain_logs/
+
+# Task workspaces (git worktrees inside repo)
+workspaces/
