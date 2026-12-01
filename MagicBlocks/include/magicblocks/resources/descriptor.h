@@ -183,9 +183,14 @@ struct DescriptorSlot {
 //   - stage_mask 不得为 0(没有任何阶段能看到的绑定是死代码)。
 bool validate_descriptor_slots(const std::vector<DescriptorSlot>& slots, std::string* why);
 
-// 上限:一个 descriptor set 里最多几项。4 够用(PBR 天空 + IBL),再大就该
-// 考虑"分多个 pass / 预烘焙成一张图",而不是把 set 撑大。
-inline constexpr u32 kMaxDescriptorSlotsPerSet = 8;
+// 上限:一个 descriptor set 里最多几项。
+//
+// 2026-12-01 从 8 抬到 9:PBR 的九条槽位是 0(VS 常量块)/1..5(预滤波五级)
+// /6(BRDF LUT)/7(FS 常量块)/8(辐照度)。辐照度**不能**留在 binding 0 ——
+// 那会和 VS 常量块同号异构,要求 VK_EXT_mutable_descriptor_type,而目标真机
+// Mali-G57 MC2 不支持该扩展(设备 vkjson 实测)。再大就该考虑"分多个 pass /
+// 预烘焙成一张图",而不是把 set 撑大。
+inline constexpr u32 kMaxDescriptorSlotsPerSet = 9;
 
 // 表里是否声明了该 (set, binding)（给命令列表做录制期校验）。
 //

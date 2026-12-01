@@ -40,6 +40,7 @@
 #include "magicblocks/primitives/shader_library.h"
 // 内置立方体包成 ILoadedModel 需要它（set_scene_items 只认 ILoadedModel*）。
 #include "magicblocks/primitives/model_catalog.h"
+#include "magicblocks/primitives/mesh_factory.h"
 
 namespace magicblocks::android {
 
@@ -1114,19 +1115,17 @@ res::PipelineDesc pbr_pipeline_desc(res::u32 samples, bool with_depth, bool tran
   // 期望表按 **shader 声明**写，一条一个 binding —— 不按「渲染器要绑几次」展开。
   // 后者是执行细节（每级粗糙度绑一次），前者才是契约。
   //
-  // t34 B 之后 binding 0 上住着**两个**描述符：VS 的 pbrSceneVSpc
-  // （UNIFORM_BUFFER）与 FS 的 uIrradiance（COMBINED_IMAGE_SAMPLER）。
-  // reflect 折成 layout 视图时按 kind 优先 UniformBuffer，所以这条期望也按
-  // UniformBuffer 写 —— 它是后端做 range 下限校验用的那条。
+  // 2026-12-01：0..8 每条 binding 只有一种类型（见 scene_renderer.h 的
+  // kPbrBindingIrradiance）：辐照度从 binding 0 挪到 8，因为目标真机
+  // Mali-G57 不支持 VK_EXT_mutable_descriptor_type，"同号两类型"建不出管线。
   std::vector<Expect> want;
-  // binding 0 是**一条** layout 槽位（虽然它同时被 VS 的 UBO 与 FS 的 irradiance
-  // 立方体占着，layout 里只能有一份）—— 期望表也只写一条，不按阶段展开。
-  static_assert(kPbrVsUboBinding == kPbrBindingIrradiance,
-                "pbr 的 VS UBO 与 FS irradiance 必须共用 binding 0（mutable descriptor 的前提）");
   want.push_back({kPbrVsUboBinding, res::DescriptorKind::UniformBuffer, 1});
-  want.push_back({kPbrBindingPrefilteredBase, res::DescriptorKind::Cube, kPbrPrefilterLevels});
+  for (res::u32 i = 0; i < kPbrPrefilterLevels; ++i) {
+    want.push_back({kPbrBindingPrefilteredBase + i, res::DescriptorKind::Cube, 1});
+  }
   want.push_back({kPbrBindingBrdfLut, res::DescriptorKind::Texture2D, 1});
   want.push_back({kPbrFsUboBinding, res::DescriptorKind::UniformBuffer, 1});
+  want.push_back({kPbrBindingIrradiance, res::DescriptorKind::Cube, 1});
   if (want.size() != desc.descriptorSlots.size()) {
     std::fprintf(stderr,
                  "[MB][pbr_pipeline_desc] 描述符槽位数量对不上：反射 %zu 个，绑定侧约定 %zu 个\n",
@@ -1250,6 +1249,8 @@ bool SceneRenderer::init(std::string* err) {
   if (!create_brdf_lut_once(err)) return false;
   if (!create_neutral_ibl(err)) return false;
 
+  if (!init_material_and_scene(err)) return false;
+
   return true;
 }
 
@@ -1326,6 +1327,94 @@ bool SceneRenderer::create_resources(std::string* err) {
   }
 
   return true;
+}
+
+bool SceneRenderer::init_material_and_scene(std::string* err) {
+  auto fail = [&](const std::string& m) {
+    if (err != nullptr) *err = m;
+    last_error_ = m;
+    return false;
+  };
+  if (!device_) return fail("init_material_and_scene: 设备未初始化");
+
+  // 1) 材质表：set_material_* 与 set_scene_items 的唯一来源。
+  material_table_owner_ = prim::create_material_table();
+  if (material_table_owner_ == nullptr) {
+    return fail("init_material_and_scene: 创建材质表失败");
+  }
+  material_table_ = material_table_owner_.get();
+  const prim::MaterialDesc default_material = prim::default_material_desc();
+  auto slot = material_table_->intern(default_material);
+  if (!slot.ok()) {
+    return fail("init_material_and_scene: 注册默认材质失败: " + slot.message());
+  }
+  preview_material_slot_ = slot.value();
+  material_cache_ = default_material;
+
+  // 2) 内置立方体的 PBR 版本（48B primitives::Vertex，与 model/pbr 管线同一契约）。
+  auto factory = prim::create_mesh_factory();
+  if (factory == nullptr) return fail("init_material_and_scene: 创建网格工厂失败");
+  prim::MeshData data = factory->cube();
+  if (data.vertices.empty() || data.indices.empty()) {
+    return fail("init_material_and_scene: 网格工厂给出空立方体");
+  }
+  const std::uint64_t vb_bytes =
+      static_cast<std::uint64_t>(data.vertices.size()) * sizeof(prim::Vertex);
+  const std::uint64_t ib_bytes =
+      static_cast<std::uint64_t>(data.indices.size()) * sizeof(std::uint32_t);
+  // 缓冲用 Staging 用途、persistent_map：create_mesh 内部用 write() 直写，
+  // 与 primitives/model_catalog.cpp 的 upload_mesh 同一条路径。
+  res::BufferDesc vbd;
+  vbd.size = vb_bytes;
+  vbd.usage = res::BufferUsage::Staging;
+  vbd.persistent_map = true;
+  auto vb = device_->create_buffer(vbd);
+  if (!vb.ok()) {
+    return fail("init_material_and_scene: 创建立方体顶点缓冲失败: " + vb.message());
+  }
+  default_cube_vb_ = vb.take();
+  res::BufferDesc ibd;
+  ibd.size = ib_bytes;
+  ibd.usage = res::BufferUsage::Staging;
+  ibd.persistent_map = true;
+  auto ib = device_->create_buffer(ibd);
+  if (!ib.ok()) {
+    return fail("init_material_and_scene: 创建立方体索引缓冲失败: " + ib.message());
+  }
+  default_cube_ib_ = ib.take();
+
+  auto mesh = prim::create_mesh(default_cube_vb_.get(), default_cube_ib_.get(),
+                                0xFFFF0001u, data);
+  if (mesh == nullptr) return fail("init_material_and_scene: create_mesh 失败");
+  if (default_cube_vb_->pending_upload_bytes() != 0 ||
+      default_cube_ib_->pending_upload_bytes() != 0) {
+    return fail("init_material_and_scene: 直写路径上出现了待提交字节");
+  }
+  default_cube_model_ = wrap_mesh_as_loaded_model(std::move(mesh), data, "default_cube");
+  if (default_cube_model_ == nullptr) {
+    return fail("init_material_and_scene: 包装立方体模型失败");
+  }
+
+  // 3) 默认场景：一个立方体 item，材质 = 当前预览材质。
+  auto_scene_ = true;
+  refresh_auto_scene_item();
+  return true;
+}
+
+void SceneRenderer::refresh_auto_scene_item() {
+  if (!auto_scene_) return;
+  const prim::ILoadedModel* m = model_ != nullptr ? model_.get() : default_cube_model_.get();
+  if (m == nullptr) {
+    scene_items_.clear();
+    pbr_instance_dirty_ = true;
+    return;
+  }
+  SceneItem item{};
+  item.model = m;
+  item.material = preview_material_slot_;
+  item.world = prim::Mat4::identity();
+  scene_items_.assign(1, item);
+  pbr_instance_dirty_ = true;
 }
 
 void SceneRenderer::set_render_scale(float scale) {
@@ -1446,6 +1535,9 @@ bool SceneRenderer::attach_surface(void* window, int width, int height, std::str
   // RGBA8 形状，而 pad 的交换链可能是 RGBA8 也可能是 BGRA8，
   // 不匹配时 vkCmdDraw 被**静默丢弃** —— 屏幕上只剩清屏色，不报错。
   if (!rebuild_pipeline_for_swapchain(err)) return false;
+  // PBR/天空盒管线依赖交换链形状；attach 完成后必须建一次（否则 record_into
+  // 的 pbr_ready() 为假，画面一直停在 cube.frag 旧通路）。
+  if (!rebuild_pbr_pipelines(err)) return false;
 
   committed = true;
   last_error_.clear();
@@ -1508,6 +1600,7 @@ bool SceneRenderer::reconfigure_surface(int width, int height, std::string* err)
   }
 
   if (!rebuild_pipeline_for_swapchain(err)) return false;
+  if (!rebuild_pbr_pipelines(err)) return false;
 
   last_error_.clear();
   return true;
@@ -2308,6 +2401,7 @@ bool SceneRenderer::load_model(const std::string& path, const std::string& name,
   }
   model_ = loaded.take();
   model_name_ = name;
+  refresh_auto_scene_item();
   last_error_.clear();
   return true;
 }
@@ -2316,6 +2410,7 @@ void SceneRenderer::clear_model() {
   std::lock_guard<std::mutex> lk(mutex_);
   model_.reset();
   model_name_.clear();
+  refresh_auto_scene_item();
 }
 
 // ---------------------------------------------------------------- 场景 item
@@ -2596,6 +2691,7 @@ bool SceneRenderer::set_scene_items(const std::vector<SceneItem>& items, std::st
   }
 
   scene_items_ = items;
+  auto_scene_ = false;
   // 实例缓冲的内容与条数都可能变了。
   pbr_instance_dirty_ = true;
   last_error_.clear();
@@ -2672,6 +2768,10 @@ bool SceneRenderer::set_material_locked(const prim::MaterialDesc& desc, std::str
     return fail("set_material: 写入材质表失败: " + slot.message());
   }
   material_cache_ = desc;
+  // 预览材质槽位变化 → 自动管理的单物体场景跟着换材质（UI 语义：
+  // "当前材质"就是场景里那一个物体的材质）。
+  preview_material_slot_ = slot.value();
+  refresh_auto_scene_item();
   // 预览材质变了，实例缓冲里的材质参数可能过期（预览通路/未来的 set1 材质表
   // 会读它），下一帧重传一次。场景物品的材质没有变，但整块重传是当前的
   // 上传口径（无增量上传路径），这里置脏是**保守且正确**的。
@@ -3038,22 +3138,26 @@ bool SceneRenderer::rebuild_pbr_pipelines(std::string* err, bool force) {
   }
 
   // 天空盒通道。它与 PBR 共用同一张立方体 —— 背景与反射同源。
-  auto sky = prim::create_sky_pass(*device_);
-  if (sky == nullptr) return fail("rebuild_pbr_pipelines: create_sky_pass 返回空");
-  prim::SkyPassDesc sd{};
-  sd.target_shape.color_format = shape.color_format;
-  sd.target_shape.has_depth = shape.has_depth;
-  sd.target_shape.samples = shape.samples;
-  sd.cube = sky_cube_.get();
-  // 天空盒要求 Linear + ClampToEdge（面内回绕会把边缘拉成条纹）。
-  sd.sampler.min_filter = res::FilterMode::Linear;
-  sd.sampler.mag_filter = res::FilterMode::Linear;
-  sd.sampler.wrap_u = res::WrapMode::ClampToEdge;
-  sd.sampler.wrap_v = res::WrapMode::ClampToEdge;
-  if (auto s = sky->prepare(sd); !s.ok()) {
-    return fail("rebuild_pbr_pipelines: 天空盒 prepare 失败: " + s.message);
+  // 中性默认环境（没有用户天空盒）时 sky_cube_ 为空：此时**只建 PBR 管线**，
+  // 不建天空通道（背景走清屏色）。旧代码无条件建，prepare(nullptr) 直接失败。
+  if (sky_cube_ != nullptr) {
+    auto sky = prim::create_sky_pass(*device_);
+    if (sky == nullptr) return fail("rebuild_pbr_pipelines: create_sky_pass 返回空");
+    prim::SkyPassDesc sd{};
+    sd.target_shape.color_format = shape.color_format;
+    sd.target_shape.has_depth = shape.has_depth;
+    sd.target_shape.samples = shape.samples;
+    sd.cube = sky_cube_.get();
+    // 天空盒要求 Linear + ClampToEdge（面内回绕会把边缘拉成条纹）。
+    sd.sampler.min_filter = res::FilterMode::Linear;
+    sd.sampler.mag_filter = res::FilterMode::Linear;
+    sd.sampler.wrap_u = res::WrapMode::ClampToEdge;
+    sd.sampler.wrap_v = res::WrapMode::ClampToEdge;
+    if (auto s = sky->prepare(sd); !s.ok()) {
+      return fail("rebuild_pbr_pipelines: 天空盒 prepare 失败: " + s.message);
+    }
+    sky_pass_ = std::move(sky);
   }
-  sky_pass_ = std::move(sky);
   // 记下这份管线是按**哪个形状**建的 —— 上面那条"形状相同就跳过"的判据
   // 完全依赖这四个字段。不记就等于每帧重建（正确但慢），记错就跳过了该建的。
   pbr_pipeline_shape_color_ = shape.color_format;
@@ -3635,8 +3739,8 @@ bool SceneRenderer::record_pbr_scene(res::ICommandList* cmd, dev::IRenderTarget*
     return fail("bind_pipeline(pbr): " + s.message);
   }
 
-  // 三组 IBL 表：辐照度（binding 0）、预滤波 ×5（binding 1..5）、BRDF LUT（binding 6）。
-  // IBL 表：辐照度（binding 0）、预滤波 ×5（binding 1..5）、BRDF LUT（binding 6）。
+  // 三组 IBL 表：辐照度（binding 8）、预滤波 ×5（binding 1..5）、BRDF LUT（binding 6）。
+  // IBL 表：辐照度（binding 8）、预滤波 ×5（binding 1..5）、BRDF LUT（binding 6）。
   //
   // **5 张预滤波立方体全部绑定**，粗糙度插值在片元里做（见 pbr_scene.frag 的
   // prefiltered_at）。以前这里只按材质的 roughness 挑最近的一张绑上去，于是

@@ -298,7 +298,7 @@ inline constexpr VertexStream kPbrSceneVSStreams[] = {
     {0, 48, false, kPbrSceneVSStream0Attributes, 4, "primitives::Vertex"},
     {1, 112, true, kPbrSceneVSStream1Attributes, 7, "primitives::InstanceAttribs"},
 };
-//   set=0 binding=0 pbrSceneVSpc UNIFORM_BUFFER count=1 stageFlags=0x11
+//   set=0 binding=0 pbrSceneVSpc UNIFORM_BUFFER count=1 stageFlags=0x1
 inline constexpr UniformField kPbrSceneVSSet0Binding0Fields[] = {
     {"view_proj", 0, 64},
     {"viewport", 64, 16},
@@ -306,7 +306,7 @@ inline constexpr UniformField kPbrSceneVSSet0Binding0Fields[] = {
     {"lighting", 96, 16},
 };
 inline constexpr DescriptorBinding kPbrSceneVSBindings[] = {
-    {"pbrSceneVSpc", 0, 0, 6, 1, 17, false, 112, kPbrSceneVSSet0Binding0Fields, 4},
+    {"pbrSceneVSpc", 0, 0, 6, 1, 1, false, 112, kPbrSceneVSSet0Binding0Fields, 4},
 };
 // push constant：无
 inline constexpr Entry kPbrSceneVS{
@@ -322,8 +322,12 @@ inline constexpr Entry kPbrSceneVS{
 // ===== pbr（fragment）
 // 顶点输入：无（几何由 SV_VertexID 程序化生成，这条管线不消费顶点缓冲）
 //   set=0 binding=7 pbrSceneFSpc UNIFORM_BUFFER count=1 stageFlags=0x10
-//   set=0 binding=0 pbrSceneFSuIrradiance COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x11
-//   set=0 binding=1 pbrSceneFSuPrefiltered COMBINED_IMAGE_SAMPLER count=5 stageFlags=0x10
+//   set=0 binding=8 pbrSceneFSuIrradiance COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+//   set=0 binding=1 pbrSceneFSuPrefiltered0 COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+//   set=0 binding=2 pbrSceneFSuPrefiltered1 COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+//   set=0 binding=3 pbrSceneFSuPrefiltered2 COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+//   set=0 binding=4 pbrSceneFSuPrefiltered3 COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
+//   set=0 binding=5 pbrSceneFSuPrefiltered4 COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
 //   set=0 binding=6 pbrSceneFSuBrdfLut COMBINED_IMAGE_SAMPLER count=1 stageFlags=0x10
 inline constexpr UniformField kPbrSceneFSSet0Binding7Fields[] = {
     {"view_proj", 0, 64},
@@ -333,8 +337,12 @@ inline constexpr UniformField kPbrSceneFSSet0Binding7Fields[] = {
 };
 inline constexpr DescriptorBinding kPbrSceneFSBindings[] = {
     {"pbrSceneFSpc", 0, 7, 6, 1, 16, false, 112, kPbrSceneFSSet0Binding7Fields, 4},
-    {"pbrSceneFSuIrradiance", 0, 0, 1, 1, 17, true, 0, nullptr, 0},
-    {"pbrSceneFSuPrefiltered", 0, 1, 1, 5, 16, true, 0, nullptr, 0},
+    {"pbrSceneFSuIrradiance", 0, 8, 1, 1, 16, true, 0, nullptr, 0},
+    {"pbrSceneFSuPrefiltered0", 0, 1, 1, 1, 16, true, 0, nullptr, 0},
+    {"pbrSceneFSuPrefiltered1", 0, 2, 1, 1, 16, true, 0, nullptr, 0},
+    {"pbrSceneFSuPrefiltered2", 0, 3, 1, 1, 16, true, 0, nullptr, 0},
+    {"pbrSceneFSuPrefiltered3", 0, 4, 1, 1, 16, true, 0, nullptr, 0},
+    {"pbrSceneFSuPrefiltered4", 0, 5, 1, 1, 16, true, 0, nullptr, 0},
     {"pbrSceneFSuBrdfLut", 0, 6, 1, 1, 16, false, 0, nullptr, 0},
 };
 // push constant：无
@@ -343,7 +351,7 @@ inline constexpr Entry kPbrSceneFS{
     ::magicblocks::shaders::kPbrSceneFS,
     sizeof(::magicblocks::shaders::kPbrSceneFS) / sizeof(std::uint32_t),
     nullptr, 0,
-    kPbrSceneFSBindings, 4,
+    kPbrSceneFSBindings, 8,
     0, 0,
     nullptr, 0,
 };

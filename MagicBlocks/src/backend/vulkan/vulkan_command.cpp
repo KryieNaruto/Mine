@@ -827,6 +827,19 @@ Status VulkanCommandList::bind_sampled_texture(const ResourceId& texture,
 
 // ---------------------------------------------------------------- 命名槽位表(加法扩展)
 
+// t35:挑一份"本帧可以安全写入"的描述符集。
+//
+// 规则按优先级：
+//   1) `preferred`（设备当前 in-flight 槽位）**且**本帧还没写过**且** GPU 没持有
+//      → 直接用它。这是稳态路径，绝大多数帧都走这一分支。
+//   2) 否则在全部 N 份里找第一份"本帧没写过 且 GPU 没持有" 的。
+//   3) 一份都没有 → 返回 kNoWritableDescriptorSlot，调用方 fail-loud。
+//
+// 为什么"本帧没写过"这一条不能省：同一帧里同一条管线可能被绑多次（两条 pass、
+// 或同一 pass 里改一次常量再绑），后写的必须覆盖前写的 —— 那才符合
+// vkCmdBindDescriptorSets 的语义。只有**跨帧**才必须换份。
+static constexpr u32 kNoWritableDescriptorSlot = 0xFFFFFFFFu;
+
 // bind_sampled_texture / bind_sampled_texture_at / bind_sampled_cube 的公共实现。
 //
 // kind 决定**只走哪一侧**:
@@ -902,6 +915,7 @@ Status VulkanCommandList::record_sampled_binding(CommandOp op, const char* what,
   // t35:本帧要写的描述符集槽位。声明在设备态分支**之外** —— 分支之后构造的
   // RecordedCommand::desc_ring_slot 要用它,回放绑的必须是录制期实际写进的那一份。
   u32 ring_slot = 0;
+  u32 write_slot = kNoWritableDescriptorSlot;
 
   if (vk_recording_ && has_ctx_) {
     // 设备态:此刻就把描述符写进去并绑定。描述符写入按 binding 覆盖,
@@ -989,15 +1003,27 @@ Status VulkanCommandList::record_sampled_binding(CommandOp op, const char* what,
     //
     // 声明放在分支之外(上面的 ring_slot):下面构造 RecordedCommand 时要用它填
     // desc_ring_slot,而那段代码在这个 if 之外。
+    // t15/t35：与 bind_uniform_buffer 同一条规则 —— 按当前 in-flight 槽位挑一份
+    // **本帧可写**的描述符集。之前这里恒写 0 号：PBR 每帧都绑采样纹理，第一次
+    // submit 之后 0 号被标记"GPU 持有"，下一帧写入即失败（真机表现为每帧
+    // render_frame 失败、画面定格）。挑不出来 = 硬失败，绝不退回盲目写当前槽。
+    ring_slot = descriptor_ring_slot_for_current_frame();
+    write_slot = pick_writable_descriptor_slot(vk_pipeline, ring_slot);
+    if (write_slot == kNoWritableDescriptorSlot) {
+      return Status::Invalid(std::string("ICommandList::") + what + ": 管线只建了 " +
+                             std::to_string(vk_pipeline->descriptor_ring_slots()) +
+                             " 份描述符集，且全部被在飞帧持有 —— 无法写入本帧的采样纹理");
+    }
     const Status ws =
-        vk_pipeline->write_sampled_texture(binding, view, sample_obj, cube_compatible, ring_slot);
+        vk_pipeline->write_sampled_texture(binding, view, sample_obj, cube_compatible, write_slot);
     if (!ws.ok()) return ws;
     // 记下"本帧写的是哪一份":回放侧(vulkan_device_frame.cpp)按它绑,不另算一遍。
-    descriptor_ring_slot_ = ring_slot;
+    ring_slot = write_slot;
+    descriptor_ring_slot_ = write_slot;
     descriptor_ring_written_ = true;
     // 绑**同一份**:写入落在哪一份,就绑哪一份。绑 0 号会让"写对了、绑错了"
     // 变成一次静默的画错图(校验层对 bind 一份没写过的 set 不报错)。
-    const VkDescriptorSet ds = vk_pipeline->descriptor_set_for_slot(ring_slot);
+    const VkDescriptorSet ds = vk_pipeline->descriptor_set_for_slot(write_slot);
     if (ds == VK_NULL_HANDLE) {
       return Status::Invalid(std::string("ICommandList::") + what + ": 第 " +
                              std::to_string(ring_slot) + " 份描述符集为空(管线没建出 N 份?)");
@@ -1036,19 +1062,6 @@ Status VulkanCommandList::bind_sampled_texture_at(const ResourceId& texture,
 }
 
 // ---------------------------------------------------------------- t26:uniform buffer
-
-// t35:挑一份"本帧可以安全写入"的描述符集。
-//
-// 规则按优先级：
-//   1) `preferred`（设备当前 in-flight 槽位）**且**本帧还没写过**且** GPU 没持有
-//      → 直接用它。这是稳态路径，绝大多数帧都走这一分支。
-//   2) 否则在全部 N 份里找第一份"本帧没写过 且 GPU 没持有" 的。
-//   3) 一份都没有 → 返回 kNoWritableDescriptorSlot，调用方 fail-loud。
-//
-// 为什么"本帧没写过"这一条不能省：同一帧里同一条管线可能被绑多次（两条 pass、
-// 或同一 pass 里改一次常量再绑），后写的必须覆盖前写的 —— 那才符合
-// vkCmdBindDescriptorSets 的语义。只有**跨帧**才必须换份。
-static constexpr u32 kNoWritableDescriptorSlot = 0xFFFFFFFFu;
 
 u32 VulkanCommandList::pick_writable_descriptor_slot(VulkanPipeline* pipe,
                                                      u32 preferred) const {
