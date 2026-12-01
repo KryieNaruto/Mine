@@ -12,6 +12,7 @@
 | MB3 | 帧率上限真机/AVD 验证与证据 | review | main | claude | 4bc08cb |
 | MB4 | 修复天空盒选择失败：反射系统把同号异类 binding 误判为自相矛盾 | todo | main |  | — |
 | MB5 | 接入 EXR 派生的 Radiance HDR 资产与 RGBE 解码 | todo | main |  | — |
+| MB6 | 天空盒显示改为从 HDR 环境生成并走现有 SkyPass 反射管线 | todo | main |  | — |
 
-统计：todo 2 / doing 0 / review 3 / done 0
-分类：MB todo 2
+统计：todo 3 / doing 0 / review 3 / done 0
+分类：MB todo 3
