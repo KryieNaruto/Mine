@@ -11,9 +11,9 @@
 | MB2 | 帧率上限设置界面与跨启动记忆 | review | main | claude | 1b3eba0 |
 | MB3 | 帧率上限真机/AVD 验证与证据 | review | main | claude | 4bc08cb |
 | MB4 | 修复天空盒选择失败：反射系统把同号异类 binding 误判为自相矛盾 | review | main | claude | 9e414e7 |
-| MB5 | 接入 EXR 派生的 Radiance HDR 资产与 RGBE 解码 | doing | main | claude | — |
+| MB5 | 接入 EXR 派生的 Radiance HDR 资产与 RGBE 解码 | review | main | claude | 536cd44 |
 | MB6 | 天空盒显示改为从 HDR 环境生成并走现有 SkyPass 反射管线 | todo | main |  | — |
 | MB7 | IBL 辐照度/预滤波改从 HDR 输入计算并保留高频 | todo | main |  | — |
 
-统计：todo 2 / doing 1 / review 4 / done 0
-分类：MB todo 2 / doing 1
+统计：todo 2 / doing 0 / review 5 / done 0
+分类：MB todo 2
