@@ -2,9 +2,9 @@
 id: MB3
 title: 帧率上限真机/AVD 验证与证据
 version: main
-status: todo
-owner: ""
-updated: 2026-12-01T19:57:32+08:00
+status: doing
+owner: claude
+updated: 2026-12-01T20:15:42+08:00
 link: AGENTS.md 规则 4/7; MagicBlocks/docs/t52-t17-compositor-fps-chain.md
 ---
 
@@ -13,3 +13,4 @@ link: AGENTS.md 规则 4/7; MagicBlocks/docs/t52-t17-compositor-fps-chain.md
 
 ## 记录
 - 2026-12-01T19:57:32+08:00 -: created
+- 2026-12-01T20:15:42+08:00 claude: claim
