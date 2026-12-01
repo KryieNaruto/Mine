@@ -642,6 +642,9 @@ object SkyBoxCatalog {
 
     const val ASSET_DIR = "res/cubeMap"
 
+    /** 等距柱状 HDR 全景的资产目录（解到与六面 PNG 同一个 outDir）。 */
+    const val HDR_ASSET_DIR = "res/hdr"
+
     /** 六张面的后缀 —— 必须与引擎 `sky.h` 的 `cube_face_suffix()` 一致。 */
     private val FACE_SUFFIXES = listOf("right", "left", "top", "bottom", "front", "back")
 
@@ -678,6 +681,20 @@ object SkyBoxCatalog {
                 dst.outputStream().use { output -> input.copyTo(output) }
             }
             Log.i(MbRenderer.TAG, "解包天空盒 $name（${dst.length()} 字节）")
+        }
+
+        // 引擎按 `<dir>/<base>.hdr` 找 HDR、按 `<dir>/<base>_right.png` 找六面 PNG，
+        // 所以两类文件必须平铺在**同一个** outDir（cacheDir/cubeMap）。HDR 用同一套
+        // stamp / "长度非 0 即已解好" 逻辑。
+        val hdrFiles = assets.list(HDR_ASSET_DIR) ?: emptyArray()
+        for (name in hdrFiles) {
+            if (!name.endsWith(".hdr", ignoreCase = true)) continue
+            val dst = File(outDir, name)
+            if (stampFresh && dst.isFile && dst.length() > 0L) continue
+            assets.open("$HDR_ASSET_DIR/$name").use { input ->
+                dst.outputStream().use { output -> input.copyTo(output) }
+            }
+            Log.i(MbRenderer.TAG, "解包天空盒 HDR $name（${dst.length()} 字节）")
         }
         cacheStamp.writeText(currentStamp)
         return outDir

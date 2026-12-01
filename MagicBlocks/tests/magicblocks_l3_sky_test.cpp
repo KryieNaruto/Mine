@@ -38,6 +38,7 @@
 
 #include "magicblocks/device/render_device.h"
 #include "magicblocks/primitives/camera.h"
+#include "magicblocks/primitives/equirect.h"
 #include "magicblocks/primitives/sky.h"
 #include "magicblocks/primitives/types.h"
 #include "magicblocks/resources/command.h"
@@ -906,4 +907,76 @@ TEST(Sky, RealAssets_ToggleDiffCoversBackgroundBox) {
       << "差异包围盒必须接近整图面积(实测 bbox " << x0 << "," << y0 << " -> " << x1 << ","
       << y1 << " 占 " << bbox_area_ratio << ")。只变一角说明天空盒没铺满背景。";
   EXPECT_EQ(n, total) << "开/关两图必须在**每一个**背景像素上都不同";
+}
+
+// ================================================================ HDR 等距柱状烘焙
+//
+// 天空盒现在可以直接来自一张 `.hdr` 等距柱状全景(引擎内部烘成六面 RGBA8)。
+// 这条用例不碰 GPU/文件 IO:直接在 CPU 上合成一张已知内容的等距柱状图,
+// 断言"亮盘落在对的立方体面上"与"相邻面边界无台阶"。
+//
+// 为什么用 `direction_to_equirect_uv` 反推像素位置而不是硬编码 uv:
+// uv 约定(u 从哪个方向开始、v 顶部/底部)一旦写反,硬编码的 uv 会让亮盘
+// 落在**另一个方向**,而用例仍然"通过"——它测的就不再是朝向,而是一个巧合。
+TEST(Sky, EquirectBakesCubeFromHdr) {
+  constexpr dev::u32 kHdrW = 64;
+  constexpr dev::u32 kHdrH = 32;
+  constexpr float kDark = 0.02f;
+  constexpr float kBright = 100.0f;
+
+  // 整体暗背景 + 一个亮盘。亮盘方向取 +X(环境里 face 0 的面中心)。
+  std::vector<float> hdr(static_cast<std::size_t>(kHdrW) * kHdrH * 3u, kDark);
+
+  float dir[3];
+  mbp::face_pixel_direction(0, 0.0f, 0.0f, dir);  // face 0 = +X 面中心
+  float cu = 0.0f, cv = 0.0f;
+  mbp::direction_to_equirect_uv(dir, &cu, &cv);
+
+  // 等距柱状像素中心在 (i+0.5)/w,换算成索引空间后 double 的像素中心是
+  // u*width - 0.5。亮盘用 ~3° 的角半径:64×32 上一像素约 5.6°,
+  // 取 1px 半径保证至少覆盖最近的像素(四角距离 0.71px)。
+  const float cx = cu * static_cast<float>(kHdrW) - 0.5f;
+  const float cy = cv * static_cast<float>(kHdrH) - 0.5f;
+  constexpr float kRadiusPx = 1.0f;
+  for (dev::u32 y = 0; y < kHdrH; ++y) {
+    for (dev::u32 x = 0; x < kHdrW; ++x) {
+      const float dx = static_cast<float>(x) - cx;
+      const float dy = static_cast<float>(y) - cy;
+      if (dx * dx + dy * dy <= kRadiusPx * kRadiusPx) {
+        float* px = &hdr[(static_cast<std::size_t>(y) * kHdrW + x) * 3u];
+        px[0] = px[1] = px[2] = kBright;
+      }
+    }
+  }
+
+  mbp::IblEnvironment env;
+  const dev::Status st =
+      mbp::equirect_to_environment(hdr.data(), kHdrW, kHdrH, 32, 1.0f, &env);
+  ASSERT_TRUE(st.ok()) << st.message;
+  ASSERT_TRUE(env.valid());
+  EXPECT_EQ(env.width, 32u);
+  EXPECT_EQ(env.height, 32u);
+
+  // 亮盘方向 = +X 面中心 → 该面中心像素必须是亮的(线性 100 经 Reinhard
+  // 0.990、gamma 后约 254/255)。
+  const std::size_t center = (static_cast<std::size_t>(16) * 32u + 16u) * 4u;
+  EXPECT_GE(env.faces[0][center], 180) << "亮盘方向的中心像素必须显著高于暗背景";
+  // 远离亮盘的角落是暗背景:0.02 经 Reinhard + 1/2.2 gamma 约 43/255。
+  EXPECT_LE(env.faces[0][0], 50) << "远离亮盘的像素必须是暗背景";
+
+  // 缝检查:相邻方向在等距柱状上连续,烘出来不应有台阶。
+  //
+  // ⚠️ 面的朝向来自 ibl.cpp 的 kFaces:+X 的 u_axis 指向 -Z,所以它与 +Z 的
+  // 公共边在 **+X 的最左列 / +Z 的最右列**(不是"最右/最左"——写反会去比两列
+  // 相隔 90° 的方向,那种断言没有意义)。
+  for (dev::u32 ty = 0; ty < 32; ++ty) {
+    const std::size_t x_left = (static_cast<std::size_t>(ty) * 32u + 0u) * 4u;
+    const std::size_t z_right = (static_cast<std::size_t>(ty) * 32u + 31u) * 4u;
+    for (int c = 0; c < 3; ++c) {
+      const int diff = std::abs(static_cast<int>(env.faces[0][x_left + c]) -
+                                static_cast<int>(env.faces[4][z_right + c]));
+      EXPECT_LE(diff, 16) << "行 " << ty << " 通道 " << c
+                          << " 在 +X/+Z 面边界出现台阶(diff=" << diff << ")";
+    }
+  }
 }

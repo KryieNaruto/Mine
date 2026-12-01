@@ -165,6 +165,20 @@ struct IblEnvironment {
   }
 };
 
+// ---------------------------------------------------------------- 内部工具(同层共享)
+//
+// 这两个函数原本是 ibl.cpp 匿名命名空间里的实现细节。等距柱状 HDR 烘焙
+// (equirect.cpp)必须用**同一套**面朝向公式与亮度编码 —— 各写一份迟早漂移,
+// 而漂移的表现是"天空盒背景与 IBL 反射亮度不一致",很难归因。所以提到这里。
+
+// 立方体面内坐标 (u,v) ∈ [-1,1] → 该像素的世界方向(单位向量)。
+// face 必须 < resources::kCubeFaceCount。公式与 build_ibl_* 内层循环逐字同源。
+void face_pixel_direction(u32 face, float u, float v, float out_dir[3]);
+
+// 线性 RGB → RGBA8:逐通道 Reinhard 上限钳制(kMaxLinearLuminance)+ 1/2.2 gamma,
+// alpha 恒为 255。与 shader 侧的编码规则逐字对应。
+void encode_linear_to_rgba8(const float rgb[3], std::uint8_t out[4]);
+
 // 从 ICubeMap 读出六面(R1 的 ICubeMap 按契约提供 readback:见 texture.h 的说明)。
 //
 // ⚠️ 立方体 **不是** ITexture,接口上没有 readback_rgba8 —— 环境图是一次性输入,

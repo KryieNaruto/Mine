@@ -512,6 +512,9 @@ add_library(magicblocks STATIC
   # L3 基于图像的照明(IBL):漫反射辐照度/镜面预过滤/BRDF LUT 的 CPU 侧生成 + 上传
   include/magicblocks/primitives/ibl.h
   src/primitives/ibl.cpp
+  # L3 等距柱状 HDR → 六面 RGBA8(天空盒/环境贴图的 HDR 来源)
+  include/magicblocks/primitives/equirect.h
+  src/primitives/equirect.cpp
   # L3 材质预设集合:命名 PBR 预设 + 查询/校验/序列化(UI 材质面板的数据源)
   include/magicblocks/primitives/material_presets.h
   src/primitives/material_presets.cpp
