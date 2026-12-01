@@ -980,3 +980,40 @@ TEST(Sky, EquirectBakesCubeFromHdr) {
     }
   }
 }
+
+// 自动曝光:中位亮度映射到 0.5 —— 室内暗场景(exposure 传 0)必须被显著提亮,
+// 而不是像固定 Reinhard 那样整片发黑。
+TEST(Sky, EquirectAutoExposureBrightensDarkScene) {
+  constexpr dev::u32 kHdrW = 64;
+  constexpr dev::u32 kHdrH = 32;
+  constexpr float kDark = 0.02f;
+
+  // 全图均匀 0.02：中位亮度 = 0.02，自动曝光系数 = 0.5 / 0.02 = 25。
+  std::vector<float> hdr(static_cast<std::size_t>(kHdrW) * kHdrH * 3u, kDark);
+
+  mbp::IblEnvironment env;
+  const dev::Status st = mbp::equirect_to_environment(hdr.data(), kHdrW, kHdrH, 32, 0.0f, &env);
+  ASSERT_TRUE(st.ok()) << st.message;
+  ASSERT_TRUE(env.valid());
+
+  // t = 0.02 * 25 = 0.5 → Reinhard 0.333 → gamma(1/2.2) ≈ 0.607 → 约 155/255。
+  // 断言面 0 的字节平均值 >= 120（留足余量，同时远高于固定曝光的 ~43）。
+  const std::vector<std::uint8_t>& face = env.faces[0];
+  std::uint64_t sum = 0;
+  std::size_t n = 0;
+  for (std::size_t i = 0; i + 3 < face.size(); i += 4) {
+    sum += face[i];
+    sum += face[i + 1];
+    sum += face[i + 2];
+    n += 3;
+  }
+  ASSERT_GT(n, 0u);
+  const double mean = static_cast<double>(sum) / static_cast<double>(n);
+  EXPECT_GE(mean, 120.0) << "自动曝光必须把暗场景提亮(实际均值 " << mean << ")";
+
+  // 全黑图：auto exposure 不得产生 NaN/0 系数。
+  std::vector<float> black(static_cast<std::size_t>(kHdrW) * kHdrH * 3u, 0.0f);
+  const float exposure = mbp::auto_exposure_for_equirect(black.data(), kHdrW, kHdrH);
+  EXPECT_TRUE(std::isfinite(exposure)) << "全黑图不得返回 NaN/inf";
+  EXPECT_GT(exposure, 0.0f) << "全黑图不得返回 0 系数";
+}

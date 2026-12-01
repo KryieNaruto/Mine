@@ -899,16 +899,19 @@ Status set_hdr_source(IblEnvironment* env, u32 width, u32 height, const float* r
   const std::size_t n = static_cast<std::size_t>(count);
   env->hdr_rgb.assign(rgb, rgb + n * 3u);
 
-  // 全图最大分量归一化到 1.0：RGBA8 只能表示 [0,1]，不归一化时预滤波输出
-  // 会在编码处整体饱和，小太阳/高光的高频结构全丢。全黑（m==0）原样保留 0。
-  float m = 0.f;
-  for (float v : env->hdr_rgb) {
-    if (v > m) m = v;  // NaN / 负值不参与
-  }
-  if (m > 0.f) {
-    const float inv = 1.f / m;
-    for (float& v : env->hdr_rgb) v *= inv;
-  }
+  // 按**中位亮度**自动曝光（equirect.h 的 auto_exposure_for_equirect）。
+  //
+  // 以前这里是"除以全图最大分量"归一化到 1.0。对室内 HDR 不成立：整图最大值
+  // 往往来自面积很小的灯泡/窗口（实测 ladybrand max=20096），而室内主体亮度
+  // 只有 0.02 量级，于是整张环境被压成近黑。改按中位亮度后，主体亮度映射到
+  // 0.5，室内不再发黑；代价是太阳等极亮像素的 x*exposure 会 > 1，在
+  // encode_linear_to_rgba8 处被钳到白 —— 但它们面积小，且预滤波本来就对
+  // 高频高光只取趋势，这个取舍可以接受。
+  //
+  // 负值/NaN 不参与中位亮度统计(见 auto_exposure_for_equirect)；全黑输入
+  // (median 与峰值都 <= 0)返回系数 1，缩放后仍然全 0。
+  const float exposure = auto_exposure_for_equirect(env->hdr_rgb.data(), width, height);
+  for (float& v : env->hdr_rgb) v *= exposure;
   env->src_width = width;
   env->src_height = height;
   return Status::Ok_();
