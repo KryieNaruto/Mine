@@ -16,8 +16,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
+#include "magicblocks/primitives/equirect.h"
 #include "magicblocks/primitives/ibl.h"
 
 namespace mbp = magicblocks::primitives;
@@ -718,4 +720,120 @@ TEST(Ibl, CookEntryPointsRejectBadConfig) {
   EXPECT_FALSE(mbp::cook_ibl_prefiltered(nullptr, mbp::IblEnvironment{},
                                          mbp::kIblDefaultConfig, 0, &cube, &st)
                    .ok());
+}
+
+// ============================================================================
+// HDR 浮点源：IBL 直接对辐射度积分
+// ============================================================================
+//
+// 8bit 只能表示 [0,1]，一张带太阳的 HDR 烘成六面时小太阳会被压平在解码那一刻。
+// 这条用例造一个半径 1.5°（直径 3°）的亮盘，断言预滤波输出**既保住了峰值，
+// 又保住了亮斑的角宽**，同时远处仍是黑的（不是整面发白）——三者缺一不可：
+// 只看峰值的话，整面饱和也能通过。
+namespace {
+
+// 等距柱状 uv → 方向（direction_to_equirect_uv 的逆，用来按角度铺亮盘）。
+void equirect_uv_to_direction(float u, float v, float out[3]) {
+  constexpr double kPi = 3.14159265358979323846;
+  const double lon = (static_cast<double>(u) - 0.5) * 2.0 * kPi;
+  const double lat = (0.5 - static_cast<double>(v)) * kPi;
+  const double cy = std::sin(lat);
+  const double r = std::cos(lat);
+  out[0] = static_cast<float>(r * std::sin(lon));
+  out[1] = static_cast<float>(cy);
+  out[2] = static_cast<float>(-r * std::cos(lon));
+}
+
+}  // namespace
+
+TEST(Ibl, HdrPrefilterPreservesSmallSun) {
+  constexpr dev::u32 kW = 256;
+  constexpr dev::u32 kH = 128;
+  std::vector<float> hdr(static_cast<std::size_t>(kW) * kH * 3u, 0.0f);
+
+  // 亮盘中心 = +X 面中心方向（用引擎自己的面朝向公式反推，不硬编码 uv）。
+  float sun_dir[3];
+  mbp::face_pixel_direction(0, 0.0f, 0.0f, sun_dir);
+
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kRadiusDeg = 1.5;  // 直径 3°
+  const double cos_radius = std::cos(kRadiusDeg * kPi / 180.0);
+  for (dev::u32 y = 0; y < kH; ++y) {
+    for (dev::u32 x = 0; x < kW; ++x) {
+      const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kW);
+      const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kH);
+      float d[3];
+      equirect_uv_to_direction(u, v, d);
+      const double dot = static_cast<double>(d[0]) * sun_dir[0] +
+                         static_cast<double>(d[1]) * sun_dir[1] +
+                         static_cast<double>(d[2]) * sun_dir[2];
+      if (dot >= cos_radius) {
+        const std::size_t idx = (static_cast<std::size_t>(y) * kW + x) * 3u;
+        hdr[idx + 0] = 100.0f;
+        hdr[idx + 1] = 100.0f;
+        hdr[idx + 2] = 100.0f;
+      }
+    }
+  }
+
+  // 先用同一张浮点源填好六面（让 env 合法、天空盒/显示有内容），
+  // 再挂浮点源让 IBL 走 HDR 分支（六面 faces 保持不变）。
+  mbp::IblEnvironment env;
+  ASSERT_TRUE(mbp::equirect_to_environment(hdr.data(), kW, kH, 64, 1.0f, &env).ok());
+  ASSERT_TRUE(mbp::set_hdr_source(&env, kW, kH, hdr.data()).ok());
+  ASSERT_TRUE(env.is_hdr());
+
+  mbp::IblConfig cfg = mbp::kIblDefaultConfig;
+  cfg.prefilter_size = 128;
+  cfg.prefilter_mip_levels = 1;  // 只测 mip0（镜面级），控制耗时
+  cfg.prefilter_base_samples = 32;
+  mbp::IblCubeMips mips;
+  ASSERT_TRUE(mbp::build_ibl_prefiltered(env, cfg, &mips).ok());
+
+  // 输出仍是 RGBA8：levels 的元素是 std::vector<std::uint8_t> —— 这正是
+  // "shader / 描述符一行不改"的类型保证。
+  static_assert(
+      std::is_same<decltype(mips.levels[0][0][0]), std::uint8_t&>::value,
+      "IBL 输出必须仍是 RGBA8");
+
+  const dev::u32 size = mips.level_size(0);
+  ASSERT_EQ(size, 128u);
+  const std::vector<std::uint8_t>& face = mips.levels[0][0];  // +X 面 mip0
+
+  // 峰值：输入已按最大分量归一化到 1.0，预滤波峰值应接近 1（编码前）。
+  dev::u32 vmax = 0, max_x = 0, max_y = 0;
+  for (dev::u32 y = 0; y < size; ++y) {
+    for (dev::u32 x = 0; x < size; ++x) {
+      const std::uint8_t v = face[(static_cast<std::size_t>(y) * size + x) * 4u];
+      if (v > vmax) {
+        vmax = v;
+        max_x = x;
+        max_y = y;
+      }
+    }
+  }
+  ASSERT_GT(vmax, 0u);
+  const double peak_linear = std::pow(static_cast<double>(vmax) / 255.0, 2.2);
+  EXPECT_GE(peak_linear, 0.8) << "归一化后峰值应接近 1，实际 " << static_cast<int>(vmax);
+
+  // 亮斑角宽：vmax 所在行里从峰值向两侧扩展，统计连续 >= 128 的像素数。
+  // 每像素约 90/(size) 度；直径 3° 的太阳不应被压成 1 个像素。
+  dev::u32 n = 1;
+  auto row_byte = [&](std::uint32_t x) {
+    return face[(static_cast<std::size_t>(max_y) * size + x) * 4u];
+  };
+  for (int x = static_cast<int>(max_x) - 1; x >= 0; --x) {
+    if (row_byte(static_cast<std::uint32_t>(x)) < 128) break;
+    ++n;
+  }
+  for (dev::u32 x = max_x + 1; x < size; ++x) {
+    if (row_byte(x) < 128) break;
+    ++n;
+  }
+  EXPECT_GE(static_cast<double>(n) * (90.0 / static_cast<double>(size)), 2.0)
+      << "亮斑被压窄了（连续 " << n << " 像素）";
+
+  // 远离亮斑处应是黑的：证明不是整面发白（那也会让峰值/宽度断言通过）。
+  const double corner_linear = std::pow(static_cast<double>(face[0]) / 255.0, 2.2);
+  EXPECT_LT(corner_linear, 0.05) << "远离亮斑处不应被点亮";
 }

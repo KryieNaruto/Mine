@@ -159,6 +159,14 @@ struct IblEnvironment {
   // faces[face] 是**该面**的 RGBA8 像素(长度 = width*height*4)。
   std::vector<std::uint8_t> faces[resources::kCubeFaceCount];
 
+  // 可选：HDR 等距柱状浮点源（src_width×src_height×3，线性辐射度，已按峰值归一化）。
+  // 非空时 build_ibl_* 直接对浮点源积分，绕过六面 RGBA8 的 sRGB 解码——
+  // 8bit 只能表示 [0,1]，小太阳/高光会在解码那一刻被压平。
+  std::uint32_t src_width = 0;
+  std::uint32_t src_height = 0;
+  std::vector<float> hdr_rgb;
+  bool is_hdr() const { return !hdr_rgb.empty(); }
+
   bool valid() const;
   std::size_t face_bytes() const {
     return static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
@@ -188,6 +196,11 @@ void encode_linear_to_rgba8(const float rgb[3], std::uint8_t out[4]);
 Status make_environment(u32 width, u32 height,
                         const std::uint8_t* const faces[resources::kCubeFaceCount],
                         IblEnvironment* out);
+
+// 把等距柱状浮点辐射度挂到 env 上（六面 faces 保持不变，供天空盒/显示用）。
+// 内部按全图最大分量归一化到 1.0：RGBA8 只能表示 [0,1]，不归一化时
+// 预滤波输出会在编码处整体饱和，高频结构全丢。
+Status set_hdr_source(IblEnvironment* env, u32 width, u32 height, const float* rgb);
 
 // ---------------------------------------------------------------- 输出表
 
