@@ -1536,19 +1536,15 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     }
 
     private fun renderLoopBody() {
-        // 目标是帧率**上限**，不是固定节拍：渲染耗时低于目标周期时才补睡差额。
-        // 于是两种保护同时成立 ——
-        //   * SDK 变快（关 MSAA 时实测 384fps）：sleep 补足到 targetFps，不把 UI 线程挤死；
-        //   * SDK 变慢（当前 2160x1440 + MSAA4 约 15ms）：sleep 为负、不额外让路，
-        //     与旧的 1ms 预算行为一致（旧预算下 sleep 分支同样从不进入）。
-        //
-        // 帧统计 / 窗口结算 / 失败计数 / MB_PERF 日志都在 renderOnce() 内部，
-        // 它自己计时（t0/costNs）并返回这一帧占用渲染线程的**纳秒数**，这里不再重复计时。
+        // 帧率**上限**按「上一拍起点 → 本拍起点」的整段循环时间计算，而不是只算
+        // session.render() 的耗时：统计结算、状态回调、线程调度都在循环里，
+        // 只扣 render 时间会让实际周期比目标长出 0.5~1ms（120 上限实测只到 ~110）。
+        var lastFrameStartNs = System.nanoTime()
         while (renderLoopRunning) {
             // 每拍重读：主线程 applyTargetFps() 改完，下一拍立即按新上限跑。
             val targetPeriodNs = 1_000_000_000L / targetFps
-            val elapsedNs = renderOnce()
-            val sleepNs = targetPeriodNs - elapsedNs
+            val loopElapsedNs = System.nanoTime() - lastFrameStartNs
+            val sleepNs = targetPeriodNs - loopElapsedNs
             if (sleepNs > 0) {
                 try {
                     Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
@@ -1557,6 +1553,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                     return
                 }
             }
+            // 以「本拍真正开始渲染」为下一拍起点：sleep 唤醒延迟与循环开销
+            // 都会在下一拍的 loopElapsedNs 里被计入，自动补偿，不累积漂移。
+            lastFrameStartNs = System.nanoTime()
+            renderOnce()
             // 主线程请求重画（切模型 / 缩放按钮 / 复位）：这里只借用一次节拍，
             // 不做任何额外的事 —— 姿态已经在 pendingPose 里了。
             redrawRequested = false
