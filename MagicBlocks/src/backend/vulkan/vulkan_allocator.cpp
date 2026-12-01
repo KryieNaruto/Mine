@@ -9,6 +9,7 @@
 // ============================================================================
 #include "backend/vulkan/vulkan_allocator.h"
 
+#include <cstddef>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -434,6 +435,13 @@ struct VulkanPagingAllocator::Impl {
   std::vector<Page> pages;
   Bucket buckets[kKindCount];
   u32 next_page_id = 0;
+  // 活页计数与活页下标表。墓碑页(page.id == kNoPage)照样留在 pages 里保
+  // "page_id == 下标" 的不变量，但热路径**只准**遍历 live_index —— 墓碑页数
+  // 会随运行时间无上限增长（每帧一个 staging 图像页），全量扫它等于把帧率
+  // 挂在进程运行时长上。
+  u64 live_count = 0;
+  u64 resident_bytes = 0;
+  std::vector<u32> live_index;  // 活页下标（无序；删除用 swap-erase）
 
   // ------------------------------------------------------------ 配置与状态
 
@@ -920,6 +928,9 @@ struct VulkanPagingAllocator::Impl {
                     (std::string("buffer.") + kind_name(kind) + "#" + std::to_string(p.id)).c_str());
     pages.push_back(std::move(p));
     const u32 index = static_cast<u32>(pages.size() - 1);
+    ++live_count;
+    resident_bytes += pages[index].page_size;
+    live_index.push_back(index);
     buckets[kind_index(kind)].page_idx.push_back(index);
     buckets[kind_index(kind)].dirty = true;
     stats.page_count = live_page_count();
@@ -938,13 +949,26 @@ struct VulkanPagingAllocator::Impl {
   // L1 的页数量级是几十张,墓碑不会成为问题。
   void drop_page(u32 index) {
     Page& p = pages[index];
-    // 页的物理内存已经(或即将)被 VMA 退回,注册表里必须同步作废 ——
-    // 否则后续 page_binding() 会拿到悬空的 VkDeviceMemory 去绑定。
     forget_page_memory(index);
     Bucket& b = buckets[kind_index(p.kind)];
-    for (u32& v : b.page_idx) {
-      if (v == index) {
-        v = kNoPage;
+    // 墓碑下标必须从桶表摘掉：first_fit() 每次分配都遍历 b.page_idx，
+    // 留着墓碑 = 每次分配都扫一遍历史页。
+    for (std::size_t k = 0; k < b.page_idx.size(); ++k) {
+      if (b.page_idx[k] == index) {
+        b.page_idx.erase(b.page_idx.begin() + static_cast<std::ptrdiff_t>(k));
+        break;
+      }
+    }
+    // 统计增量扣减（替代原来每帧一次的 recompute_in_use 全量重算）。
+    stats.bytes_in_use -= p.bytes_in_use;
+    stats.bytes_reserved -= p.bytes_reserved;
+    stats.bucket_bytes_in_use[kind_index(p.kind)] -= p.bytes_in_use;
+    --live_count;
+    resident_bytes -= p.page_size;
+    for (std::size_t k = 0; k < live_index.size(); ++k) {
+      if (live_index[k] == index) {
+        live_index[k] = live_index.back();
+        live_index.pop_back();
         break;
       }
     }
@@ -955,26 +979,13 @@ struct VulkanPagingAllocator::Impl {
     p.bytes_reserved = 0;
     p.idle_frames = 0;
     p.in_flight = false;
-    stats.page_count = live_page_count();
+    stats.page_count = live_count;
     b.dirty = true;
   }
 
-  u64 live_page_count() const {
-    u64 n = 0;
-    for (const Page& p : pages) {
-      if (p.id != kNoPage) ++n;
-    }
-    return n;
-  }
-
+  u64 live_page_count() const { return live_count; }
   // 当前活页占用的物理字节总数(预算判定用)。
-  u64 resident_page_bytes() const {
-    u64 n = 0;
-    for (const Page& p : pages) {
-      if (p.id != kNoPage) n += p.page_size;
-    }
-    return n;
-  }
+  u64 resident_page_bytes() const { return resident_bytes; }
 
   // 「已有」:物理驻留字节(页面整页算)。
   u64 budget_have() const { return resident_page_bytes(); }
@@ -1312,13 +1323,14 @@ device::Status VulkanPagingAllocator::free(const ResourceId& id) {
     const Impl::Slot& s = page->slots[i];
     // 命中条件:同一 offset 的**活块**且 id/size 全等 —— 用 id 做一致性校验(M3)。
     if (!s.in_free_list && s.offset == id.offset && s.id == id.id && s.size == id.size) {
+      // release_slot 会按 geom_capacity(i) 从 page->bytes_reserved 扣减，
+      // 所以先把同一份容量取出来，同步扣全局统计（O(1)，不再全量重算）。
+      const u64 released_cap = s.cap;
       m.release_slot(*page, i);
       ++m.stats.free_count;
       m.stats.bytes_in_use -= id.size;
-      m.stats.bytes_reserved -= 0;  // release_slot 已在页内扣减
+      m.stats.bytes_reserved -= released_cap;
       m.stats.bucket_bytes_in_use[kind_index(page->kind)] -= id.size;
-      // bytes_reserved 以页为准重算一遍,避免"几何容量"与"envelope"两套账漂移。
-      m.recompute_in_use();
       return Status::Ok_();
     }
   }
@@ -1416,7 +1428,9 @@ device::Status VulkanPagingAllocator::reserve_pages(MemoryKind kind, u32 count) 
     }
     created.push_back(idx);
   }
-  m.recompute_in_use();
+  // 建页只增加活页计数与 resident_bytes（两者在 create_page 里已增量维护），
+  // bytes_in_use / bytes_reserved 不受影响；这里**不能**再调 recompute_in_use()，
+  // 它是对全部页的全量重算——而生产路径每帧都会 reserve 一张 staging 页。
   return Status::Ok_();
 }
 
@@ -1474,8 +1488,8 @@ void VulkanPagingAllocator::begin_frame(u64 frame_index) {
   }
 
   // 推进页空置计数:完全空置的页 +1 帧,被使用的页清零。
-  for (Impl::Page& p : m.pages) {
-    if (p.id == kNoPage) continue;
+  for (u32 idx : m.live_index) {
+    Impl::Page& p = m.pages[idx];
     const bool idle = p.live == 0 && Impl::free_bytes(p) >= p.page_size;
     p.idle_frames = idle ? (p.idle_frames + 1) : 0;
   }
@@ -1502,18 +1516,20 @@ device::Status VulkanPagingAllocator::trim() {
   // 无在途帧引用 → 整页退回 VMA(vma_free_count / evict_count 各 +1)。
   const u64 threshold = m.cfg.page_idle_frames;
   u32 evicted = 0;
-  for (u32 i = 0; i < m.pages.size(); ++i) {
+  // 只遍历活页：墓碑页可能比活页多几百倍，全量扫它就是把帧率绑在进程运行时长上。
+  for (std::size_t k = 0; k < m.live_index.size();) {
+    const u32 i = m.live_index[k];
     Impl::Page& p = m.pages[i];
-    if (p.id == kNoPage) continue;
-    if (p.live != 0) continue;                 // 还有活子块:不能退
-    if (p.in_flight) continue;                 // 有在途帧引用:不能退(M4 硬条件)
-    if (Impl::free_bytes(p) < p.page_size) continue;  // 碎片没满(理论上不会出现)
-    if (p.idle_frames < threshold) continue;   // 空置还不够久
+    if (p.live != 0) { ++k; continue; }                       // 还有活子块:不能退
+    if (p.in_flight) { ++k; continue; }                       // 有在途帧引用:不能退(M4 硬条件)
+    if (Impl::free_bytes(p) < p.page_size) { ++k; continue; } // 碎片没满(理论上不会出现)
+    if (p.idle_frames < threshold) { ++k; continue; }         // 空置还不够久
     m.free_page_storage(&p);
-    m.drop_page(i);
+    m.drop_page(i);  // drop_page 会把 i 从 live_index 里 swap-erase 掉
     ++m.stats.vma_free_count;  // 与 free_page_storage 的计数一致(纯软件态/绑定态都走这条)
     ++m.stats.evict_count;
     ++evicted;
+    // 不 ++k：swap-erase 把末元素搬到了 k 位置，要重新检查它
   }
   // 上面 free_page_storage 在绑定态已经 +1 了 vma_free_count;纯软件态也 +1。
   // 这里再 +1 会把每次淘汰记成两次 —— 于是把多记的那一份扣回来,
@@ -1521,7 +1537,6 @@ device::Status VulkanPagingAllocator::trim() {
   if (evicted > 0) {
     m.stats.vma_free_count -= evicted;
   }
-  if (evicted > 0) m.recompute_in_use();
   return Status::Ok_();
 }
 
@@ -2326,6 +2341,9 @@ VulkanPagingAllocator::allocate_image_page(const ImagePageRequest& req) {
   const u32 index = static_cast<u32>(m.pages.size() - 1);
   // 保持 "page_id == pages 下标" 的不变量(与 create_page 一致),句柄可预测。
   m.pages[index].id = index;
+  ++m.live_count;
+  m.resident_bytes += m.pages[index].page_size;
+  m.live_index.push_back(index);
   m.stats.page_count = m.live_page_count();
   // 图像页不计入桶占用(bytes_in_use/bytes_reserved 只统计桶内子块)。
   ++m.stats.allocation_count;
@@ -2370,15 +2388,8 @@ device::Status VulkanPagingAllocator::release_image_page(u32 page_id) {
   if (found == nullptr) return Status::Invalid("release_image_page: 页不存在");
   if (!found->image_bound) return Status::Invalid("release_image_page: 该页不是图像页");
 
-  // 找到下标(保持 id == 下标的不变量)
-  u32 index = 0;
-  for (u32 i = 0; i < m.pages.size(); ++i) {
-    if (m.pages[i].id == page_id) {
-      index = i;
-      break;
-    }
-  }
-  Impl::Page& p = m.pages[index];
+  // page_of 本身就是按 "page_id == 下标" 取页，下标就是 page_id —— 不必线性查找。
+  Impl::Page& p = m.pages[page_id];
   if (m.vma_ready && m.vma != VK_NULL_HANDLE && p.vma_allocation != VK_NULL_HANDLE) {
     // 同 free_page_storage:按 vma_map_count 精确还清映射再 free。
     // 少还一次 → ~VmaAllocation_T 断言;多还一次 → BlockAllocUnmap 断言。
@@ -2400,7 +2411,18 @@ device::Status VulkanPagingAllocator::release_image_page(u32 page_id) {
   p.id = kNoPage;
   p.image_bound = false;
   p.buffer_bound = false;
-  m.stats.page_count = m.live_page_count();
+  // 图像页不参与桶、也不切槽位，bytes_in_use/bytes_reserved 恒为 0，
+  // 只需把活页计数与下标表同步掉。
+  --m.live_count;
+  m.resident_bytes -= p.page_size;
+  for (std::size_t k = 0; k < m.live_index.size(); ++k) {
+    if (m.live_index[k] == page_id) {
+      m.live_index[k] = m.live_index.back();
+      m.live_index.pop_back();
+      break;
+    }
+  }
+  m.stats.page_count = m.live_count;
   ++m.stats.free_count;
   return Status::Ok_();
 }
