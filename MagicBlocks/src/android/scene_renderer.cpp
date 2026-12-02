@@ -50,6 +50,12 @@ namespace magicblocks::android {
 namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
+
+// 主相机与天空相机的投影参数**必须同源**：天空按它重建投影，两处不一致
+// 会让背景的 FOV 与场景对不上。
+constexpr float kSceneFovYDegrees = 60.0f;
+constexpr float kSceneNearPlane = 0.1f;
+constexpr float kSceneFarPlane = 100.0f;
 static_assert(sizeof(PushConstants) == 128, "push constant 必须是 128 字节");
 
 // ---- 涂鸦画布的世界尺寸与检视相机距离 ----
@@ -1936,7 +1942,8 @@ prim::Mat4 SceneRenderer::camera_view_proj(float qx, float qy, float qz, float q
   // 上面的 "surface 真实尺寸" 在抽取后由调用方算好传进来（aspect 参数）：
   // record_into 传 surface 宽高比，离屏路径传离屏图宽高比。取整/旋转的判定
   // 留在各自调用点，公式本身只有这一份。
-  const prim::Mat4 proj = prim::make_perspective(60.f * kPi / 180.f, aspect, 0.1f, 100.f);
+  const prim::Mat4 proj = prim::make_perspective(kSceneFovYDegrees * kDegToRad, aspect,
+                                                 kSceneNearPlane, kSceneFarPlane);
   if (view_out != nullptr) *view_out = view;
   return proj * view;
 }
@@ -3610,27 +3617,17 @@ bool SceneRenderer::record_pbr_scene(res::ICommandList* cmd, dev::IRenderTarget*
 
   // ---- 2) 天空盒（先画，铺满整屏）----
   if (sky_pass_ != nullptr && sky_cube_ != nullptr) {
-    // 天空盒只需要"视线朝向"，不需要平移：
-    // make_sky_view_rotation_inverse(CameraSnapshot) 从 pose 重建视图矩阵的
-    // 3x3 旋转部分（平移强制为零），从 desc 重建投影（只用到 kind / fov /
-    // near-far / viewport 宽高比）。因此这里从 record_into 算好的 view 里
-    // 把位姿拆回来：
-    //   view 第 3 列（m[12..14]）= -R^T·t  →  eye = -transpose(R3)·t
-    //   view 第 3 行（m[2],m[6],m[10]）= -f →  look = -该行
-    const float* vm = view.m;
-    const float tx = vm[12], ty = vm[13], tz = vm[14];
-    const float eye_x = -(vm[0] * tx + vm[1] * ty + vm[2] * tz);
-    const float eye_y = -(vm[4] * tx + vm[5] * ty + vm[6] * tz);
-    const float eye_z = -(vm[8] * tx + vm[9] * ty + vm[10] * tz);
-    const float fwd_x = -vm[2], fwd_y = -vm[6], fwd_z = -vm[10];
-
+    // 从真实 view 提取姿态（含 roll）：不能再把 up 写死为世界 Y，否则
+    // 俯仰/滚转后天空与模型绕不同的轴转。宽高比与主相机同源。
+    const int sky_aw = surface_width_ > 0 ? surface_width_ : width_;
+    const int sky_ah = surface_height_ > 0 ? surface_height_ : height_;
     prim::CameraSnapshot cam{};
-    cam.desc.kind = prim::ProjectionKind::Perspective;
-    cam.desc.viewport.width = width_;
-    cam.desc.viewport.height = height_;
-    cam.pose.position = prim::Vec3{eye_x, eye_y, eye_z};
-    cam.pose.target = prim::Vec3{eye_x + fwd_x, eye_y + fwd_y, eye_z + fwd_z};
-    cam.pose.up = prim::Vec3{0.0f, 1.0f, 0.0f};
+    if (!prim::make_sky_camera_from_view(view, static_cast<dev::u32>(sky_aw),
+                                         static_cast<dev::u32>(sky_ah),
+                                         kSceneFovYDegrees, kSceneNearPlane, kSceneFarPlane,
+                                         &cam)) {
+      return fail("record(sky): 无法从 view 矩阵还原天空相机姿态");
+    }
 
     prim::SkyRecordOptions opt{};
     // 与场景共用 pass → 天空盒**不**清屏、也不清深度（深度已经由上面的

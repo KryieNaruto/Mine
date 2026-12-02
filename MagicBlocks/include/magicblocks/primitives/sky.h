@@ -109,6 +109,17 @@ bool make_sky_view_rotation_inverse(const CameraSnapshot& camera, Mat4* out);
 // 同上,但从已算好的矩阵来(调用方有自己的投影实现时用)。
 bool make_sky_view_rotation_inverse(const Mat4& view, const Mat4& proj, Mat4* out);
 
+// 从真实 view 矩阵还原天空相机姿态。
+//
+// 天空只关心旋转，但 up **必须取 view 的第二行**：主相机是自由四元数，
+// 俯仰/滚转后真实 up 不再是世界 Y。硬写世界 Y 会让天空绕“扶正后”的轴转，
+// 与模型不同步（真机表现为模型和天空盒旋转不一致）。
+// viewport 宽高用于重建与主相机相同的投影宽高比。
+// out 为空 / view 的旋转部分退化 → false。
+bool make_sky_camera_from_view(const Mat4& view, u32 viewport_width, u32 viewport_height,
+                               float fov_y_degrees, float near_plane, float far_plane,
+                               CameraSnapshot* out);
+
 // ---------------------------------------------------------------- 通道描述
 
 // 渲染目标形状:管线与 pass 必须逐项兼容(颜色格式 / 有无深度 / 采样数),
