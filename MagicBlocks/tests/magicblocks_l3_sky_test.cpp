@@ -1317,3 +1317,19 @@ TEST(Sky, EquirectAutoExposureBrightensDarkScene) {
   EXPECT_TRUE(std::isfinite(exposure)) << "全黑图不得返回 NaN/inf";
   EXPECT_GT(exposure, 0.0f) << "全黑图不得返回 0 系数";
 }
+
+// 分位亮度：p99 必须接近亮部而不是均值，显示归一才有意义。
+TEST(Sky, PercentileLuminanceTracksHighlights) {
+  constexpr dev::u32 kPctW = 20;
+  constexpr dev::u32 kPctH = 10;
+  std::vector<float> rgb(static_cast<std::size_t>(kPctW) * kPctH * 3u);
+  for (std::size_t i = 0; i < rgb.size() / 3; ++i) {
+    const float v = static_cast<float>(i);
+    rgb[i * 3 + 0] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = v;
+  }
+  const float p50 = mbp::percentile_luminance_for_equirect(rgb.data(), kPctW, kPctH, 0.5f);
+  const float p99 = mbp::percentile_luminance_for_equirect(rgb.data(), kPctW, kPctH, 0.99f);
+  EXPECT_GE(p99, p50);
+  EXPECT_GT(p99, 100.0f) << "p99 应接近采样点的顶部，而不是均值";
+  EXPECT_GT(p99, p50 + 20.0f);
+}

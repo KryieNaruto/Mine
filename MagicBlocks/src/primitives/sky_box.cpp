@@ -76,6 +76,17 @@ Result<SkyBox> SkyBox::from_hdr_file(const std::string& hdr_path, u32 face_size)
     }
   }
 
+  // 显示归一：按 99% 分位亮度封顶，保证亮天空不会整片裁成 255。
+  // 只影响显示烘焙（env.faces）；IBL 仍走下面 set_hdr_source 的原始浮点源，
+  // 高频细节不受影响。暗场景的 PNG 标定通常低于这个上限，行为不变。
+  {
+    const float p99 =
+        percentile_luminance_for_equirect(hdr.rgb.data(), hdr.width, hdr.height, 0.99f);
+    if (p99 > 1e-6f) {
+      display_exposure = std::min(display_exposure, 0.98f / p99);
+    }
+  }
+
   IblEnvironment env;
   // 显示用六面：等距柱状 → face_size² RGBA8（曝光后线性→1/2.2 gamma）。
   if (auto s = equirect_to_environment(hdr.rgb.data(), hdr.width, hdr.height, face_size,

@@ -98,6 +98,23 @@ TEST(SkyBox, HdrBakesFacesAndKeepsFloatIblSource) {
   EXPECT_GT(maps.build_ms, 0.0);
 }
 
+// 亮天空的显示归一：p99 封顶后曝光必须小于 1，面像素不再整片裁到 255。
+TEST(SkyBox, HdrDisplayExposureCappedByPercentile) {
+  const fs::path dir = fresh_dir("mb_skybox_cap");
+  const fs::path hdr = dir / "bright.hdr";
+  // e=130 ⇒ 线性 2.0（E=128 是 0.5，每 +1 翻倍）。
+  write_file(hdr, flat_hdr_bytes(4, 2, 128, 128, 128, 130));
+
+  auto r = prim::SkyBox::from_hdr_file(hdr.string(), 8);
+  ASSERT_TRUE(r.ok()) << r.message();
+  const prim::SkyBox& sky = r.value();
+  EXPECT_LT(sky.display_exposure, 0.6f) << "亮天空必须被 p99 封顶";
+  EXPECT_GT(sky.display_exposure, 0.4f);
+  const std::vector<std::uint8_t>& face = sky.env.faces[0];
+  ASSERT_FALSE(face.empty());
+  EXPECT_LE(face[0], 254) << "封顶后不应整片裁到 255";
+}
+
 TEST(SkyBox, LoadPrefersHdrNextToFaceFiles) {
   const fs::path dir = fresh_dir("mb_skybox_load");
   write_file(dir / "dusk.hdr", flat_hdr_bytes(2, 1, 128, 64, 32, 136));

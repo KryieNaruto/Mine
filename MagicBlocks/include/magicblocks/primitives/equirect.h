@@ -35,6 +35,12 @@ void direction_to_equirect_uv(const float dir[3], float* u, float* v);
 // 与 auto_exposure_for_equirect 同一采样口径；全黑/空指针返回 0。
 float mean_luminance_for_equirect(const float* rgb, u32 width, u32 height);
 
+// 等距柱状浮点图亮度的分位数（Rec.709，负值/NaN 按 0；每 17 个像素取 1）。
+// percentile ∈ [0,1]（越界会夹取）。空指针/宽高为 0 → 0。
+// 用于显示归一：按 p99 封顶曝光，避免亮部整片裁白。
+float percentile_luminance_for_equirect(const float* rgb, u32 width, u32 height,
+                                        float percentile);
+
 // 自动曝光系数：按亮度均值标定，目标是 Reinhard 后平均亮度 ≈ 0.15。
 // 解 mean*e/(1+mean*e)=0.15 ⇒ e = 0.15 / (0.85*mean) ≈ 0.176470588 / mean。
 // 不用中位数：长尾场景(如室内)中位低、均值高，中位→0.5 会把亮部全推向饱和。
