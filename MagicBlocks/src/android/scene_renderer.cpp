@@ -1361,6 +1361,20 @@ bool SceneRenderer::init_material_and_scene(std::string* err) {
   if (data.vertices.empty() || data.indices.empty()) {
     return fail("init_material_and_scene: 网格工厂给出空立方体");
   }
+  // 内置演示立方体缩到 40%：天空盒是背景主角，立方体挡住太多时看不全。
+  // 只缩这一份程序化网格；加载的 OBJ 模型走各自的 catalog 路径，不受影响。
+  // 相机是固定距离（eye = 2.6·back），所以几何缩小会直接变成画面上的小立方体。
+  constexpr float kPreviewCubeScale = 0.4f;
+  for (prim::Vertex& v : data.vertices) {
+    v.position[0] *= kPreviewCubeScale;
+    v.position[1] *= kPreviewCubeScale;
+    v.position[2] *= kPreviewCubeScale;
+  }
+  // bounds 跟几何一起缩，避免包围盒/日志与顶点实际范围对不上（相机固定距离不依赖它）。
+  if (!data.bounds.empty) {
+    data.bounds.min *= kPreviewCubeScale;
+    data.bounds.max *= kPreviewCubeScale;
+  }
   const std::uint64_t vb_bytes =
       static_cast<std::uint64_t>(data.vertices.size()) * sizeof(prim::Vertex);
   const std::uint64_t ib_bytes =
@@ -2945,8 +2959,9 @@ bool SceneRenderer::set_sky_box(const std::string& cube_map_dir, const std::stri
   const prim::IblEnvironment& env = sky.env;
   if (sky.from_hdr) {
     __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
-                        "天空盒 HDR: %s %ux%u -> %u 六面，IBL 走浮点源", base_name.c_str(),
-                        env.src_width, env.src_height, sky.face_size());
+                        "天空盒 HDR: %s %ux%u -> %u 六面，IBL 走浮点源（显示曝光 %.3f）",
+                        base_name.c_str(), env.src_width, env.src_height, sky.face_size(),
+                        sky.display_exposure);
   }
 
   // CPU 侧预计算 —— 只算**环境相关**的两张表（辐照度、预滤波）。

@@ -25,6 +25,9 @@ struct SkyBox {
   std::string name;    // 场景名（不含扩展名）
   std::string source;  // 实际读取的路径（HDR 文件或面文件目录）
   bool from_hdr = false;
+  // 显示曝光：按同一场景六面 PNG（作者意图的 LDR）的平均亮度 / HDR 平均亮度标定。
+  // 没有六面 PNG（或 HDR 全黑）时为 1.0。只用于显示立方体，不影响 IBL 浮点源。
+  float display_exposure = 1.0f;
   IblEnvironment env;  // faces=显示贴图；hdr_rgb=IBL 浮点源（仅 HDR 时非空）
 
   u32 face_size() const { return env.width; }

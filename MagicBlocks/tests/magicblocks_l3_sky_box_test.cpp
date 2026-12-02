@@ -57,7 +57,7 @@ void write_file(const fs::path& path, const std::vector<std::uint8_t>& bytes) {
 TEST(SkyBox, HdrBakesFacesAndKeepsFloatIblSource) {
   const fs::path dir = fresh_dir("mb_skybox_hdr");
   const fs::path hdr = dir / "room.hdr";
-  write_file(hdr, flat_hdr_bytes(4, 2, 128, 64, 32, 136));  // 线性 (1, 0.5, 0.25)
+  write_file(hdr, flat_hdr_bytes(4, 2, 128, 64, 32, 128));  // e=128 ⇒ 线性 (0.5, 0.25, 0.125)
 
   auto r = prim::SkyBox::from_hdr_file(hdr.string(), 8);
   ASSERT_TRUE(r.ok()) << r.message();
@@ -69,7 +69,7 @@ TEST(SkyBox, HdrBakesFacesAndKeepsFloatIblSource) {
   EXPECT_EQ(sky.env.src_width, 4u);
   EXPECT_EQ(sky.env.src_height, 2u);
 
-  // 显示面：均匀输入 → 每个像素同色；R>G>B（线性 1 / 0.5 / 0.25）。
+  // 显示面：均匀输入 → 每个像素同色；R>G>B（线性 0.5 / 0.25 / 0.125）。
   for (std::uint32_t f = 0; f < res::kCubeFaceCount; ++f) {
     const std::vector<std::uint8_t>& face = sky.env.faces[f];
     ASSERT_EQ(face.size(), 8u * 8u * 4u);
