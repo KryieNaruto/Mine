@@ -426,6 +426,39 @@ TEST(SkyCubeMap, UploadsSixFacesAndValidatesWholeFace) {
   EXPECT_TRUE(reflush.ok()) << reflush.message;
 }
 
+// 回归：大面立方体必须自己预取 Staging 页。
+//
+// 先把当前 Staging 页用 4 MiB 块填满，再创建 1024² 立方体。旧实现会在
+// upload_face 的 allocate(4 MiB) 处报“当前页无空位”；修复后必须成功。
+TEST(SkyCubeMap, ReservesStagingPagesForLargeFaces) {
+  auto d = make_device();
+  ASSERT_TRUE(d.ok()) << d.message();
+  reserve_pages(*d.value(), 1);
+
+  auto* alloc = d.value()->memory_allocator();
+  ASSERT_NE(alloc, nullptr);
+
+  constexpr dev::u64 kBlock = 4ull << 20;
+  const dev::u64 page = alloc->page_size(res::MemoryKind::Staging);
+  const int blocks = page == 0 ? 4 : static_cast<int>((page + kBlock - 1) / kBlock);
+  std::vector<res::ResourceId> held;
+  for (int i = 0; i < blocks; ++i) {
+    auto r = alloc->allocate(res::MemoryKind::Staging, kBlock, 4);
+    if (!r.ok()) break;
+    held.push_back(r.value().id);
+  }
+  ASSERT_FALSE(held.empty()) << "连一块 4 MiB 都分配不出来";
+
+  constexpr dev::u32 kBigFace = 1024;
+  std::vector<std::uint8_t> face(static_cast<std::size_t>(kBigFace) * kBigFace * 4u, 0);
+  const std::uint8_t* ptrs[6] = {face.data(), face.data(), face.data(),
+                                 face.data(), face.data(), face.data()};
+  auto cube = mbp::create_cube_map_from_pixels(*d.value(), kBigFace, kBigFace, ptrs);
+  EXPECT_TRUE(cube.ok()) << "1024² 立方体必须自己预取 Staging 页：" << cube.message();
+
+  for (const auto& id : held) (void)alloc->free(id);
+}
+
 // L1:非法描述必须明确拒绝(不是"就近取一个合法的")。
 TEST(SkyCubeMap, RejectsInvalidDescriptor) {
   auto d = make_device();
