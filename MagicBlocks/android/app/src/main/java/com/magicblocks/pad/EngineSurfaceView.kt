@@ -1059,10 +1059,10 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         // 三个单轴增量依次右乘；合并成一个增量再右乘一次，
         // 节省三次归一化。
         // 环绕模式的符号是“相机反向转、物体看起来跟手”（见 accumulateFingerSample
-        // 的注释）。把这同一个增量直接用到模型上，yaw 与双指 twist 的 roll 会与
-        // 手指方向相反；pitch 的符号两种模式一致（都是“露出顶面”），不取反。
+        // 的注释）。把这个增量直接用到模型上，三个轴都会反；模型模式取它的**整体逆**
+        // （等价于共轭），左右、上下、双指扭转才会全部跟手。
         val modelMode = rotationModeValue == 1
-        val hp = deltaPitch * 0.5f
+        val hp = (if (modelMode) -deltaPitch else deltaPitch) * 0.5f
         val hy = (if (modelMode) -deltaYaw else deltaYaw) * 0.5f
         val hr = (if (modelMode) -deltaRoll else deltaRoll) * 0.5f
         val sp = sin(hp); val cp = cos(hp)
