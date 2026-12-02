@@ -11,7 +11,7 @@
 | MB11 | HDR 天空盒显示校准：同源 PNG 标定曝光 + 全立方体连续性 | review | main | claude | 4c42ac5 |
 | MB12 | 天空盒面边接缝：离屏 GPU 用例复现与修复 | review | main | claude | 00ccaf7 |
 | MB13 | 立方体贴图反查表忽略 id：所有 cube 绑定都解析到最后一个 cube | review | main | claude | c945c6d |
-| MB14 | 天空方向矩阵乘法顺序反了：inv_proj*inv_view 应为 inv_view*inv_proj | todo | main | claude | c3e83b9 |
+| MB14 | 天空方向矩阵乘法顺序反了：inv_proj*inv_view 应为 inv_view*inv_proj | review | main | claude | c80b7ba |
 | MB15 | 天空盒第二次及以后切换失败：create_cube_map_from_pixels 未预取 Staging 页 | todo | main | claude | — |
 | MB2 | 帧率上限设置界面与跨启动记忆 | done | main | claude | 1b3eba0 |
 | MB3 | 帧率上限真机/AVD 验证与证据 | done | main | claude | 4bc08cb |
@@ -22,5 +22,5 @@
 | MB8 | HDR 天空盒与 IBL 按中位亮度自动曝光 | review | main | claude | fadfff3 |
 | MB9 | 抽象 SkyBox 类：HDR → 六面显示贴图 + IBL | review | main | claude | dec47e2 |
 
-统计：todo 2 / doing 0 / review 9 / done 3
-分类：MB todo 2
+统计：todo 1 / doing 0 / review 10 / done 3
+分类：MB todo 1
