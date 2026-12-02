@@ -355,6 +355,38 @@ bool make_sky_view_rotation_inverse(const CameraSnapshot& camera, Mat4* out) {
   return make_sky_view_rotation_inverse(view, proj, out);
 }
 
+bool make_sky_camera_from_view(const Mat4& view, u32 viewport_width, u32 viewport_height,
+                               float fov_y_degrees, float near_plane, float far_plane,
+                               CameraSnapshot* out) {
+  if (out == nullptr || viewport_width == 0 || viewport_height == 0) return false;
+  const float* m = view.m;
+  // Mat4 是列主序 m[col*4+row]。所以：
+  //   - view 第 3 列（col=3）= -R^T·t  → m[12..14]
+  //   - eye = -R^T·t，按行取时步长是 4（不是 3）：eye.r = -(m[r]*tx + m[4+r]*ty + m[8+r]*tz)
+  //   - up = view 的第 2 行（row=1）→ (m[1], m[5], m[9])
+  //   - fwd = -view 的第 3 行（row=2）→ -(m[2], m[6], m[10])
+  // 不要按连续下标（m[4],m[5],m[6]）取 up：那是第 1 列，不是行。
+  const float tx = m[12], ty = m[13], tz = m[14];
+  const Vec3 eye{-(m[0] * tx + m[4] * ty + m[8] * tz),
+                 -(m[1] * tx + m[5] * ty + m[9] * tz),
+                 -(m[2] * tx + m[6] * ty + m[10] * tz)};
+  const Vec3 fwd{-m[2], -m[6], -m[10]};
+  const Vec3 up{m[1], m[5], m[9]};  // 真实 up：view 的第二行（含 roll/pitch）
+  if (length(fwd) < 1e-6f || length(up) < 1e-6f) return false;
+
+  CameraSnapshot cam{};
+  cam.desc.kind = ProjectionKind::Perspective;
+  cam.desc.fov_y_degrees = fov_y_degrees;
+  cam.desc.near_plane = near_plane;
+  cam.desc.far_plane = far_plane;
+  cam.desc.viewport = {viewport_width, viewport_height};
+  cam.pose.position = eye;
+  cam.pose.target = eye + fwd;
+  cam.pose.up = up;
+  *out = cam;
+  return true;
+}
+
 // ---------------------------------------------------------------- 通道实现
 
 namespace {

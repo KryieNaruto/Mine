@@ -776,6 +776,39 @@ TEST(Sky, InvProjRotMapsNdcWithoutFold) {
       << "左右两侧映射到了同一方向附近：NDC→方向出现折叠";
 }
 
+// 回归：从真实 view 还原天空相机必须保留 up（含 roll/pitch）。
+TEST(Sky, SkyCameraFromViewKeepsRoll) {
+  constexpr float kPi = 3.14159265358979323846f;
+  const mbp::Vec3 eye{0.7f, 1.3f, 2.4f};
+  const mbp::Vec3 target{0.0f, 0.0f, 0.0f};
+  const mbp::Vec3 up = mbp::normalize(mbp::Vec3{0.6f, 0.8f, 0.2f});  // 非世界 Y
+  const mbp::Mat4 view = mbp::make_look_at(eye, target, up);
+  const mbp::Mat4 proj =
+      mbp::make_perspective(60.0f * kPi / 180.0f, 4.0f / 3.0f, 0.1f, 100.0f);
+
+  mbp::Mat4 ref;
+  ASSERT_TRUE(mbp::make_sky_view_rotation_inverse(view, proj, &ref));
+
+  mbp::CameraSnapshot cam;
+  ASSERT_TRUE(mbp::make_sky_camera_from_view(view, 128, 96, 60.0f, 0.1f, 100.0f, &cam));
+  mbp::Mat4 got;
+  ASSERT_TRUE(mbp::make_sky_view_rotation_inverse(cam, &got));
+
+  float max_diff = 0.0f;
+  for (int i = 0; i < 16; ++i) max_diff = std::max(max_diff, std::fabs(ref.m[i] - got.m[i]));
+  EXPECT_LT(max_diff, 1e-4f) << "从 view 还原的天空相机没有保留真实 up";
+
+  // 反证：把 up 换回世界 Y 必须得到不同的矩阵（证明这组姿态能抓到这个 bug）。
+  mbp::CameraSnapshot flat = cam;
+  flat.pose.up = {0.0f, 1.0f, 0.0f};
+  mbp::Mat4 flat_m;
+  ASSERT_TRUE(mbp::make_sky_view_rotation_inverse(flat, &flat_m));
+  float flat_diff = 0.0f;
+  for (int i = 0; i < 16; ++i)
+    flat_diff = std::max(flat_diff, std::fabs(ref.m[i] - flat_m.m[i]));
+  EXPECT_GT(flat_diff, 1e-3f) << "这组姿态下世界 Y 不是真实 up，用例应能区分";
+}
+
 // 深浅/纯色判据:背景**不是一块纯色**。
 TEST(Sky, BackgroundIsNotSolidColor) {
   auto d = make_device();
