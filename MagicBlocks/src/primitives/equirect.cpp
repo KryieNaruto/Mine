@@ -3,7 +3,7 @@
 // 坐标约定与采样规则见 equirect.h。这里只做三件事:
 //   1. 面内像素 → 方向(face_pixel_direction,与 IBL 同源);
 //   2. 方向 → 等距柱状 uv → 双线性采样(u 环绕 / v 钳制);
-//   3. 逐通道 Reinhard + encode_linear_to_rgba8(与 IBL 同一套编码)。
+//   3. 曝光后线性→sRGB,即 encode_linear_to_rgba8(与 IBL 同一套编码)。
 #include "magicblocks/primitives/equirect.h"
 
 #include <algorithm>
@@ -20,10 +20,11 @@ namespace res = magicblocks::resources;
 
 constexpr double kPi = 3.14159265358979323846;
 
-// 逐通道 Reinhard。先钳到非负(负 HDR 像素按 0 处理),再压缩到 [0,1)。
+// 显示是 display-referred：曝光后直接线性→sRGB（encode_linear_to_rgba8），
+// 不做 Reinhard。Reinhard 会压暗中低调、压平亮部，夜景看起来发灰/发糊；
+// 这些 HDR 已按作者意图标定，只用曝光比例复现同场景 PNG 的观感。
 float tone_map_channel(float x, float exposure) {
-  const float t = std::max(0.0f, x) * exposure;
-  return t / (1.0f + t);
+  return std::max(0.0f, x) * exposure;
 }
 }  // namespace
 
@@ -41,6 +42,23 @@ void direction_to_equirect_uv(const float dir[3], float* u, float* v) {
   *v = static_cast<float>(0.5 - std::asin(std::clamp(y, -1.0, 1.0)) / kPi);
 }
 
+float mean_luminance_for_equirect(const float* rgb, u32 width, u32 height) {
+  if (rgb == nullptr || width == 0 || height == 0) return 0.0f;
+  // 与 auto_exposure 完全相同的采样口径：每 17 个像素取 1，Rec.709，负值/NaN 按 0。
+  constexpr std::size_t kStep = 17;
+  const std::size_t count = static_cast<std::size_t>(width) * height;
+  double sum = 0.0;
+  std::size_t samples = 0;
+  for (std::size_t i = 0; i < count; i += kStep) {
+    const float* p = rgb + i * 3u;
+    const float y = 0.2126f * std::max(0.0f, p[0]) + 0.7152f * std::max(0.0f, p[1]) +
+                    0.0722f * std::max(0.0f, p[2]);
+    sum += static_cast<double>(y);
+    ++samples;
+  }
+  return samples > 0 ? static_cast<float>(sum / static_cast<double>(samples)) : 0.0f;
+}
+
 // 自动曝光:按**亮度均值**标定,目标是 Reinhard 之后平均亮度 ≈ 0.15。
 //
 // 为什么不用中位数:室内/长尾场景里绝大多数像素很暗、少数亮部很高,中位数会
@@ -56,23 +74,19 @@ float auto_exposure_for_equirect(const float* rgb, u32 width, u32 height) {
   if (rgb == nullptr || width == 0 || height == 0) return 1.0f;
 
   // 固定步长采样:每 17 个像素取 1,Rec.709 亮度,负值/NaN 按 0。
+  // 均值与自动曝光的采样口径由 mean_luminance_for_equirect 单点维护。
+  const float mean = mean_luminance_for_equirect(rgb, width, height);
+
+  // 峰值单独扫一遍：同样步长、同样 max(0,·) 与 Rec.709。
   constexpr std::size_t kStep = 17;
   const std::size_t count = static_cast<std::size_t>(width) * height;
-  double sum = 0.0;
-  std::size_t samples = 0;
   float peak = 0.0f;
   for (std::size_t i = 0; i < count; i += kStep) {
     const float* p = rgb + i * 3u;
-    // 负值与 NaN 视作 0(std::max(0,x) 对 NaN 也返回 0)。
-    const float r = std::max(0.0f, p[0]);
-    const float g = std::max(0.0f, p[1]);
-    const float b = std::max(0.0f, p[2]);
-    const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-    sum += static_cast<double>(y);
-    ++samples;
+    const float y = 0.2126f * std::max(0.0f, p[0]) + 0.7152f * std::max(0.0f, p[1]) +
+                    0.0722f * std::max(0.0f, p[2]);
     if (y > peak) peak = y;
   }
-  const float mean = samples > 0 ? static_cast<float>(sum / static_cast<double>(samples)) : 0.0f;
 
   // 解 Reinhard 目标:mean*e/(1+mean*e) = TARGET ⇒ e = TARGET / ((1-TARGET)*mean)。
   constexpr float kTargetMean = 0.15f;  // = 0.176470588 / mean
@@ -131,10 +145,23 @@ Status equirect_to_environment(const float* rgb, u32 width, u32 height, u32 face
     for (u32 ty = 0; ty < face_size; ++ty) {
       for (u32 tx = 0; tx < face_size; ++tx) {
         // 面内像素中心 → [-1,1] → 方向(与 build_ibl_* 的取向逐字一致)。
-        const float u_face =
+        float u_face =
             (static_cast<float>(tx) + 0.5f) / static_cast<float>(face_size) * 2.f - 1.f;
-        const float v_face =
+        float v_face =
             (static_cast<float>(ty) + 0.5f) / static_cast<float>(face_size) * 2.f - 1.f;
+        // 面边 texel 取在**精确的边界方向**（±1），不是中心内缩半个 texel。
+        // 相邻两面的公共边于是采到同一个方向、颜色逐字节一致；硬件无缝过滤
+        // 跨面插值时不会因为两侧 texel 覆盖不同内容而出现直线接缝。
+        if (tx == 0) {
+          u_face = -1.0f;
+        } else if (tx + 1 == face_size) {
+          u_face = 1.0f;
+        }
+        if (ty == 0) {
+          v_face = -1.0f;
+        } else if (ty + 1 == face_size) {
+          v_face = 1.0f;
+        }
         float dir[3];
         face_pixel_direction(f, u_face, v_face, dir);
 

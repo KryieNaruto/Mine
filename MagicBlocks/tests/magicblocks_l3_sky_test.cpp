@@ -957,11 +957,11 @@ TEST(Sky, EquirectBakesCubeFromHdr) {
   EXPECT_EQ(env.width, 32u);
   EXPECT_EQ(env.height, 32u);
 
-  // 亮盘方向 = +X 面中心 → 该面中心像素必须是亮的(线性 100 经 Reinhard
-  // 0.990、gamma 后约 254/255)。
+  // 亮盘方向 = +X 面中心 → 该面中心像素必须是亮的(线性 100 曝光后线性→gamma
+  // 约 254/255)。
   const std::size_t center = (static_cast<std::size_t>(16) * 32u + 16u) * 4u;
   EXPECT_GE(env.faces[0][center], 180) << "亮盘方向的中心像素必须显著高于暗背景";
-  // 远离亮盘的角落是暗背景:0.02 经 Reinhard + 1/2.2 gamma 约 43/255。
+  // 远离亮盘的角落是暗背景:0.02 经 gamma 约 43/255。
   EXPECT_LE(env.faces[0][0], 50) << "远离亮盘的像素必须是暗背景";
 
   // 缝检查:相邻方向在等距柱状上连续,烘出来不应有台阶。
@@ -981,6 +981,81 @@ TEST(Sky, EquirectBakesCubeFromHdr) {
   }
 }
 
+// 全立方体解析对照：整张等距柱状图由一条**方向→颜色**的解析函数生成，
+// 烘完后逐个 texel 用同一个函数复算。它同时覆盖六面朝向、面内 uv、等距柱
+// 接缝（u=0/1 环绕）和四条面边——任何一处写反/镜像/接缝都会让某些 texel 超差。
+TEST(Sky, EquirectCubeMatchesAnalyticPanorama) {
+  constexpr dev::u32 kHdrW = 256;
+  constexpr dev::u32 kHdrH = 128;
+  constexpr dev::u32 kFace = 32;
+  constexpr double kPi = 3.14159265358979323846;
+
+  auto analytic = [](float u, float v, float out[3]) {
+    out[0] = 0.5f + 0.4f * std::sin(2.0f * static_cast<float>(kPi) * 8.0f * u);
+    out[1] = 0.5f + 0.4f * std::sin(2.0f * static_cast<float>(kPi) * 6.0f * v);
+    out[2] = 0.5f + 0.3f * std::cos(2.0f * static_cast<float>(kPi) * 13.0f * u);
+  };
+
+  std::vector<float> hdr(static_cast<std::size_t>(kHdrW) * kHdrH * 3u, 0.0f);
+  for (dev::u32 y = 0; y < kHdrH; ++y) {
+    for (dev::u32 x = 0; x < kHdrW; ++x) {
+      const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kHdrW);
+      const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kHdrH);
+      float color[3];
+      analytic(u, v, color);
+      float* px = &hdr[(static_cast<std::size_t>(y) * kHdrW + x) * 3u];
+      px[0] = color[0];
+      px[1] = color[1];
+      px[2] = color[2];
+    }
+  }
+
+  mbp::IblEnvironment env;
+  const dev::Status st =
+      mbp::equirect_to_environment(hdr.data(), kHdrW, kHdrH, kFace, 1.0f, &env);
+  ASSERT_TRUE(st.ok()) << st.message;
+  ASSERT_TRUE(env.valid());
+
+  for (dev::u32 f = 0; f < res::kCubeFaceCount; ++f) {
+    for (dev::u32 ty = 0; ty < kFace; ++ty) {
+      for (dev::u32 tx = 0; tx < kFace; ++tx) {
+        float u_face =
+            (static_cast<float>(tx) + 0.5f) / static_cast<float>(kFace) * 2.0f - 1.0f;
+        float v_face =
+            (static_cast<float>(ty) + 0.5f) / static_cast<float>(kFace) * 2.0f - 1.0f;
+        // 与 equirect_to_environment 同样的边界语义：面边 texel 取精确边界方向
+        // （±1），使相邻两面在公共边上采到同一方向。
+        if (tx == 0) {
+          u_face = -1.0f;
+        } else if (tx + 1 == kFace) {
+          u_face = 1.0f;
+        }
+        if (ty == 0) {
+          v_face = -1.0f;
+        } else if (ty + 1 == kFace) {
+          v_face = 1.0f;
+        }
+        float dir[3];
+        mbp::face_pixel_direction(f, u_face, v_face, dir);
+        float eu = 0.0f, ev = 0.0f;
+        mbp::direction_to_equirect_uv(dir, &eu, &ev);
+        float color[3];
+        analytic(eu, ev, color);
+        std::uint8_t expected[4] = {};
+        mbp::encode_linear_to_rgba8(color, expected);
+        const std::size_t idx =
+            (static_cast<std::size_t>(ty) * kFace + tx) * 4u;
+        for (int c = 0; c < 3; ++c) {
+          const int diff = std::abs(static_cast<int>(env.faces[f][idx + c]) -
+                                    static_cast<int>(expected[c]));
+          EXPECT_LE(diff, 2) << "face " << f << " texel (" << tx << "," << ty
+                             << ") 通道 " << c << " 与解析值偏 " << diff;
+        }
+      }
+    }
+  }
+}
+
 // 自动曝光:亮度均值映射到 0.15 —— 室内暗场景(exposure 传 0)必须被显著提亮,
 // 而不是像固定 Reinhard 那样整片发黑。
 TEST(Sky, EquirectAutoExposureBrightensDarkScene) {
@@ -996,7 +1071,7 @@ TEST(Sky, EquirectAutoExposureBrightensDarkScene) {
   ASSERT_TRUE(st.ok()) << st.message;
   ASSERT_TRUE(env.valid());
 
-  // t = 0.02 * 8.82 ≈ 0.176 → Reinhard 0.15 → gamma(1/2.2) ≈ 0.42 → 约 108/255。
+  // t = 0.02 * 8.82 ≈ 0.176 → gamma(1/2.2) → 0.457 → 约 116/255。
   // 断言面 0 的字节平均值 >= 100（留足余量，同时远高于固定曝光的 ~43）。
   const std::vector<std::uint8_t>& face = env.faces[0];
   std::uint64_t sum = 0;

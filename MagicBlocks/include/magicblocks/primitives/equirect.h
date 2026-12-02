@@ -31,6 +31,10 @@ using device::u32;
 // 方向(单位向量)→ 等距柱状 uv,u 环绕、v 钳制由调用方负责。
 void direction_to_equirect_uv(const float dir[3], float* u, float* v);
 
+// 等距柱状浮点图的平均亮度（Rec.709，负值/NaN 按 0；每 17 个像素取 1）。
+// 与 auto_exposure_for_equirect 同一采样口径；全黑/空指针返回 0。
+float mean_luminance_for_equirect(const float* rgb, u32 width, u32 height);
+
 // 自动曝光系数：按亮度均值标定，目标是 Reinhard 后平均亮度 ≈ 0.15。
 // 解 mean*e/(1+mean*e)=0.15 ⇒ e = 0.15 / (0.85*mean) ≈ 0.176470588 / mean。
 // 不用中位数：长尾场景(如室内)中位低、均值高，中位→0.5 会把亮部全推向饱和。
@@ -43,8 +47,8 @@ float auto_exposure_for_equirect(const float* rgb, u32 width, u32 height);
 // 等距柱状线性 HDR(width*height*3,行优先,首行 = 顶部)→ 六面 RGBA8 环境。
 //
 // 采样:u 环绕、v 钳制、双线性;每面 face_size×face_size。
-// 亮度:逐通道 t = max(x,0)*exposure, y = t/(1+t)(Reinhard),再走与 IBL 完全
-// 相同的 encode_linear_to_rgba8(1/2.2 gamma + 上限钳制)。
+// 亮度:逐通道 t = max(x,0)*exposure,再走与 IBL 完全相同的
+// encode_linear_to_rgba8(1/2.2 gamma + 上限钳制)。不做 Reinhard。
 //
 // exposure <= 0(含 NaN)解释为 **auto**：用 auto_exposure_for_equirect 按亮度
 // 均值求系数。exposure > 0 时行为与以前完全一致(既有用例传 1.0,逐字节不变)。

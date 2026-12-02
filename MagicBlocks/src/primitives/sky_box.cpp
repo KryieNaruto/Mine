@@ -1,7 +1,10 @@
 // MagicBlocks —— SkyBox：HDR/六面 PNG → 显示立方体 + IBL 输入（纯 CPU）
 #include "magicblocks/primitives/sky_box.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <utility>
 #include <vector>
@@ -18,6 +21,37 @@ namespace fs = std::filesystem;
 
 namespace {
 std::string file_stem(const std::string& path) { return fs::path(path).stem().string(); }
+
+float srgb8_to_linear(std::uint8_t v) {
+  const float s = static_cast<float>(v) / 255.0f;
+  return s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+}
+
+// 同一场景六面 PNG 的线性亮度均值（作者意图的显示基准）。
+// 六面不齐/任一解码失败 → false（调用方退回 1.0 曝光，不影响 HDR 加载）。
+bool face_png_mean_linear(const std::string& dir, const std::string& base, float* out) {
+  if (out == nullptr) return false;
+  const CubeFacePaths paths{dir, base};
+  double sum = 0.0;
+  std::size_t samples = 0;
+  for (u32 f = 0; f < res::kCubeFaceCount; ++f) {
+    magicblocks::ImageRgba8 img;
+    std::string err;
+    if (!magicblocks::read_png_rgba8(paths.path(static_cast<res::CubeFace>(f)), &img, &err)) {
+      return false;
+    }
+    for (std::size_t i = 0; i + 3 < img.pixels.size(); i += 4) {
+      const float r = srgb8_to_linear(img.pixels[i + 0]);
+      const float g = srgb8_to_linear(img.pixels[i + 1]);
+      const float b = srgb8_to_linear(img.pixels[i + 2]);
+      sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      ++samples;
+    }
+  }
+  if (samples == 0) return false;
+  *out = static_cast<float>(sum / static_cast<double>(samples));
+  return true;
+}
 }  // namespace
 
 Result<SkyBox> SkyBox::from_hdr_file(const std::string& hdr_path, u32 face_size) {
@@ -27,11 +61,25 @@ Result<SkyBox> SkyBox::from_hdr_file(const std::string& hdr_path, u32 face_size)
   }
   const res::HdrImage& hdr = img.value();
 
+  // 显示曝光：用同一目录/同名的六面 PNG 标定——它们是作者意图的 LDR 呈现
+  // （HDR 的均值比 PNG 高好几倍，按 HDR 均值自动曝光会把黄昏/夜景拉成同一种灰）。
+  float display_exposure = 1.0f;
+  {
+    const fs::path p(hdr_path);
+    float png_mean = 0.0f;
+    if (face_png_mean_linear(p.parent_path().string(), p.stem().string(), &png_mean)) {
+      const float hdr_mean =
+          mean_luminance_for_equirect(hdr.rgb.data(), hdr.width, hdr.height);
+      if (png_mean > 0.0f && hdr_mean > 1e-6f) {
+        display_exposure = std::clamp(png_mean / hdr_mean, 1e-3f, 1e3f);
+      }
+    }
+  }
+
   IblEnvironment env;
-  // 显示用六面：等距柱状 → face_size² RGBA8（Reinhard + 1/2.2 gamma）。
-  // exposure 传 0 = 自动，与 IBL 浮点源用同一个按亮度均值标定的系数。
-  if (auto s = equirect_to_environment(hdr.rgb.data(), hdr.width, hdr.height, face_size, 0.0f,
-                                       &env);
+  // 显示用六面：等距柱状 → face_size² RGBA8（曝光后线性→1/2.2 gamma）。
+  if (auto s = equirect_to_environment(hdr.rgb.data(), hdr.width, hdr.height, face_size,
+                                       display_exposure, &env);
       !s.ok()) {
     return Status::Invalid("SkyBox: HDR → 六面失败: " + hdr_path + "（" + s.message + "）");
   }
@@ -45,6 +93,7 @@ Result<SkyBox> SkyBox::from_hdr_file(const std::string& hdr_path, u32 face_size)
   box.name = file_stem(hdr_path);
   box.source = hdr_path;
   box.from_hdr = true;
+  box.display_exposure = display_exposure;
   box.env = std::move(env);
   return box;
 }
