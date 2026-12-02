@@ -279,7 +279,12 @@ bool make_sky_view_rotation_inverse(const Mat4& view, const Mat4& proj, Mat4* ou
   const Mat4 inv_proj = proj.inverse(&proj_ok);
   if (!view_ok || !proj_ok) return false;
 
-  const Mat4 m = inv_proj * inv_view;
+  // 顺序必须是 inv_view * inv_proj：Mat4 是列向量约定（C=A*B 先 B 后 A），
+  // 而着色器里 mul(vec4, M) 等价于 M * vec4。
+  // 写成 inv_proj * inv_view 会让 NDC→方向映射跨原点翻转：yaw≠0 时屏幕
+  // 左右两侧落到相反半球，翻转线是一条 1px 硬边（表现为天空盒“接缝”），
+  // 且中心方向也不是相机朝向。yaw=0 恰好看不出，所以长期没暴露。
+  const Mat4 m = inv_view * inv_proj;
   std::memcpy(out->m, m.m, sizeof(out->m));
   return true;
 }
