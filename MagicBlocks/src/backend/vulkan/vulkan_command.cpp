@@ -379,8 +379,12 @@ Status VulkanCommandList::remember_cube_map(const ResourceId& cube, ICubeMap* cu
   // 立方体贴图的句柄 page_id 是保留值 0xFFFFFFFC(不是 kInvalidPage),valid() 为真;
   // 这里要求显式非空页号,免得把"无效句柄"登记成一张表项。
   if (cube.page_id == ResourceId::kInvalidPage || cube_obj == nullptr) return Status::Ok_();
+  // **不能按 (page_id, offset) 匹配**:所有 cube map 共用
+  // page_id=0xFFFFFFFC、offset=0(见 vulkan_cubemap.cpp),唯一身份是 id。
+  // 按 page/offset 会让所有 cube 折叠成一个表项,后注册的覆盖先注册的,
+  // 于是任何句柄都反查到"最后创建的那张 cube"。这里必须比较完整句柄。
   for (auto& kv : cube_maps_) {
-    if (kv.first.page_id == cube.page_id && kv.first.offset == cube.offset) {
+    if (kv.first == cube) {
       kv.second = cube_obj;
       return Status::Ok_();
     }
@@ -391,8 +395,10 @@ Status VulkanCommandList::remember_cube_map(const ResourceId& cube, ICubeMap* cu
 
 ICubeMap* VulkanCommandList::cube_map_at(const ResourceId& id) const {
   if (!id.valid()) return nullptr;
+  // 同 remember_cube_map:所有 cube 的 page_id/offset 都相同,必须按完整句柄比较,
+  // 否则每次都会命中最后注册的那张 cube。
   for (const auto& kv : cube_maps_) {
-    if (kv.first.page_id == id.page_id && kv.first.offset == id.offset) return kv.second;
+    if (kv.first == id) return kv.second;
   }
   return nullptr;
 }

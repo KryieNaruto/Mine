@@ -365,6 +365,24 @@ std::unique_ptr<SyntheticCube> make_synthetic_cube(dev::IRenderDevice& device) {
   return s;
 }
 
+// 六面同色的立方体（RGBA8，16²）。用于断言"绑哪张就采样哪张"。
+std::unique_ptr<res::ICubeMap> make_solid_cube(dev::IRenderDevice& device,
+                                               std::uint8_t r, std::uint8_t g,
+                                               std::uint8_t b) {
+  std::vector<std::uint8_t> face(static_cast<std::size_t>(kFaceSize) * kFaceSize * 4u);
+  for (std::size_t i = 0; i + 3 < face.size(); i += 4) {
+    face[i + 0] = r; face[i + 1] = g; face[i + 2] = b; face[i + 3] = 255;
+  }
+  const std::uint8_t* ptrs[6] = {face.data(), face.data(), face.data(),
+                                 face.data(), face.data(), face.data()};
+  auto r2 = mbp::create_cube_map_from_pixels(device, kFaceSize, kFaceSize, ptrs);
+  if (!r2.ok()) {
+    ADD_FAILURE() << "create_cube_map_from_pixels(solid) 失败: " << r2.message();
+    return nullptr;
+  }
+  return r2.take();
+}
+
 }  // namespace
 
 // L1:立方体贴图上传统一口径 —— 面序、整面长度、未上传面的可观测性。
@@ -530,6 +548,33 @@ TEST(Sky, Deterministic) {
   ASSERT_EQ(a.px.size(), b.px.size());
   EXPECT_EQ(std::memcmp(a.px.data(), b.px.data(), a.px.size()), 0)
       << "两次渲染必须逐字节相同(离屏确定性是 golden 的前提)";
+}
+
+// 回归：反查表曾只按 (page_id, offset) 匹配，而所有 cube 这两个字段相同，
+// 于是 bind_sampled_cube(红 cube) 实际绑到了**最后创建**的蓝 cube。
+// 判据：先建红 A、后建蓝 B，天空通道绑定 A 渲染 → 背景必须是红。
+TEST(Sky, BindsRequestedCubeNotLastRegistered) {
+  auto d = make_device();
+  ASSERT_TRUE(d.ok()) << d.message();
+  reserve_pages(*d.value(), 2);
+
+  auto red = make_solid_cube(*d.value(), 255, 0, 0);
+  ASSERT_NE(red, nullptr);
+  // 故意在红 cube 之后创建蓝 cube：它会在设备资源表里排在最后，
+  // 旧实现的反查会把所有绑定都解析成它。
+  auto blue = make_solid_cube(*d.value(), 0, 0, 255);
+  ASSERT_NE(blue, nullptr);
+
+  const auto cam = make_camera({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f});
+  const Render out = render_frame(*d.value(), red.get(), cam, true);
+  ASSERT_TRUE(out.ok) << out.error;
+  ASSERT_EQ(out.px.size(), static_cast<std::size_t>(kW) * kH * 4u);
+  EXPECT_EQ(out.validation_errors, 0u);
+
+  const std::size_t c = (static_cast<std::size_t>(kH / 2) * kW + kW / 2) * 4u;
+  EXPECT_GT(out.px[c + 0], 200) << "绑红 cube 时背景必须偏红";
+  EXPECT_LT(out.px[c + 1], 60);
+  EXPECT_LT(out.px[c + 2], 60) << "若背景是蓝的，说明绑定被解析到了最后注册的 cube";
 }
 
 // 六个面内容不同:六个方向看过去颜色不同(证明"一面贴六遍"这种接线错误会被抓到)。
