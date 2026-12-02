@@ -16,7 +16,7 @@
 | MB16 | 天空盒与模型旋转不一致：record_pbr_scene 重建天空相机时把 up 写死为世界 Y | review | main | claude | 7dfb4f7 |
 | MB17 | 旋转方式两种：环绕（相机转）与旋转模型（相机不动） | review | main | claude | a6dcf4f |
 | MB18 | 旋转手感：环绕改转台式、旋转模型改视角轴（左乘+共轭） | review | main | claude | 0263fc1 |
-| MB19 | 天空盒显示归一：按 99% 分位亮度封顶曝光，避免亮天空整片裁白；IBL 仍用原始浮点源 | todo | main | claude | — |
+| MB19 | 天空盒显示归一：按 99% 分位亮度封顶曝光，避免亮天空整片裁白；IBL 仍用原始浮点源 | review | main | claude | 21d5132 |
 | MB2 | 帧率上限设置界面与跨启动记忆 | done | main | claude | 1b3eba0 |
 | MB3 | 帧率上限真机/AVD 验证与证据 | done | main | claude | 4bc08cb |
 | MB4 | 修复天空盒选择失败：反射系统把同号异类 binding 误判为自相矛盾 | review | main | claude | 9e414e7 |
@@ -26,5 +26,5 @@
 | MB8 | HDR 天空盒与 IBL 按中位亮度自动曝光 | review | main | claude | fadfff3 |
 | MB9 | 抽象 SkyBox 类：HDR → 六面显示贴图 + IBL | review | main | claude | dec47e2 |
 
-统计：todo 1 / doing 0 / review 14 / done 3
-分类：MB todo 1
+统计：todo 0 / doing 0 / review 15 / done 3
+分类：
