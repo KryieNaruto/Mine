@@ -15,6 +15,7 @@
 | MB6 | 天空盒显示改为从 HDR 环境生成并走现有 SkyPass 反射管线 | review | main | claude | 1b95246 |
 | MB7 | IBL 辐照度/预滤波改从 HDR 输入计算并保留高频 | review | main | claude | a95ab19 |
 | MB8 | HDR 天空盒与 IBL 按中位亮度自动曝光 | review | main | claude | fadfff3 |
+| MB9 | 抽象 SkyBox 类：HDR → 六面显示贴图 + IBL | doing | main | claude | — |
 
-统计：todo 0 / doing 0 / review 5 / done 3
-分类：
+统计：todo 0 / doing 1 / review 5 / done 3
+分类：MB doing 1
