@@ -8,7 +8,7 @@
 | ID | 任务 | 状态 | 基线 | 负责人 | 提交 |
 |---|---|---|---|---|---|
 | MB1 | 引擎渲染节拍支持帧率上限（60–240，默认 120） | done | main | claude | 16c309e |
-| MB11 | HDR 天空盒显示校准：同源 PNG 标定曝光 + 全立方体连续性 | doing | main | claude | — |
+| MB11 | HDR 天空盒显示校准：同源 PNG 标定曝光 + 全立方体连续性 | review | main | claude | 4c42ac5 |
 | MB2 | 帧率上限设置界面与跨启动记忆 | done | main | claude | 1b3eba0 |
 | MB3 | 帧率上限真机/AVD 验证与证据 | done | main | claude | 4bc08cb |
 | MB4 | 修复天空盒选择失败：反射系统把同号异类 binding 误判为自相矛盾 | review | main | claude | 9e414e7 |
@@ -18,5 +18,5 @@
 | MB8 | HDR 天空盒与 IBL 按中位亮度自动曝光 | review | main | claude | fadfff3 |
 | MB9 | 抽象 SkyBox 类：HDR → 六面显示贴图 + IBL | review | main | claude | dec47e2 |
 
-统计：todo 0 / doing 1 / review 6 / done 3
-分类：MB doing 1
+统计：todo 0 / doing 0 / review 7 / done 3
+分类：
