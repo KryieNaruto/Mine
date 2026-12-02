@@ -21,6 +21,7 @@ using mbp::Vec3;
 namespace {
 
 constexpr float kEps = 1e-4f;
+constexpr float kPi = 3.14159265358979323846f;
 
 bool near_eq(float a, float b, float eps = kEps) { return std::fabs(a - b) <= eps; }
 bool near_eq(const Vec3& a, const Vec3& b, float eps = kEps) {
@@ -384,6 +385,29 @@ TEST(Math, QuaternionRotationMatchesAxisRotation) {
   const Mat4 r = mbp::make_rotation_quat(0.0f, s, 0.0f, c);
   const auto x_axis = r.transform_direction(Vec3{1, 0, 0});
   EXPECT_TRUE(near_eq(x_axis, Vec3{0.0f, 0.0f, -1.0f}, 1e-4f));
+}
+
+// 模型旋转与相机旋转必须共用同一套四元数→矩阵口径。
+TEST(Camera, QuaternionRotationMatchesCameraAxes) {
+  const mbp::Mat4 id = mbp::make_rotation_from_quaternion(0.0f, 0.0f, 0.0f, 1.0f);
+  for (int i = 0; i < 16; ++i) {
+    EXPECT_NEAR(id.m[i], (i % 5 == 0) ? 1.0f : 0.0f, 1e-6f);
+  }
+
+  const float s = std::sin(45.0f * kPi / 180.0f);
+  const float c = std::cos(45.0f * kPi / 180.0f);
+  const mbp::Mat4 ry = mbp::make_rotation_from_quaternion(0.0f, s, 0.0f, c);
+  const mbp::Vec3 ex = ry.transform_direction({1.0f, 0.0f, 0.0f});
+  const mbp::Vec3 ez = ry.transform_direction({0.0f, 0.0f, 1.0f});
+  EXPECT_NEAR(ex.x, 0.0f, 1e-5f);
+  EXPECT_NEAR(ex.y, 0.0f, 1e-5f);
+  EXPECT_NEAR(ex.z, -1.0f, 1e-5f);
+  EXPECT_NEAR(ez.x, 1.0f, 1e-5f);
+  EXPECT_NEAR(ez.z, 0.0f, 1e-5f);
+
+  // 非单位长度会归一化：2q 与 q 等价。
+  const mbp::Mat4 ry2 = mbp::make_rotation_from_quaternion(0.0f, 2.0f * s, 0.0f, 2.0f * c);
+  for (int i = 0; i < 16; ++i) EXPECT_NEAR(ry.m[i], ry2.m[i], 1e-5f);
 }
 
 TEST(Math, TrsComposesInOrder) {

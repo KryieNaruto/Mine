@@ -337,6 +337,17 @@ Java_com_magicblocks_pad_MbRenderer_nativeSetPlayMode(JNIEnv* env, jclass, jlong
   return JNI_TRUE;
 }
 
+// 旋转方式：0 = 环绕（相机转），1 = 旋转模型（相机固定、模型转）。
+// 与 nativeSetPlayMode 同口径：只转交整数，不做任何模式名解释。
+JNIEXPORT jboolean JNICALL
+Java_com_magicblocks_pad_MbRenderer_nativeSetRotationMode(JNIEnv*, jclass, jlong handle,
+                                                          jint mode) {
+  auto* r = unpack(handle);
+  if (!r) return JNI_FALSE;
+  r->set_rotation_mode(static_cast<int>(mode));
+  return JNI_TRUE;
+}
+
 // 当前模式 id（"none" / "sketch" / ...）。
 JNIEXPORT jstring JNICALL
 Java_com_magicblocks_pad_MbRenderer_nativePlayMode(JNIEnv* env, jclass, jlong handle) {

@@ -1796,6 +1796,10 @@ bool SceneRenderer::content_unchanged(float qx, float qy, float qz, float qw, fl
   return same;
 }
 
+void SceneRenderer::set_rotation_mode(int mode) {
+  rotation_mode_.store(mode == 1 ? 1 : 0, std::memory_order_relaxed);
+}
+
 // 相机公式的**单一来源**（t52 D9）。
 //
 // 抽出来的理由不是"复用"，而是**证据的可迁移性**：离屏对比图要能代表 pad 上的
@@ -1964,22 +1968,48 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   const int aw = surface_width_ > 0 ? surface_width_ : width_;
   const int ah = surface_height_ > 0 ? surface_height_ : height_;
   const float aspect = static_cast<float>(aw) / static_cast<float>(ah);
+  // 模式 1：相机固定在默认视角（q=identity 会走 quat_rotate_home），手势四元数
+  // 改用于旋转模型。涂鸦玩法有自己的相机语义，不受这个模式影响。
+  const bool model_rotation =
+      rotation_mode_.load(std::memory_order_relaxed) == 1 && play_mode_ != "sketch";
+  const float cam_qx = model_rotation ? 0.0f : qx;
+  const float cam_qy = model_rotation ? 0.0f : qy;
+  const float cam_qz = model_rotation ? 0.0f : qz;
+  const float cam_qw = model_rotation ? 1.0f : qw;
+
   prim::Mat4 view;
   const prim::Mat4 view_proj =
-      camera_view_proj(qx, qy, qz, qw, scale, pan_x, pan_y, aspect, &view);
+      camera_view_proj(cam_qx, cam_qy, cam_qz, cam_qw, scale, pan_x, pan_y, aspect, &view);
 
   // 记住本帧的姿态：触摸求交必须复用**同一个相机**，否则"手指点在 A、
   // 笔画出现在 B"。sync_session_camera 用与上面完全相同的公式重建相机。
   //
   // 【注意顺序】必须放在 PBR 分支之前：PBR 分支提前 return，漏掉这段会让
   // 触摸求交读到上一帧的姿态（表现为笔迹整体偏移一点，很难看出来）。
-  last_q_[0] = qx;
-  last_q_[1] = qy;
-  last_q_[2] = qz;
-  last_q_[3] = qw;
+  last_q_[0] = cam_qx;
+  last_q_[1] = cam_qy;
+  last_q_[2] = cam_qz;
+  last_q_[3] = cam_qw;
   last_scale_ = scale;
   last_pan_[0] = pan_x;
   last_pan_[1] = pan_y;
+
+  // 旋转模型模式：相机不动，模型绕自身中心转；环绕模式恢复单位阵。
+  // upload_material_instance 只在 pbr_instance_dirty_ 时上传，所以这里
+  // 必须比较出真实变化再置脏（模型模式每帧都变，环绕模式只在切回时变一次）。
+  {
+    const prim::Mat4 item_world =
+        model_rotation ? prim::make_rotation_from_quaternion(qx, qy, qz, qw)
+                       : prim::Mat4::identity();
+    bool changed = false;
+    for (SceneItem& item : scene_items_) {
+      if (std::memcmp(item.world.m, item_world.m, sizeof(item_world.m)) != 0) {
+        item.world = item_world;
+        changed = true;
+      }
+    }
+    if (changed) pbr_instance_dirty_ = true;
+  }
 
   // ============================== PBR 通路 ==============================
   //
@@ -3865,6 +3895,7 @@ std::string SceneRenderer::status_text() const {
   s += " rot=" + std::to_string(rotation_deg_);
   s += " model=" + (model_ ? model_name_ : std::string("cube"));
   s += " play=" + play_mode_;
+  s += rotation_mode() == 1 ? " rotmode=model" : " rotmode=orbit";
   // IBL 来源必须能在现场一眼看到：用户报"金属不对"时，第一个要排除的就是
   // "他其实在看中性占位环境而不是自己选的天空盒"。
   s += neutral_ibl_active_ ? " ibl=neutral" : " ibl=skybox";

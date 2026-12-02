@@ -1648,6 +1648,17 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         return ok
     }
 
+    /**
+     * 切旋转方式：0 = 环绕（相机转），1 = 旋转模型（相机固定、模型转）。
+     * 返回 true 表示引擎已接受。
+     */
+    fun setRotationMode(mode: Int): Boolean {
+        stopMotion()
+        val ok = session.setRotationMode(mode)
+        if (ok) requestRender()
+        return ok
+    }
+
     /** 手上正在画的那根手指（-1 = 没有）。多指时只认第一根，避免两笔打架。 */
     private var sketchActivePointer = -1
 
