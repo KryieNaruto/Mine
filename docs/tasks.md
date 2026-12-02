@@ -13,7 +13,7 @@
 | MB13 | 立方体贴图反查表忽略 id：所有 cube 绑定都解析到最后一个 cube | review | main | claude | c945c6d |
 | MB14 | 天空方向矩阵乘法顺序反了：inv_proj*inv_view 应为 inv_view*inv_proj | review | main | claude | c80b7ba |
 | MB15 | 天空盒第二次及以后切换失败：create_cube_map_from_pixels 未预取 Staging 页 | review | main | claude | 784f7f4 |
-| MB16 | 天空盒与模型旋转不一致：record_pbr_scene 重建天空相机时把 up 写死为世界 Y | todo | main | claude | — |
+| MB16 | 天空盒与模型旋转不一致：record_pbr_scene 重建天空相机时把 up 写死为世界 Y | review | main | claude | 7dfb4f7 |
 | MB17 | 旋转方式两种：环绕（相机转）与旋转模型（相机不动） | todo | main | claude | — |
 | MB2 | 帧率上限设置界面与跨启动记忆 | done | main | claude | 1b3eba0 |
 | MB3 | 帧率上限真机/AVD 验证与证据 | done | main | claude | 4bc08cb |
@@ -24,5 +24,5 @@
 | MB8 | HDR 天空盒与 IBL 按中位亮度自动曝光 | review | main | claude | fadfff3 |
 | MB9 | 抽象 SkyBox 类：HDR → 六面显示贴图 + IBL | review | main | claude | dec47e2 |
 
-统计：todo 2 / doing 0 / review 11 / done 3
-分类：MB todo 2
+统计：todo 1 / doing 0 / review 12 / done 3
+分类：MB todo 1
