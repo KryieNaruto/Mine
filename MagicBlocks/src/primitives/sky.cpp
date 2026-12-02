@@ -128,6 +128,21 @@ resources::VertexLayout fullscreen_triangle_layout() {
   return layout.value();
 }
 
+// 立方体上传前的 Staging 页预取。
+//
+// VulkanCubeMap 每面用一块 face_bytes 的 Staging scratch，而分页分配器不会
+// 自己触发 VMA：allocate() 只在当前页还有空位时成功。缺了这一步，第一次
+// 上传恰好蹭到页内空位，第二次切换天空盒就报“当前页无空位”（真机实测：
+// 切一次天空盒后所有后续切换都失败）。与 SkyPass::prepare 的预取是同一契约。
+Status reserve_staging_pages_for_face(device::IRenderDevice& device, u64 face_bytes) {
+  auto* alloc = device.memory_allocator();
+  if (alloc == nullptr) return Status::Ok_();  // 软件态没有分配器
+  const u64 page = alloc->page_size(resources::MemoryKind::Staging);
+  const u32 pages =
+      (page == 0) ? 1u : static_cast<u32>((face_bytes + page - 1) / page);
+  return alloc->reserve_pages(resources::MemoryKind::Staging, pages);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- 面文件命名
@@ -210,6 +225,9 @@ Result<std::unique_ptr<resources::ICubeMap>> create_cube_map_from_faces(
                   std::string("create_cube_map_from_faces: 建设备纹理失败: ") + made.message());
   }
   std::unique_ptr<resources::ICubeMap> cube = made.take();
+  if (const Status rs = reserve_staging_pages_for_face(device, cube->face_size()); !rs.ok()) {
+    return rs;
+  }
   for (u32 i = 0; i < resources::kCubeFaceCount; ++i) {
     const auto face = static_cast<resources::CubeFace>(i);
     const Status s = cube->upload_face(face, images[i].pixels.data(), images[i].byte_size());
@@ -237,6 +255,9 @@ Result<std::unique_ptr<resources::ICubeMap>> create_cube_map_from_pixels(
   auto made = device.create_cube_map(cd);
   if (!made.ok()) return made.status();
   std::unique_ptr<resources::ICubeMap> cube = made.take();
+  if (const Status rs = reserve_staging_pages_for_face(device, cube->face_size()); !rs.ok()) {
+    return rs;
+  }
   const u64 bytes = cube->face_size();
   for (u32 i = 0; i < resources::kCubeFaceCount; ++i) {
     const Status s = cube->upload_face(static_cast<resources::CubeFace>(i), faces[i], bytes);
