@@ -1903,14 +1903,26 @@ prim::Mat4 SceneRenderer::camera_view_proj(float qx, float qy, float qz, float q
   const float iq = qn > 1e-6f ? 1.f / qn : 1.f;
   const float ux = hx * iq, uy = hy * iq, uz = hz * iq, uw = hw * iq;
 
-  // R 的三列 = 机体轴在世界里的方向（列向量约定，与下面 up/back 的写法同源）：
-  //   列 0 = right、列 1 = up、列 2 = back（相机看向 -back）
-  const prim::Vec3 right{1.f - 2.f * (uy * uy + uz * uz), 2.f * (ux * uy + uw * uz),
-                         2.f * (ux * uz - uw * uy)};
-  const prim::Vec3 up{2.f * (ux * uy - uw * uz), 1.f - 2.f * (ux * ux + uz * uz),
-                      2.f * (uy * uz + uw * ux)};
-  const prim::Vec3 back{2.f * (ux * uz + uw * uy), 2.f * (uy * uz - uw * ux),
-                        1.f - 2.f * (ux * ux + uy * uy)};
+  // 环绕是**转台式**：由四元数取出朝向，丢弃 roll，up 恒为世界 Y。
+  //
+  // 自由四元数的右乘会累积滚转：俯仰过之后左右拖是绕“倾斜后的 up”转，
+  // 地平线跟着歪，连续转起来就是用户说的“晕”。转台只保留 yaw（绕世界 Y）
+  // 与 pitch（抬降），pitch 夹在 ±89°（避开 fwd 与 world up 共线的退化，
+  // 同时不引入万向节抖动）。
+  const prim::Vec3 q_back{2.f * (ux * uz + uw * uy), 2.f * (uy * uz - uw * ux),
+                          1.f - 2.f * (ux * ux + uy * uy)};
+  const prim::Vec3 q_fwd{-q_back.x, -q_back.y, -q_back.z};
+  const float yaw = std::atan2(q_fwd.x, -q_fwd.z);
+  constexpr float kMaxOrbitPitch = 89.0f * kDegToRad;
+  const float pitch =
+      std::clamp(std::asin(std::clamp(q_fwd.y, -1.0f, 1.0f)), -kMaxOrbitPitch, kMaxOrbitPitch);
+  const float cp = std::cos(pitch);
+  const float sp = std::sin(pitch);
+  const prim::Vec3 fwd{std::sin(yaw) * cp, sp, -std::cos(yaw) * cp};
+  const prim::Vec3 world_up{0.0f, 1.0f, 0.0f};
+  const prim::Vec3 right = prim::normalize(prim::cross(fwd, world_up));
+  const prim::Vec3 up = prim::cross(right, fwd);
+  const prim::Vec3 back{-fwd.x, -fwd.y, -fwd.z};
 
   const prim::Vec3 eye{
       dist * back.x + pan_x * right.x + pan_y * up.x,
@@ -1998,8 +2010,14 @@ bool SceneRenderer::record_into(dev::IRenderTarget* target, float qx, float qy, 
   // upload_material_instance 只在 pbr_instance_dirty_ 时上传，所以这里
   // 必须比较出真实变化再置脏（模型模式每帧都变，环绕模式只在切回时变一次）。
   {
+    // 模型模式下相机固定在默认视角（camera_view_proj 对 q=identity 会套
+    // quat_rotate_home），所以 C 就是那个 home 旋转。手势 q 在相机局部空间
+    // 左乘累积，共轭到世界后，左右滑永远绕屏幕竖轴。
+    float hx = 0.0f, hy = 0.0f, hz = 0.0f, hw = 1.0f;
+    quat_rotate_home(&hx, &hy, &hz, &hw);
+    const prim::Mat4 cam_rot = prim::make_rotation_from_quaternion(hx, hy, hz, hw);
     const prim::Mat4 item_world =
-        model_rotation ? prim::make_rotation_from_quaternion(qx, qy, qz, qw)
+        model_rotation ? prim::make_view_relative_rotation(cam_rot, qx, qy, qz, qw)
                        : prim::Mat4::identity();
     bool changed = false;
     for (SceneItem& item : scene_items_) {
