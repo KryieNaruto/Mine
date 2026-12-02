@@ -700,6 +700,49 @@ TEST(Sky, FaceBoundaryHasNoSeam) {
   EXPECT_LE(worst, 4) << "面边存在额外台阶（最大超出局部梯度 " << worst << "）";
 }
 
+// 回归：天空方向矩阵的乘法顺序。
+//
+// 映射必须满足：NDC 中心 → 相机朝向；左右边缘 → 朝向两侧各 atan(tan(fov/2)*aspect)。
+// 旧写法 inv_proj*inv_view 会让映射跨原点翻转（真机上那条 1px“接缝”）。
+TEST(Sky, InvProjRotMapsNdcWithoutFold) {
+  constexpr float kPi = 3.14159265358979323846f;
+  const float yaw = 45.0f * kPi / 180.0f;
+
+  mbp::CameraSnapshot cam;
+  cam.desc.kind = mbp::ProjectionKind::Perspective;
+  cam.desc.fov_y_degrees = 60.0f;
+  cam.desc.near_plane = 0.1f;
+  cam.desc.far_plane = 100.0f;
+  cam.desc.viewport = {kW, kH};
+  cam.pose.position = {0.0f, 0.0f, 0.0f};
+  cam.pose.target = {std::sin(yaw), 0.0f, -std::cos(yaw)};
+  cam.pose.up = {0.0f, 1.0f, 0.0f};
+
+  mbp::Mat4 inv;
+  ASSERT_TRUE(mbp::make_sky_view_rotation_inverse(cam, &inv)) << "方向矩阵不可逆";
+
+  auto dir_at = [&](float ndcx) {
+    const mbp::Vec4 clip = inv * mbp::Vec4{ndcx, 0.0f, 1.0f, 1.0f};
+    const mbp::Vec3 d{clip.x / clip.w, clip.y / clip.w, clip.z / clip.w};
+    return mbp::normalize(d);
+  };
+  auto angle_deg = [](const mbp::Vec3& a, const mbp::Vec3& b) {
+    const float c = std::max(-1.0f, std::min(1.0f, mbp::dot(a, b)));
+    return std::acos(c) * 180.0f / 3.14159265358979323846f;
+  };
+
+  const mbp::Vec3 fwd = mbp::normalize(mbp::Vec3{std::sin(yaw), 0.0f, -std::cos(yaw)});
+  EXPECT_LT(angle_deg(dir_at(0.0f), fwd), 0.5f)
+      << "NDC 中心没有映射到相机朝向，方向矩阵乘法顺序错了";
+
+  const float aspect = static_cast<float>(kW) / static_cast<float>(kH);
+  const float expect = std::atan(std::tan(30.0f * kPi / 180.0f) * aspect) * 180.0f / kPi;
+  EXPECT_NEAR(angle_deg(dir_at(-1.0f), fwd), expect, 1.0f);
+  EXPECT_NEAR(angle_deg(dir_at(1.0f), fwd), expect, 1.0f);
+  EXPECT_LT(mbp::dot(dir_at(-1.0f), dir_at(1.0f)), 0.5f)
+      << "左右两侧映射到了同一方向附近：NDC→方向出现折叠";
+}
+
 // 深浅/纯色判据:背景**不是一块纯色**。
 TEST(Sky, BackgroundIsNotSolidColor) {
   auto d = make_device();
