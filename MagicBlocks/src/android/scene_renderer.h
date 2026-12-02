@@ -663,10 +663,6 @@ class SceneRenderer {
   bool create_neutral_ibl(std::string* err);
   // BRDF LUT 的一次性创建(与环境无关)。init 里调一次,之后终身复用。
   bool create_brdf_lut_once(std::string* err);
-  // 读六张面 PNG → CPU 侧环境（IBL 的输入，也是立方体贴图的来源，保证两者同源）。
-  bool load_cube_faces_to_environment(const std::string& cube_map_dir,
-                                      const std::string& base_name,
-                                      prim::IblEnvironment* out, std::string* err);
   // 建/重建天空盒通道与 PBR 管线（依赖交换链形状，所以要在 attach 之后）。
   //
   // `force=false` 时若当前管线的形状三元组（颜色格式 / has_depth / samples /

@@ -29,10 +29,8 @@
 // 零依赖 PNG 解码器（IBL 需要 CPU 侧的六面原始像素 —— 立方体贴图没有 readback）。
 #include "core/image_io.h"
 
-// Radiance HDR(.hdr / RGBE)解码 + 等距柱状 → 六面烘焙：天空盒现在可以直接
-// 来自一张 HDR 全景，不必先离线切成六面 PNG。
-#include "magicblocks/primitives/equirect.h"
-#include "magicblocks/resources/hdr_image.h"
+// 天空盒：HDR/六面 PNG 的选源、六面烘焙与 IBL 输入都收在 SkyBox 里。
+#include "magicblocks/primitives/sky_box.h"
 
 // 模型/立方体的顶点定义（48 字节/顶点）。**内置立方体现在也是这个格式**，
 // 所以所有管线都按同一条流去读 —— 详见 build_cube_prim_vertices()。
@@ -2938,54 +2936,33 @@ bool SceneRenderer::set_sky_box(const std::string& cube_map_dir, const std::stri
   };
   if (base_name.empty()) return fail("set_sky_box: 场景名为空");
 
-  // 先把六张面读进 CPU（后续 IBL 要用同一份像素）。
-  //
-  // 为什么要自己读而不是从 ICubeMap 读回：立方体**没有** readback
-  // （ICubeMap 的接口上没有 readback_rgba8，见 ibl.h 的说明），而 IBL 的
-  // 三张表必须在**线性亮度**上积分 —— 必须拿到原始 8bit 像素。
-  prim::IblEnvironment env;
-  if (!load_cube_faces_to_environment(cube_map_dir, base_name, &env, err)) return false;
+  // 读源 + 烘六面（同名 .hdr 优先，否则六面 PNG）—— SkyBox::load 是唯一选源入口。
+  auto sky_r = prim::SkyBox::load(cube_map_dir, base_name, 512);
+  if (!sky_r.ok()) {
+    return fail("set_sky_box(" + base_name + "): 载入天空盒失败: " + sky_r.message());
+  }
+  prim::SkyBox sky = sky_r.take();
+  const prim::IblEnvironment& env = sky.env;
+  if (sky.from_hdr) {
+    __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
+                        "天空盒 HDR: %s %ux%u -> %u 六面，IBL 走浮点源", base_name.c_str(),
+                        env.src_width, env.src_height, sky.face_size());
+  }
 
-  // CPU 侧预计算 —— 只算**环境相关**的两张表（辐照度 32²、预滤波 128²×5）。
-  //
-  // BRDF LUT **不在这里**：build_ibl_brdf_lut 的签名里没有 env 参数，它只依赖
-  // IblConfig，所以对任何天空盒产出的都是逐字节相同的表。以前它在这个链里，
-  // 于是每切一次天空盒就重算约 6.1 秒（本机 Release 实测）的重复工作，占整套
-  // 预计算(约 7.6 秒)的 80%。现在它归 init 的 create_brdf_lut_once()，终身复用。
-  //
-  // 分段调用而不用 build_ibl_maps：手机上前两段耗时相差一个数量级，
-  // 一次性调用时日志里只有"总共十几秒"这一个数，根本看不出是哪一段吃掉了时间。
-  // 分段各打一条，下次调参才有依据。
-  struct Stage {
-    const char* name;
-    double ms;
-  };
-  Stage stages[2] = {{"辐照度", 0}, {"预滤波", 0}};
+  // CPU 侧预计算 —— 只算**环境相关**的两张表（辐照度、预滤波）。
+  // BRDF LUT 不在这里：它只依赖 IblConfig、与环境无关，归 init 的
+  // create_brdf_lut_once() 终身复用（曾经每次切天空盒重算约 6.1 秒）。
   prim::IblMaps maps;
-  {
-    const prim::IblConfig cfg = prim::kIblDefaultConfig;
-    auto timed = [](auto&& fn, double* out_ms) {
-      const auto t0 = std::chrono::steady_clock::now();
-      const dev::Status s = fn();
-      const auto t1 = std::chrono::steady_clock::now();
-      *out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-      return s;
-    };
-    if (!timed([&] { return prim::build_ibl_irradiance(env, cfg, &maps.irradiance); },
-               &stages[0].ms)
-             .ok() ||
-        !timed([&] { return prim::build_ibl_prefiltered(env, cfg, &maps.prefiltered); },
-               &stages[1].ms)
-             .ok()) {
-      return fail("set_sky_box(" + base_name + "): CPU 预计算失败");
-    }
+  prim::SkyBox::BuildTimings timings;
+  if (auto s = sky.build_ibl(prim::kIblDefaultConfig, &maps, &timings); !s.ok()) {
+    return fail("set_sky_box(" + base_name + "): CPU 预计算失败: " + s.message);
   }
   __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
-                      "IBL 预计算: %s %.1fms | %s %.1fms = %.1fms "
+                      "IBL 预计算: 辐照度 %.1fms | 预滤波 %.1fms = %.1fms "
                       "(辐照度 %u², 预滤波 %u²×%u; BRDF LUT 复用启动时那份)",
-                      stages[0].name, stages[0].ms, stages[1].name, stages[1].ms,
-                      stages[0].ms + stages[1].ms, maps.irradiance.base_size,
-                      maps.prefiltered.base_size, maps.prefiltered.mip_levels);
+                      timings.irradiance_ms, timings.prefiltered_ms, maps.build_ms,
+                      maps.irradiance.base_size, maps.prefiltered.base_size,
+                      maps.prefiltered.mip_levels);
 
   // 【第二段：创建 GPU 资源 —— 持锁】
   std::lock_guard<std::mutex> lk(mutex_);
@@ -3181,79 +3158,6 @@ bool SceneRenderer::rebuild_pbr_pipelines(std::string* err, bool force) {
   pbr_pipeline_shape_samples_ = shape.samples;
   pbr_pipeline_shape_from_swapchain_ = shape.from_swapchain;
   pbr_pipeline_shape_valid_ = true;
-  return true;
-}
-
-// 读六张面 PNG → IblEnvironment（CPU，纯文件 IO）。
-bool SceneRenderer::load_cube_faces_to_environment(const std::string& cube_map_dir,
-                                                   const std::string& base_name,
-                                                   prim::IblEnvironment* out, std::string* err) {
-  auto fail = [&](const std::string& m) {
-    if (err) *err = m;
-    last_error_ = m;
-    return false;
-  };
-  if (out == nullptr) return fail("load_cube_faces: out 为空");
-
-  // HDR 优先:`<dir>/<base>.hdr`(等距柱状单图)→ CPU 烘成六面 RGBA8。
-  // 只有不存在时才退回原来的六面 PNG 路径。两条路径产出的 IblEnvironment
-  // 形状相同,后面的 IBL 预计算/上传完全不分叉。
-  {
-    const std::string hdr_path = cube_map_dir + "/" + base_name + ".hdr";
-    std::error_code hdr_ec;
-    if (std::filesystem::is_regular_file(hdr_path, hdr_ec)) {
-      auto img = res::load_radiance_hdr(hdr_path);
-      if (!img.ok()) {
-        return fail("load_cube_faces: 读 HDR 失败: " + hdr_path + "（" + img.message() + "）");
-      }
-      const res::HdrImage& hdr = img.value();
-      // 512 是移动端"画质/带宽"的既有折中(与打包进 APK 的六面 PNG 同尺寸)。
-      // exposure 传 0 = auto:按中位亮度自动曝光,否则室内场景整片发黑。
-      if (auto s = prim::equirect_to_environment(hdr.rgb.data(), hdr.width, hdr.height, 512, 0.0f,
-                                                 out);
-          !s.ok()) {
-        return fail("load_cube_faces: HDR → 六面失败: " + hdr_path + "（" + s.message + "）");
-      }
-      // 六面 RGBA8 只用于天空盒显示；IBL 直接对浮点辐射度积分，保住 8bit
-      // 装不下的小太阳/高频高光。
-      if (auto s2 = prim::set_hdr_source(out, hdr.width, hdr.height, hdr.rgb.data());
-          !s2.ok()) {
-        return fail("load_cube_faces: HDR 浮点源失败: " + s2.message);
-      }
-      __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
-                          "天空盒 HDR: %s %ux%u -> 512 六面，IBL 走浮点源", base_name.c_str(),
-                          hdr.width, hdr.height);
-      return true;
-    }
-  }
-
-  std::vector<std::uint8_t> faces[res::kCubeFaceCount];
-  std::uint32_t w = 0, h = 0;
-  const prim::CubeFacePaths paths{cube_map_dir, base_name};
-  for (std::uint32_t f = 0; f < res::kCubeFaceCount; ++f) {
-    const std::string path = paths.path(static_cast<res::CubeFace>(f));
-    // read_png_rgba8 是引擎自带的零依赖解码器（src/core/image_io.h），
-    // 与 create_cube_map_from_faces 用的是同一个 —— 两条路径读出的像素必然一致。
-    magicblocks::ImageRgba8 img;
-    std::string read_err;
-    if (!magicblocks::read_png_rgba8(path, &img, &read_err)) {
-      return fail("load_cube_faces: 读图失败: " + path + "（" + read_err + "）");
-    }
-    if (f == 0) {
-      w = img.width;
-      h = img.height;
-    } else if (img.width != w || img.height != h) {
-      return fail("load_cube_faces: 六面尺寸不一致（第 " + std::to_string(f) + " 面是 " +
-                  std::to_string(img.width) + "x" + std::to_string(img.height) +
-                  "，第 0 面是 " + std::to_string(w) + "x" + std::to_string(h) + "）");
-    }
-    faces[f] = std::move(img.pixels);
-  }
-  const std::uint8_t* ptrs[res::kCubeFaceCount];
-  for (std::uint32_t f = 0; f < res::kCubeFaceCount; ++f) ptrs[f] = faces[f].data();
-  if (auto s = prim::make_environment(w, h, ptrs, out); !s.ok()) {
-    return fail("load_cube_faces: " + s.message);
-  }
   return true;
 }
 

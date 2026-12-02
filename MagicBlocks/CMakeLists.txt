@@ -515,6 +515,9 @@ add_library(magicblocks STATIC
   # L3 等距柱状 HDR → 六面 RGBA8(天空盒/环境贴图的 HDR 来源)
   include/magicblocks/primitives/equirect.h
   src/primitives/equirect.cpp
+  # L3 天空盒：HDR/六面 PNG → 显示贴图 + IBL 输入（唯一选源入口）
+  include/magicblocks/primitives/sky_box.h
+  src/primitives/sky_box.cpp
   # L3 材质预设集合:命名 PBR 预设 + 查询/校验/序列化(UI 材质面板的数据源)
   include/magicblocks/primitives/material_presets.h
   src/primitives/material_presets.cpp
@@ -856,6 +859,8 @@ add_executable(magicblocks_test
   tests/magicblocks_l3_ibl_test.cpp
   # 2026-12-01：L3 Radiance HDR(RGBE)解码 —— 平坦/新式 RLE/旧式 RLE + 非法输入拒绝
   tests/magicblocks_l3_hdr_test.cpp
+  # 2026-12-02：L3 SkyBox —— HDR→显示六面+浮点 IBL 源，选源规则与失败语义
+  tests/magicblocks_l3_sky_box_test.cpp
   # 2026-11-12：L3 材质预设集合 —— 命名 PBR 预设/校验/序列化/与材质表联动
   tests/magicblocks_l3_material_presets_test.cpp
   tests/magicblocks_l4_sketch_canvas_test.cpp
