@@ -59,6 +59,26 @@ float mean_luminance_for_equirect(const float* rgb, u32 width, u32 height) {
   return samples > 0 ? static_cast<float>(sum / static_cast<double>(samples)) : 0.0f;
 }
 
+float percentile_luminance_for_equirect(const float* rgb, u32 width, u32 height,
+                                        float percentile) {
+  if (rgb == nullptr || width == 0 || height == 0) return 0.0f;
+  constexpr std::size_t kStep = 17;
+  const std::size_t count = static_cast<std::size_t>(width) * height;
+  std::vector<float> samples;
+  samples.reserve(count / kStep + 1);
+  for (std::size_t i = 0; i < count; i += kStep) {
+    const float* p = rgb + i * 3u;
+    samples.push_back(0.2126f * std::max(0.0f, p[0]) + 0.7152f * std::max(0.0f, p[1]) +
+                      0.0722f * std::max(0.0f, p[2]));
+  }
+  if (samples.empty()) return 0.0f;
+  const float p = std::clamp(percentile, 0.0f, 1.0f);
+  const std::size_t k =
+      static_cast<std::size_t>(p * static_cast<float>(samples.size() - 1) + 0.5f);
+  std::nth_element(samples.begin(), samples.begin() + k, samples.end());
+  return samples[k];
+}
+
 // 自动曝光:按**亮度均值**标定,目标是 Reinhard 之后平均亮度 ≈ 0.15。
 //
 // 为什么不用中位数:室内/长尾场景里绝大多数像素很暗、少数亮部很高,中位数会
