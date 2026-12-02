@@ -1076,11 +1076,24 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         val dz = az * cr - aw * sr
         val dw = az * sr + aw * cr
 
-        // q * d
-        val nx = qw * dx + qx * dw + qy * dz - qz * dy
-        val ny = qw * dy - qx * dz + qy * dw + qz * dx
-        val nz = qw * dz + qx * dy - qy * dx + qz * dw
-        val nw = qw * dw - qx * dx - qy * dy - qz * dz
+        // 环绕：右乘（绕机体轴；转台化后 roll 会被引擎丢弃）。
+        // 旋转模型：左乘（绕固定的视角轴；引擎再共轭到世界）。
+        //   q * d → 轴跟着物体走；d * q → 轴固定在屏幕上。
+        val nx: Float
+        val ny: Float
+        val nz: Float
+        val nw: Float
+        if (rotationModeValue == 1) {
+            nx = dw * qx + dx * qw + dy * qz - dz * qy
+            ny = dw * qy - dx * qz + dy * qw + dz * qx
+            nz = dw * qz + dx * qy - dy * qx + dz * qw
+            nw = dw * qw - dx * qx - dy * qy - dz * qz
+        } else {
+            nx = qw * dx + qx * dw + qy * dz - qz * dy
+            ny = qw * dy - qx * dz + qy * dw + qz * dx
+            nz = qw * dz + qx * dy - qy * dx + qz * dw
+            nw = qw * dw - qx * dx - qy * dy - qz * dz
+        }
 
         val len = sqrt(nx * nx + ny * ny + nz * nz + nw * nw)
         if (len < 1e-6f) return
@@ -1654,6 +1667,7 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
      */
     fun setRotationMode(mode: Int): Boolean {
         stopMotion()
+        rotationModeValue = if (mode == 1) 1 else 0
         val ok = session.setRotationMode(mode)
         if (ok) requestRender()
         return ok
@@ -1661,6 +1675,9 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     /** 手上正在画的那根手指（-1 = 没有）。多指时只认第一根，避免两笔打架。 */
     private var sketchActivePointer = -1
+
+    /** 旋转方式：0 = 环绕（相机转），1 = 旋转模型（相机固定、模型转）。 */
+    private var rotationModeValue = 0
 
     /** 涂鸦是否处于激活态（决定触摸事件走笔还是走相机）。 */
     private fun sketchModeOn(): Boolean = session.playMode() == "sketch"

@@ -410,6 +410,26 @@ TEST(Camera, QuaternionRotationMatchesCameraAxes) {
   for (int i = 0; i < 16; ++i) EXPECT_NEAR(ry.m[i], ry2.m[i], 1e-5f);
 }
 
+// 视角轴模型旋转：绕相机 up 的增量必须真的绕 C·Y，而不是世界 Y。
+TEST(Camera, ViewRelativeRotationUsesCameraAxes) {
+  const float s = std::sin(45.0f * kPi / 180.0f);
+  const float c = std::cos(45.0f * kPi / 180.0f);
+  // 相机先俯仰 45°：此时相机 up 不再是世界 Y。
+  const mbp::Mat4 cam = mbp::make_rotation_from_quaternion(s, 0.0f, 0.0f, c);
+  // 手势：绕局部 Y 转 90°（屏幕左右）。
+  const mbp::Mat4 m = mbp::make_view_relative_rotation(cam, 0.0f, s, 0.0f, c);
+
+  const mbp::Vec3 cam_up = cam.transform_direction({0.0f, 1.0f, 0.0f});
+  const mbp::Vec3 rotated_up = m.transform_direction(cam_up);
+  EXPECT_NEAR(rotated_up.x, cam_up.x, 1e-5f) << "绕相机 up 的旋转不应改变相机 up";
+  EXPECT_NEAR(rotated_up.y, cam_up.y, 1e-5f);
+  EXPECT_NEAR(rotated_up.z, cam_up.z, 1e-5f);
+
+  const mbp::Vec3 cam_x = cam.transform_direction({1.0f, 0.0f, 0.0f});
+  const mbp::Vec3 moved = m.transform_direction(cam_x);
+  EXPECT_NEAR(mbp::dot(moved, cam_up), 0.0f, 1e-5f) << "左右滑不能产生竖直分量";
+}
+
 TEST(Math, TrsComposesInOrder) {
   // T * R * S:先缩放再旋转再平移。
   const float t[3] = {10.0f, 0.0f, 0.0f};

@@ -170,6 +170,13 @@ Mat4 make_orthographic(float left, float right, float bottom, float top, float n
 // 公式与 camera_view_proj 里的 R 逐项一致：模型旋转与相机旋转共用同一口径。
 Mat4 make_rotation_from_quaternion(float qx, float qy, float qz, float qw);
 
+// “视角轴”模型旋转：把相机局部空间的旋转 q 共轭到世界，
+//   M = C · R(q) · Cᵀ
+// C 是固定相机的机体→世界旋转。手势增量左乘累积时，这样得到的是绕
+// **相机固定轴**（屏幕横/竖轴）的旋转，而不是绕模型自身轴。
+Mat4 make_view_relative_rotation(const Mat4& camera_rotation, float qx, float qy,
+                                 float qz, float qw);
+
 // ---------------------------------------------------------------- 颜色 / 包围盒 / 射线 / 平面
 
 struct Color4 {

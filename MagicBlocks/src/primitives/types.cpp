@@ -191,6 +191,15 @@ Mat4 make_rotation_from_quaternion(float qx, float qy, float qz, float qw) {
   return r;
 }
 
+Mat4 make_view_relative_rotation(const Mat4& camera_rotation, float qx, float qy,
+                                 float qz, float qw) {
+  Mat4 ct;  // 纯旋转的转置即逆；其余保持单位阵
+  for (int col = 0; col < 3; ++col) {
+    for (int row = 0; row < 3; ++row) ct.at(col, row) = camera_rotation.at(row, col);
+  }
+  return camera_rotation * make_rotation_from_quaternion(qx, qy, qz, qw) * ct;
+}
+
 Mat4 make_orthographic(float left, float right, float bottom, float top, float near_z,
                        float far_z, bool reverse_z) {
   Mat4 r;
