@@ -2,9 +2,9 @@
 id: MB9
 title: 抽象 SkyBox 类：HDR → 六面显示贴图 + IBL
 version: main
-status: doing
+status: review
 owner: claude
-updated: 2026-12-02T08:53:12+08:00
+updated: 2026-12-02T09:05:39+08:00
 link: MagicBlocks/include/magicblocks/primitives/sky_box.h；MagicBlocks/src/android/scene_renderer.cpp
 ---
 
@@ -13,3 +13,4 @@ link: MagicBlocks/include/magicblocks/primitives/sky_box.h；MagicBlocks/src/and
 
 ## 记录
 - 2026-12-02T08:53:12+08:00 -: created
+- 2026-12-02T09:05:39+08:00 claude: review
