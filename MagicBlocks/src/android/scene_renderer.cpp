@@ -2951,7 +2951,9 @@ bool SceneRenderer::set_sky_box(const std::string& cube_map_dir, const std::stri
   if (base_name.empty()) return fail("set_sky_box: 场景名为空");
 
   // 读源 + 烘六面（同名 .hdr 优先，否则六面 PNG）—— SkyBox::load 是唯一选源入口。
-  auto sky_r = prim::SkyBox::load(cube_map_dir, base_name, 512);
+  // 显示面 1024：源仍是 1K 等距柱状（2048 宽是上采样，无新增细节），但更大的
+  // 面网格让面边处的每 texel 梯度降到 1/4，跨面台阶在屏幕上基本不可见。
+  auto sky_r = prim::SkyBox::load(cube_map_dir, base_name, 1024);
   if (!sky_r.ok()) {
     return fail("set_sky_box(" + base_name + "): 载入天空盒失败: " + sky_r.message());
   }

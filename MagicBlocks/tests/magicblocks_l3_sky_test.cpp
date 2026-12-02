@@ -584,6 +584,77 @@ TEST(Sky, SixDirectionsShowDifferentFaces) {
   }
 }
 
+// 面边连续性：合成一张“方向→颜色”的连续立方体贴图（六面公共边天然一致），
+// 相机正视 +X/+Z 公共边，回读像素。跨面台阶若显著大于局部梯度，说明天空通道
+// 在面边采样/上传上真的有接缝。
+//
+// 为什么用合成贴图而不是真实 HDR：真实图的梯度不可控，无法区分“内容本来就陡”
+// 与“采样多出一步”；这里的颜色是方向的三维解析函数，跨面连续且处处可导。
+TEST(Sky, FaceBoundaryHasNoSeam) {
+  auto d = make_device();
+  ASSERT_TRUE(d.ok()) << d.message();
+  reserve_pages(*d.value(), 1);
+
+  constexpr dev::u32 kSeamFace = 64;
+  std::vector<std::uint8_t> faces[6];
+  const std::uint8_t* ptrs[6] = {};
+  for (dev::u32 f = 0; f < 6; ++f) {
+    faces[f].resize(static_cast<std::size_t>(kSeamFace) * kSeamFace * 4u);
+    for (dev::u32 ty = 0; ty < kSeamFace; ++ty) {
+      for (dev::u32 tx = 0; tx < kSeamFace; ++tx) {
+        const float u =
+            (static_cast<float>(tx) + 0.5f) / static_cast<float>(kSeamFace) * 2.0f - 1.0f;
+        const float v =
+            (static_cast<float>(ty) + 0.5f) / static_cast<float>(kSeamFace) * 2.0f - 1.0f;
+        float dir[3];
+        mbp::face_pixel_direction(f, u, v, dir);
+        const float lum =
+            0.5f + 0.5f * std::sin(6.0f * dir[0] + 4.0f * dir[1] + 5.0f * dir[2]);
+        std::uint8_t* p =
+            &faces[f][(static_cast<std::size_t>(ty) * kSeamFace + tx) * 4u];
+        p[0] = p[1] = p[2] =
+            static_cast<std::uint8_t>(std::clamp(lum, 0.0f, 1.0f) * 255.0f + 0.5f);
+        p[3] = 255;
+      }
+    }
+    ptrs[f] = faces[f].data();
+  }
+  auto cube = mbp::create_cube_map_from_pixels(*d.value(), kSeamFace, kSeamFace, ptrs);
+  ASSERT_TRUE(cube.ok()) << cube.message();
+
+  mbp::CameraSnapshot cam;
+  cam.desc.kind = mbp::ProjectionKind::Perspective;
+  cam.desc.fov_y_degrees = 90.0f;
+  cam.desc.near_plane = 0.1f;
+  cam.desc.far_plane = 100.0f;
+  cam.desc.viewport = {kW, kH};
+  cam.pose.position = {0.0f, 0.0f, 0.0f};
+  cam.pose.target = {1.0f, 0.0f, 1.0f};  // +X/+Z 公共边的中心方向
+  cam.pose.up = {0.0f, 1.0f, 0.0f};
+
+  const Render r = render_frame(*d.value(), cube.value().get(), cam, true);
+  ASSERT_TRUE(r.ok) << r.error;
+
+  // 公共边在屏幕中央是一条竖线：比较 x=kW/2-1 与 x=kW/2 的跨边差，
+  // 与两侧紧邻的局部梯度对照。合成贴图连续，跨边不应多出额外台阶。
+  int worst = 0;
+  for (dev::u32 y = kH / 4; y < kH * 3 / 4; ++y) {
+    const std::size_t c = (static_cast<std::size_t>(y) * kW + kW / 2) * 4;
+    for (int ch = 0; ch < 3; ++ch) {
+      const int left_in = r.px[c - 4 + ch];
+      const int right_in = r.px[c + ch];
+      const int left_out = r.px[c - 8 + ch];
+      const int right_out = r.px[c + 4 + ch];
+      const int local = std::max(std::abs(left_in - left_out), std::abs(right_out - right_in));
+      const int step = std::abs(right_in - left_in);
+      worst = std::max(worst, step - local);
+      EXPECT_LE(step, local + 4)
+          << "y=" << y << " ch=" << ch << " 面边台阶 " << step << " 超过局部梯度 " << local;
+    }
+  }
+  EXPECT_LE(worst, 4) << "面边存在额外台阶（最大超出局部梯度 " << worst << "）";
+}
+
 // 深浅/纯色判据:背景**不是一块纯色**。
 TEST(Sky, BackgroundIsNotSolidColor) {
   auto d = make_device();
