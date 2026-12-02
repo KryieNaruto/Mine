@@ -128,6 +128,9 @@ object MbRenderer {
     /** 当前玩法模式 id（默认 "none"）。 */
     external fun nativePlayMode(handle: Long): String
 
+    /** 旋转方式：0 = 环绕（相机转），1 = 旋转模型（相机固定、模型转）。 */
+    external fun nativeSetRotationMode(handle: Long, mode: Int): Boolean
+
     /**
      * 送一个笔事件。kind：0=Begin 1=Move 2=End 3=Cancel。
      *
@@ -382,6 +385,10 @@ class EngineSession {
         handle != 0L && MbRenderer.nativeSetPlayMode(handle, mode)
 
     fun playMode(): String = if (handle == 0L) "none" else MbRenderer.nativePlayMode(handle)
+
+    /** 旋转方式：0 = 环绕（相机转），1 = 旋转模型（相机固定、模型转）。 */
+    fun setRotationMode(mode: Int): Boolean =
+        handle != 0L && MbRenderer.nativeSetRotationMode(handle, mode)
 
     /** 送一个笔事件（屏幕像素）。true = 这一笔已落地。 */
     fun sketchInput(px: Float, py: Float, kind: Int): Boolean =

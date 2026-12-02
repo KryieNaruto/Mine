@@ -93,6 +93,9 @@ class MainActivity : ComponentActivity() {
     private var msaaLevels by mutableStateOf(listOf(1))
     private var msaaCurrent by mutableStateOf(1)
 
+    /** 旋转方式：0 = 环绕，1 = 旋转模型。 */
+    private var rotationMode by mutableStateOf(0)
+
     // 上屏分辨率缩放（0.25~1.0）。**带记忆**：上次运行用的比例存进
     // SharedPreferences，下次启动直接沿用 —— 用户调好一次不该每次重调。
     //
@@ -297,6 +300,16 @@ class MainActivity : ComponentActivity() {
                     onResetView = {
                         surfaceView.resetView()
                         viewRevision++
+                    },
+                    rotationMode = rotationMode,
+                    onSelectRotationMode = { next ->
+                        if (surfaceView.setRotationMode(next)) {
+                            rotationMode = next
+                            // 切模式先复位姿态：避免把上一模式的四元数带过去，
+                            // 出现“一进旋转模型模型就是歪的”或相机突然跳到某个角度。
+                            surfaceView.resetView()
+                            viewRevision++
+                        }
                     },
                     onZoomIn = {
                         surfaceView.zoomBy(1.25f)
@@ -956,6 +969,8 @@ private fun OverlayUi(
     onResetView: () -> Unit,
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
+    rotationMode: Int,
+    onSelectRotationMode: (Int) -> Unit,
     msaaLevels: List<Int>,
     msaaCurrent: Int,
     onSelectMsaa: (Int) -> Unit,
@@ -1056,6 +1071,8 @@ private fun OverlayUi(
             onZoomIn = onZoomIn,
             onZoomOut = onZoomOut,
             onResetView = onResetView,
+            rotationMode = rotationMode,
+            onSelectRotationMode = onSelectRotationMode,
             onToggleHudVisible = onToggleHudVisible,
             onSelectMsaa = onSelectMsaa,
             onRenderScaleChange = onRenderScaleChange,
@@ -1290,6 +1307,8 @@ private fun FunctionPanel(
     onZoomIn: () -> Unit,
     onZoomOut: () -> Unit,
     onResetView: () -> Unit,
+    rotationMode: Int,
+    onSelectRotationMode: (Int) -> Unit,
     onToggleHudVisible: () -> Unit,
     onSelectMsaa: (Int) -> Unit,
     onRenderScaleChange: (Float, Boolean) -> Unit,
@@ -1335,6 +1354,26 @@ private fun FunctionPanel(
             onClick = onResetView,
             modifier = Modifier.fillMaxWidth()
         )
+        Gap()
+        // ---- 旋转方式 ----
+        SectionLabel("旋转方式")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SmallButton(
+                "环绕",
+                onClick = { onSelectRotationMode(0) },
+                modifier = Modifier.weight(1f),
+                active = rotationMode == 0
+            )
+            SmallButton(
+                "旋转模型",
+                onClick = { onSelectRotationMode(1) },
+                modifier = Modifier.weight(1f),
+                active = rotationMode == 1
+            )
+        }
         Gap()
         SmallButton(
             text = if (hudVisible) "隐藏信息" else "显示信息",

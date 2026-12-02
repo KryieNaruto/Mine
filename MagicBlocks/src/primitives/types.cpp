@@ -172,6 +172,25 @@ Mat4 make_perspective(float fov_y_radians, float aspect, float near_z, float far
   return r;
 }
 
+Mat4 make_rotation_from_quaternion(float qx, float qy, float qz, float qw) {
+  Mat4 r;
+  const float len = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+  if (!(len > 1e-6f)) return r;  // 零四元数 → 单位阵
+  const float inv = 1.0f / len;
+  const float x = qx * inv, y = qy * inv, z = qz * inv, w = qw * inv;
+  // 列 0 = right、列 1 = up、列 2 = back（与 camera_view_proj 同源）。
+  r.at(0, 0) = 1.0f - 2.0f * (y * y + z * z);
+  r.at(0, 1) = 2.0f * (x * y + w * z);
+  r.at(0, 2) = 2.0f * (x * z - w * y);
+  r.at(1, 0) = 2.0f * (x * y - w * z);
+  r.at(1, 1) = 1.0f - 2.0f * (x * x + z * z);
+  r.at(1, 2) = 2.0f * (y * z + w * x);
+  r.at(2, 0) = 2.0f * (x * z + w * y);
+  r.at(2, 1) = 2.0f * (y * z - w * x);
+  r.at(2, 2) = 1.0f - 2.0f * (x * x + y * y);
+  return r;
+}
+
 Mat4 make_orthographic(float left, float right, float bottom, float top, float near_z,
                        float far_z, bool reverse_z) {
   Mat4 r;

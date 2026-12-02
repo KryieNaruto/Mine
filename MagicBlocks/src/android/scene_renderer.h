@@ -397,6 +397,11 @@ class SceneRenderer {
   bool set_play_mode(const std::string& mode_id, std::string* err);
   std::string play_mode() const { return play_mode_; }
 
+  // 旋转方式：0 = 环绕（相机转），1 = 旋转模型（相机固定、模型转）。
+  // 可在渲染线程运行中调用（atomic）。
+  void set_rotation_mode(int mode);
+  int rotation_mode() const { return rotation_mode_.load(std::memory_order_relaxed); }
+
   // ---- 魔法涂鸦：触摸输入 ----
   //
   // px/py 是**屏幕像素**（原点左上、y 向下），与 device::InputEvent 同口径。
@@ -920,6 +925,7 @@ class SceneRenderer {
   // 玩法语义**只在** src/features/ 里，这里只是"把哪一套录进帧"的选择器，
   // 不含任何涂鸦算法（G3：L0-L3 与壳层都不许出现玩法名）。
   std::string play_mode_ = "none";
+  std::atomic<int> rotation_mode_{0};
   bool sketch_inspect_ = false;
   // 涂鸦会话。null = 还没切到涂鸦玩法（切过去时才会建 GPU 缓冲）。
   std::unique_ptr<SketchSession> sketch_;

@@ -165,6 +165,10 @@ Mat4 make_perspective(float fov_y_radians, float aspect, float near_z, float far
                       bool reverse_z = false);
 Mat4 make_orthographic(float left, float right, float bottom, float top, float near_z,
                        float far_z, bool reverse_z = false);
+// 单位四元数 → 旋转矩阵（机体轴 → 世界；列 0/1/2 = right/up/back）。
+// 非单位四元数先归一化；零四元数 → 单位阵（不产生 NaN）。
+// 公式与 camera_view_proj 里的 R 逐项一致：模型旋转与相机旋转共用同一口径。
+Mat4 make_rotation_from_quaternion(float qx, float qy, float qz, float qw);
 
 // ---------------------------------------------------------------- 颜色 / 包围盒 / 射线 / 平面
 
