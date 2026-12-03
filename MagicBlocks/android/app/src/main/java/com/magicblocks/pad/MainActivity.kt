@@ -1664,21 +1664,28 @@ private fun MaterialSection(
         enabled = transparent,
         onValueChange = { v, commit -> onParamChange(MaterialParam.BASE_COLOR_A, v, commit) }
     )
-    // 基色：同时缩放 RGB 三通道（.max() 作参考），保持色相只调亮度。
+    // 基色：同时缩放 RGB 三通道（.max() 作参考），保持色相只调明度。
     // 这是一条"够用就好"的滑条：精确调色应当用预设或以后的取色器。
     val brightness = maxOf(r, g, b)
     ParamSlider(
-        label = "基色亮度",
+        // 「基色明度」只改材质反照率(albedo)的最大通道；IBL 的入射光强度在
+        // 天空盒区的「环境亮度」。两者在着色器里相乘，不是同一个量。
+        label = "基色明度",
         value = brightness,
         onValueChange = { v, commit ->
-            // 保持三通道比例；全黑时等比放大不了，直接铺成灰。
-            val k = if (brightness > 1e-4f) v / brightness else 1f
-            val nr = (r * k).coerceIn(0f, 1f)
-            val ng = (g * k).coerceIn(0f, 1f)
-            val nb = (b * k).coerceIn(0f, 1f)
-            onParamChange(MaterialParam.BASE_COLOR_R, nr, commit)
-            onParamChange(MaterialParam.BASE_COLOR_G, ng, commit)
-            onParamChange(MaterialParam.BASE_COLOR_B, nb, commit)
+            if (brightness > 1e-4f) {
+                // 保持三通道比例，只缩放到拖到的明度。
+                val k = v / brightness
+                onParamChange(MaterialParam.BASE_COLOR_R, (r * k).coerceIn(0f, 1f), commit)
+                onParamChange(MaterialParam.BASE_COLOR_G, (g * k).coerceIn(0f, 1f), commit)
+                onParamChange(MaterialParam.BASE_COLOR_B, (b * k).coerceIn(0f, 1f), commit)
+            } else {
+                // 全黑没有比例可保持：按拖到的明度铺中性灰。旧代码这里 k 恒为 1，
+                // 乘出来还是 0 —— 滑条拖到 0 之后就永远抬不起来了。
+                onParamChange(MaterialParam.BASE_COLOR_R, v, commit)
+                onParamChange(MaterialParam.BASE_COLOR_G, v, commit)
+                onParamChange(MaterialParam.BASE_COLOR_B, v, commit)
+            }
         }
     )
 
