@@ -57,6 +57,12 @@ struct pbrSceneVSPushConstants {
 };
 [[vk::binding(0, 0)]] ConstantBuffer<pbrSceneVSPushConstants> pbrSceneVSpc;
 
+// GLSL 的 mat3(M) 是"取左上 3×3 子矩阵"；Slang 里不能直接构造，
+// 这里逐列取前 3 个分量 —— 与 GLSL 的定义逐位一致。
+float3x3 MBMat3From(float4x4 m) {
+    return float3x3(m[0].xyz, m[1].xyz, m[2].xyz);
+}
+
 float3 orthonormal_tangent(float3 n) {
     float3 a = abs(n);
     float3 helper;
@@ -85,7 +91,9 @@ pbrSceneVSMBVertexOutput pbrSceneVS(pbrSceneVSMBVertexStream v, pbrSceneVSMBInst
     float4x4 model = float4x4(i.inModel0, i.inModel1, i.inModel2, i.inModel3);
     float4 world = mul(float4(v.inPosition, 1.0), model);
     output.vWorldPos = world.xyz;
-    float3 n = normalize(v.inNormal);
+    // 手改点(MB24)：法线必须随模型矩阵旋转。转换器从 pbr_scene.vert 重新生成时
+    // 必须保留这一行，否则"旋转模型"模式的背光面会重新过曝。
+    float3 n = normalize(mul(v.inNormal, MBMat3From(model)));
     if (length(v.inNormal) < 1e-8) 
         n = float3(0.0, 0.0, 1.0);
     output.vNormal = n;

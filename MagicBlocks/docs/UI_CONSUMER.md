@@ -278,8 +278,9 @@ rot=90/270 时先交换 dx/dy,然后
 上下拖 = 绕相机 right 转,与相机已经转了多少度无关。
 
 C++ 侧(`scene_renderer.cpp`)从四元数取三根轴:`col0=right、col1=up、col2=back`,
-`eye = center - dist * back`,`view = make_look_at(eye, center, up)`;物体世界矩阵恒为
-**单位阵**,转的永远只有相机。`rot90` 在 C++ 里只保留给宽高比补偿
+`eye = center - dist * back`,`view = make_look_at(eye, center, up)`。环绕模式下物体
+世界矩阵恒为**单位阵**、只转相机；旋转模型模式下相机固定、物体矩阵是绕自身中心的
+纯旋转，PBR 顶点着色器会把法线一并转到世界空间。`rot90` 在 C++ 里只保留给宽高比补偿
 (那是像素密度问题,与轴向无关)。
 
 ### 10.5 渲染线程与 UI 线程(重要)

@@ -50,10 +50,10 @@ layout(location = 9) flat out vec4 vBaseColor;
 // （scene_renderer.cpp 的 build_pbr_face_label_vertices）。
 
 // R4 描述符策略：push constant 放 view_proj + viewport + misc + lighting
-// （112B，见 scene_renderer.h 的 PbrPushConstants）。**没有**法线矩阵：
-//   - 本引擎画的几何都是等比归一化过的（模型加载时归一化到单位球，
-//     内置立方体是单位立方体），世界矩阵恒等（见 record_into），
-//     于是世界法线 = 模型法线，不需要逆转置。
+// （112B，见 scene_renderer.h 的 PbrPushConstants）。**没有**独立的法线矩阵：
+//   - 模型矩阵只含旋转（"旋转模型"模式绕模型中心转；"环绕"模式为单位阵），
+//     所以 mat3(model) 本身就等于逆转置，VS 里直接乘即可。
+//   - 若将来引入非均匀缩放，这里必须改成 transpose(inverse(mat3(model)))。
 //   - 省下的 64B 正好放片元要的"相机世界坐标 + 曝光"。
 //
 // lighting 这一块 VS **一个字段都不读**，但必须声明：VS 与 FS 在同一个
@@ -106,10 +106,14 @@ void main() {
   vec4 world = model * vec4(inPosition, 1.0);
   vWorldPos = world.xyz;
 
-  // 法线：世界矩阵恒等（几何已归一化 + 不动物体），所以世界法线 = 模型法线。
+  // 法线必须跟模型一起转到世界空间。曾经这里假设"物体不转、世界矩阵恒等"，
+  // 但"旋转模型"模式会给出非单位旋转矩阵：只转位置不转法线，会让背光面
+  // 被当成受光面点亮（亮面过曝），环境反射方向也跟着模型走、与天空错位。
+  // model 是纯旋转，mat3(model) 即逆转置；非均匀缩放时必须改用
+  // transpose(inverse(mat3(model)))。
   // 仍要归一化 —— OBJ 的法线不保证单位长（导出器常见），不归一化会让
   // GGX 的 ndoth 超过 1，分布函数的奇点被触发，出现一块死白亮斑。
-  vec3 n = normalize(inNormal);
+  vec3 n = normalize(mat3(model) * inNormal);
   // 法线为 0 的网格（纯色平面/没有法线的 loader 结果）兜底成 +Z，
   // 否则 normalize(0) 得到 NaN，整块面会变黑。
   if (length(inNormal) < 1e-8) n = vec3(0.0, 0.0, 1.0);
