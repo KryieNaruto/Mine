@@ -20,7 +20,8 @@
 | MB2 | 帧率上限设置界面与跨启动记忆 | done | main | claude | 1b3eba0 |
 | MB20 | 旋转模型模式：水平/双指旋转方向与手指相反（符号反了） | done | main | claude | 88a4c58 |
 | MB21 | 旋转模型模式上下方向颠倒：pitch 也要取反（整体取逆） | done | main | claude | d89f024 |
-| MB22 | 无天空盒时模型纯白：中性灰 IBL 在环境强度 3.0 下饱和；改为黑 IBL 且启动默认加载天空盒 | done | main | claude | — |
+| MB22 | 无天空盒时模型纯白：中性灰 IBL 在环境强度 3.0 下饱和；改为黑 IBL 且启动默认加载天空盒 | done | main | claude | a5ac560 |
+| MB23 | 材质面板基色亮度滑条拖到 0 后锁死，且标签易被误认为 IBL 亮度 | todo | main |  | — |
 | MB3 | 帧率上限真机/AVD 验证与证据 | done | main | claude | 4bc08cb |
 | MB4 | 修复天空盒选择失败：反射系统把同号异类 binding 误判为自相矛盾 | review | main | claude | 9e414e7 |
 | MB5 | 接入 EXR 派生的 Radiance HDR 资产与 RGBE 解码 | review | main | claude | 536cd44 |
@@ -29,5 +30,5 @@
 | MB8 | HDR 天空盒与 IBL 按中位亮度自动曝光 | review | main | claude | fadfff3 |
 | MB9 | 抽象 SkyBox 类：HDR → 六面显示贴图 + IBL | review | main | claude | dec47e2 |
 
-统计：todo 0 / doing 0 / review 8 / done 13
-分类：
+统计：todo 1 / doing 0 / review 8 / done 13
+分类：MB todo 1
