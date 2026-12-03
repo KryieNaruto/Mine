@@ -44,6 +44,10 @@ import kotlin.math.tan
 class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
     private val session = EngineSession()
+
+    // 引擎就绪前请求过的天空盒：(cubeMapDir, baseName)。surfaceCreated 之前
+    // applySkyBox 会失败(handle 还是 0)，先记下来，ensureEngine() 里补应用。
+    @Volatile private var pendingSkyBox: Pair<String, String>? = null
     private var surfaceWidth = 0
     private var surfaceHeight = 0
 
@@ -251,6 +255,13 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     fun ensureEngine() {
         session.create()
         if (session.ready) {
+            // 补齐 surfaceCreated 之前就请求过的天空盒（见 applySkyBox）。
+            pendingSkyBox?.let { (dir, name) ->
+                if (session.setSkyBox(dir, name)) {
+                    pendingSkyBox = null
+                    Log.i(MbRenderer.TAG, "补齐延迟的天空盒: $name")
+                }
+            }
             Log.i(MbRenderer.TAG, "引擎就绪")
         } else {
             Log.e(MbRenderer.TAG, "引擎初始化失败: ${session.status()}")
@@ -1927,8 +1938,20 @@ class EngineSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     fun skyBoxNames(cubeMapDir: String): List<String> = session.skyBoxes(cubeMapDir)
 
     /** 设天空盒。false = 失败且原天空盒保持不变。 */
-    fun applySkyBox(cubeMapDir: String, baseName: String): Boolean =
-        session.setSkyBox(cubeMapDir, baseName)
+    fun applySkyBox(cubeMapDir: String, baseName: String): Boolean {
+        if (session.setSkyBox(cubeMapDir, baseName)) return true
+        // 引擎还没建好（surfaceCreated 之前）：记下来，ensureEngine() 里补应用。
+        if (!session.ready) {
+            pendingSkyBox = cubeMapDir to baseName
+            // 竞态兜底：session.create() 可能刚在本线程判断之后完成，
+            // 此时 ensureEngine() 已经读过了 pendingSkyBox。立刻补一次。
+            if (session.ready && session.setSkyBox(cubeMapDir, baseName)) {
+                pendingSkyBox = null
+            }
+            return true
+        }
+        return false
+    }
 
     fun clearSkyBox() {
         session.clearSkyBox()

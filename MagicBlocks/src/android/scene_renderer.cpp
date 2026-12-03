@@ -3098,17 +3098,17 @@ bool SceneRenderer::set_sky_box(const std::string& cube_map_dir, const std::stri
   return true;
 }
 
-// 关掉天空盒：回到**中性默认环境**（有环境光、无天空背景、清屏色背景）。
+// 关掉天空盒：回到**无天空盒默认环境**（全黑 IBL、清屏色背景）。
 //
-// 语义变化说明(这是有意的,不是降级):
-//   以前清空之后 IBL 三张表全为 null → PBR 的环境项为 0 → 金属纯黑。
-//   那让"关掉背景"和"材质失效"在画面上长得一样,用户无法区分是自己关了背景
-//   还是材质切换坏了。
-//   现在清空之后回到中性默认环境(启动时就建好的那份):环境光仍在，
-//   只是没有具体天空可看、也没有具体环境可反射。金属依然能反映粗糙度/金属度,
-//   只是反射的是一片中性灰 —— 物理上正确,且与"选了天空盒"在画面上可区分。
+// 语义说明(这是对旧"中性灰环境"的修正,不是降级):
+//   以前清空之后会重建一份中性灰环境(线性 0.18),环境项不为 0 ——
+//   常量辐照度 × env_intensity(默认 3.0)会把白漆材质压到饱和,整只模型
+//   变成无渐变的白色剪影。
+//   现在清空之后 IBL **全黑**:环境项整项为 0,只剩方向光提供明暗;
+//   没有具体天空可看,也没有具体环境可反射。金属/镜面不再有环境内容,
+//   这正是"关掉背景"在物理上应有的样子。
 //
-// 幂等：没有天空盒时调用不报错、不崩（UI 可能重复点），且会确保中性环境在场。
+// 幂等：没有天空盒时调用不报错、不崩（UI 可能重复点），且会确保全黑默认环境在场。
 void SceneRenderer::clear_sky_box() {
   std::lock_guard<std::mutex> lk(mutex_);
   // 顺序无所谓，但先拆通道再拆贴图：通道持有 cube 的引用。
@@ -3357,7 +3357,7 @@ bool SceneRenderer::create_brdf_lut_once(std::string* err) {
   return true;
 }
 
-// 中性默认环境的建立：严格常量环境 + kIblNeutralConfig。
+// 无天空盒默认环境的建立：**全黑 IBL**（严格常量 0）+ kIblNeutralConfig。
 //
 // 只做"环境相关"的两张表(辐照度/预滤波)；BRDF LUT 由 create_brdf_lut_once
 // 独立负责 —— 两者生命周期不同(一个跟环境走、一个跟进程走)，混在一起正是
@@ -3417,9 +3417,8 @@ bool SceneRenderer::create_neutral_ibl(std::string* err) {
   ibl_prefiltered_ = std::move(new_pre);
   neutral_ibl_active_ = true;
   __android_log_print(ANDROID_LOG_INFO, "MagicBlocks",
-                      "使用内置中性默认 IBL（无天空盒）: 严格常量环境 %.3f 线性灰, "
+                      "无天空盒默认 IBL: 全黑环境（环境项为 0，仅方向光）, "
                       "辐照度 %u², 预滤波 %u²×%u",
-                      prim::kNeutralEnvironmentLinearGray,
                       prim::kIblNeutralConfig.irradiance_size,
                       prim::kIblNeutralConfig.prefilter_size,
                       prim::kIblNeutralConfig.prefilter_mip_levels);
@@ -3428,14 +3427,15 @@ bool SceneRenderer::create_neutral_ibl(std::string* err) {
 
 
 bool SceneRenderer::pbr_ready() const {
-  // 没有 IBL 也能渲染 PBR（只是环境项为 0），但那样金属会是全黑 —— 那不是
-  // 有用的画面。所以"PBR 可用" = 有材质 + 有 IBL + 管线建好。
+  // 环境项为 0 是**无天空盒时的明确回退**(全黑 IBL),不是错误：此时只剩
+  // 方向光,金属/镜面反射不再有环境内容。所以"PBR 可用" 仍只看
+  // 设备 + IBL 表就绪(全黑表也算就绪) + 管线建好。
   //
   // 【默认环境让这条判据在冷启动就为真】
   //   以前 ibl_irradiance_ 只在用户**选了天空盒**之后才非空，于是冷启动第一帧
   //   pbr_ready() 恒为假 → 画面落到 cube.frag 老通路 → 用户看到的立方体是
   //   面标签色的调试画面，拖材质滑条毫无反应，于是得出"材质联动是坏的"。
-  //   现在中性默认环境在 init 里就建好，这条判据冷启动即为真，
+  //   现在全黑默认环境在 init 里就建好，这条判据冷启动即为真，
   //   **不需要先选天空盒就能验收 16 预设 × 7 参数**。
   // 【门控只看"设备与 IBL 就绪"，**不看**场景里有没有 item】
   //

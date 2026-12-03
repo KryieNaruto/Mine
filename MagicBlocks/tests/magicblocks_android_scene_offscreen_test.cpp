@@ -277,19 +277,18 @@ TEST(PbrFlatBlockD9, HomePoseDoesNotOverrideAUserDrag) {
 }
 
 // ============================================================================
-// 第 2 组（成因 B）：环境项在默认中性环境下是**常量**
+// 第 2 组（成因 B）：无天空盒默认 IBL 是**全黑常量**
 // ============================================================================
 //
-// 默认环境是中性灰度环境（kNeutralEnvironmentLinearGray = 0.18 线性）。
-// 常量环境经辐照度卷积后仍是常量（∫L(n·i)di 与 n 无关）—— 实测 6 面
-// 1536 个像素 R/G/B 全部相等（196..196）。
+// 默认环境是 kNeutralEnvironmentLinearGray = 0（全黑）。常量环境经辐照度
+// 卷积后仍是常量（∫L(n·i)di 与 n 无关）—— 六面全部像素 R/G/B 都是 0。
 //
 // 于是 pbr.slang 的
 //     ambient = env_intensity * (env_diffuse(n) * diffuse + env_specular(...))
-// 第一项对任何法线给同一个值：**面间差异只能由方向光与顶点色提供**。
+// **整项为 0**：面间差异只能由方向光（与顶点色）提供。
 //
-// 这条用例的价值是划清责任边界：任何人想靠"让环境更丰富"来解决 D9，
-// 这条会红，从而逼他先看 docs/t52-P2-d9-flat-block.md 里"为什么不动 IBL"。
+// 这条用例同时划清责任边界：无天空盒时环境项必须是 0，靠"让环境更丰富"
+// 来给模型补光不是这个场景的解法 —— 那样只会把白漆压成无渐变的剪影。
 TEST(PbrFlatBlockD9, NeutralIrradianceIsConstantSoDiffuseCannotDependOnNormal) {
   const auto& cfg = mbp::kIblNeutralConfig;
   mbp::IblEnvironment env;
@@ -318,17 +317,16 @@ TEST(PbrFlatBlockD9, NeutralIrradianceIsConstantSoDiffuseCannotDependOnNormal) {
     }
   }
   ASSERT_GT(pixels, 0u);
-  ASSERT_GT(non_zero, 0u) << "辐照度表全是 0 —— 环境光根本没有内容";
+  EXPECT_EQ(non_zero, 0u) << "无天空盒默认 IBL 必须全黑";
 
   std::printf("[D9] 辐照度 %zu 像素 R[%u..%u] G[%u..%u] B[%u..%u] 非零=%zu\n", pixels, lo[0],
               hi[0], lo[1], hi[1], lo[2], hi[2], non_zero);
 
-  EXPECT_EQ(hi[0], lo[0]) << "辐照度 R 通道在 6 面上不相等 —— 中性环境已不是常量";
+  EXPECT_EQ(hi[0], lo[0]) << "辐照度 R 通道在 6 面上不相等 —— 默认环境已不是常量";
   EXPECT_EQ(hi[1], lo[1]) << "辐照度 G 通道在 6 面上不相等";
   EXPECT_EQ(hi[2], lo[2]) << "辐照度 B 通道在 6 面上不相等";
 
-  EXPECT_GT(int(lo[0]) + int(lo[1]) + int(lo[2]), 0)
-      << "辐照度是常量 0 —— 环境项整项为 0，那 D9 就只剩方向光在撑";
+  EXPECT_EQ(int(lo[0]) + int(lo[1]) + int(lo[2]), 0) << "无天空盒默认 IBL 必须全黑";
 }
 
 // ============================================================================

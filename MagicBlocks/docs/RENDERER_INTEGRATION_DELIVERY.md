@@ -61,19 +61,21 @@
 | `SceneRendererSceneItem.MaterialSlotResolvesToVariantLevelPipelineKey` | 纯 | `pipeline_hash` 非哨兵值、参数无关、透明/不透明不同键、非法输入 fail-loud |
 | `SceneRendererSceneItem.EmptySceneIsValid` | 纯 | 空场景合法（不是错误态） |
 
-### E. 中性 IBL（无天空盒时的环境光）
+### E. 无天空盒默认 IBL（全黑）
 
 | 改动 | 文件 | 说明 |
 |---|---|---|
-| `create_neutral_ibl()` | `src/android/scene_renderer.cpp` | 没选天空盒时给一个中性灰环境，让 PBR 不是纯黑。**不**走天空盒 pass（`SkyPass::prepare` 拒绝空 cube）。 |
+| `create_neutral_ibl()` | `src/android/scene_renderer.cpp` | 没选天空盒时给一个**全黑** IBL：环境项整项为 0，只剩方向光。**不**走天空盒 pass（`SkyPass::prepare` 拒绝空 cube）。 |
+| 启动自动选默认天空盒 | `MainActivity.kt` / `EngineSurfaceView.kt` | 扫描完天空盒列表后自动加载一个（`qwantani*` 优先）；引擎尚未就绪时入队，`ensureEngine()` 补应用。正常启动不会停在无天空盒状态。 |
 | `status_text()` 标 `ibl=neutral` | `src/android/scene_renderer.cpp` | 让人一眼知道当前环境光不是所选天空盒。 |
 
 > **决策说明**（用户提的「要么内置默认 IBL，要么 UI 提示」二选一）：**两者都做**。
 > 理由：`pbr_ready()` 在 IBL 未就绪时返回 false，画面会静默退到非 PBR 的 `cube.frag` 分支，
 > 于是"换材质没反应"——这比"材质坏了"更难查，因为没有任何报错。
-> 内置中性 IBL 让 PBR 通路**永远有可用的环境光**，材质切换立刻可见；
-> 但中性环境不是真实环境（反射内容与用户选的天空盒不一致），所以同时在
-> `status_text()` 里标 `ibl=neutral`。
+> 默认 IBL 让 PBR 通路**永远可用**，同时 `status_text()` 标 `ibl=neutral`。
+> 默认 IBL 的颜色必须是**黑**：常量辐照度 × `env_intensity`（默认 3.0）会把
+> 白漆材质压成无渐变的纯白剪影；黑 IBL 让模型保持方向光下的明暗与形状。
+> 产品形态由"启动默认带天空盒"保证，黑 IBL 只是加载前 / 用户显式关闭时的回退。
 > 只做 UI 提示不解决问题：用户仍会看到材质无变化，只是多了一行字。
 
 ---

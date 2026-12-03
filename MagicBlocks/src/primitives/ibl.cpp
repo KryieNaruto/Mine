@@ -929,10 +929,10 @@ Status make_neutral_environment(u32 size, IblEnvironment* out) {
                            std::to_string(size));
   }
 
-  // 线性亮度 → 8bit sRGB 编码。**必须**走 encode_linear_to_rgba8 这条
-  // 已有路径:它内部含 kMaxLinearLuminance 钳制与"四舍五入而非截断"两条规则,
-  // 真实天空盒读图后也走同一条链。自己写一遍 pow(v, 1/2.2) 会让中性环境与
-  // 真实环境在亮度口径上差半个量化步 —— 表现为"选了天空盒整体亮度突变一下"。
+  // 线性亮度 → 8bit sRGB 编码。现在 kNeutralEnvironmentLinearGray = 0,
+  // 编码后同样是 0 —— 六面**全黑**。仍然走 encode_linear_to_rgba8 这条
+  // 已有路径:契约是与真实天空盒共用同一条编码链(内含钳制与"四舍五入而非
+  // 截断"),将来若调整默认值,亮度口径不会和真实环境分叉。
   std::uint8_t encoded_rgba[4] = {};
   const float gray[3] = {kNeutralEnvironmentLinearGray, kNeutralEnvironmentLinearGray,
                          kNeutralEnvironmentLinearGray};

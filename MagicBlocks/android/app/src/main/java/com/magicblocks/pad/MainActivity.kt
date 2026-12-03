@@ -673,6 +673,12 @@ class MainActivity : ComponentActivity() {
                 skyBoxScan = names
                 skyBoxError = null
                 Log.i(MbRenderer.TAG, "背景 ${names.size} 个: $names")
+                // 默认必须带天空盒：冷启动没有任何选择时自动加载一个，
+                // 避免首屏落到黑 IBL（那样模型只剩方向光，不是产品形态）。
+                if (selectedSkyBox == null && surfaceView.currentSkyBoxName().isEmpty() && names.isNotEmpty()) {
+                    val defaultName = names.firstOrNull { it.startsWith("qwantani") } ?: names.first()
+                    selectSkyBox(surfaceView, defaultName)
+                }
             }
         }, "skybox-scan").start()
     }
