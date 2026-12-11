@@ -10,6 +10,10 @@ C++20 工程。三个目标：
 
 ## 环境准备
 
+> 当前 Ubuntu 环境 `cmake` 4.5.1 / `ninja` 1.13.2 已由 pipx 提供（`~/.local/bin`），
+> 版本兼容性以实测为准；**未安装 Vulkan SDK（迁移待补齐）**。
+> 先运行 `tools/setup-env.sh`（或 `tools/install-user-deps.sh`）补齐，再按下面命令构建。
+
 系统依赖（Vulkan SDK / X11 头 / lavapipe / Xvfb）为**无 sudo 用户级部署**：
 
 ```bash

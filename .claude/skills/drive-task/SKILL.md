@@ -23,8 +23,9 @@ description: 当用户给出一条需求、要求拆成可验收任务并逐条�
    申领后立刻开工，不再等用户确认。
 4. **拆解前定点读**：`AGENTS.md`、`docs/`、相关子项目入口。不要通读整个仓库；
    查符号用 LSP（workspaceSymbol → Read 目标段落），查配置/字符串才用 rg。
-5. **编译 / 测试 / 装机只走项目既有入口**：`tools/`、`MagicBlocks` 的 Windows 构建脚本、
-   `tools/check-device-free.ps1`、`device-connect` 技能。禁止手拼 gradle / adb 长命令。
+5. **编译 / 测试 / 装机只走项目既有入口**：`tools/`、`MagicBlocks` 的 CMake/Android 构建入口、
+   `tools/check-device-free.ps1`（当前依赖未安装的 PowerShell，迁移待补齐）、`device-connect` 技能。
+   禁止手拼 gradle / adb 长命令。
 6. **质量门复用现有流水线**：需求/新功能走 `build-pipeline` 的审阅门（≥90）+ 测试门
    （0 失败 0 跳过）；缺陷走 `bugfix-pipeline`（≥80 + 先红后绿回归用例）。
    门控在工作区内跑；本技能开的 `workspaces/<ID>` **就是**它们的隔离工作树，
@@ -32,7 +33,8 @@ description: 当用户给出一条需求、要求拆成可验收任务并逐条�
 7. **要人工给结论的功能，先合入 main 再交人验**：完成「变基 → 合入 → 推送」，
    把远端 main 提交号写进交付说明；禁止让人验只存在于任务分支或工作区里的包。
 8. 涉及 UI 遵守 `AGENTS.md` 规则 5（不用说明性灰色小字）；涉及真机遵守规则 4
-   （先跑 `tools/check-device-free.ps1`，exit 1/2/3 停手，真机忙走 AVD）。
+   （先跑 `tools/check-device-free.ps1`，exit 1/2/3 停手，真机忙走 AVD；该脚本当前因
+   PowerShell 未安装而不可运行，按 `device-connect` 的迁移阻塞处理）。
 9. **单点证据不得下结论**（`AGENTS.md` 规则 7）：结论区分【已证实】/【推断】。
 
 ## 步骤

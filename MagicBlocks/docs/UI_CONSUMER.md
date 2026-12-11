@@ -163,7 +163,7 @@ SDK 的 L1/L2/L3 还在别处同步落地,UI 层运行时只有 L0。桩的纪�
 - **上屏归壳层**:SDK 不调用 `vkQueuePresentKHR`。`ShellSurfaceSink::present_image()`
   对 L0 只是"记下这一帧录完了"并返回成功 —— 真正的呈现由壳层做。这一点在代码里
   有明确注释,不假装 SDK 自己上屏了。
-- **壳层实现**:Windows 侧用 `magicblocks-sink-verify` 验证了接口可用(见 §8);
+- **壳层实现**:用 `magicblocks-sink-verify` 在真实 surface 上验证了接口可用(见 §8);
   Android/Compose 侧的壳层**已落地**(见 §10),不再属于"本轮不做"。
 - **无文本图集**:标签用占位短横线绘制(`hud.cpp`),spec §9 记的待办。
 - **玩法内容**:`UiApp` 只提供 `IFeatureHost` 骨架与 `FeatureId` 路由,
@@ -171,20 +171,21 @@ SDK 的 L1/L2/L3 还在别处同步落地,UI 层运行时只有 L0。桩的纪�
 
 ## 8. 构建与验证
 
-```powershell
-# 本机每个新 shell 都没有 MSVC 的 INCLUDE/LIB,用包装脚本
-powershell -File build\mb.ps1                  # 全量
-powershell -File build\mb.ps1 magicblocks      # 只建库
+```bash
+# cmake 4.5.1 / ninja 1.13.2 已由 pipx 提供（~/.local/bin）；版本兼容性以实测为准
+source .user-deps/env.sh    # 每个构建 shell 先 source，拿到 Vulkan SDK / glslc
+cmake -S MagicBlocks -B MagicBlocks/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build MagicBlocks/build
 
-build\magicblocks_test.exe --gtest_filter="ui_*"
-build\magicblocks-sink-verify.exe build\tmp\sink   # 真实 surface 上屏验证
-build\magicblocks-ui-cli.exe render --width 320 --height 240 --output out.png
-build\magicblocks-ui-cli.exe stats  --width 320 --height 240 --frames 3
-build\magicblocks-ui-cli.exe present --width 320 --height 240 --frames 5
+./MagicBlocks/build/magicblocks_test --gtest_filter="ui_*"
+./MagicBlocks/build/magicblocks-sink-verify MagicBlocks/build/tmp/sink   # 真实 surface 上屏验证
+./MagicBlocks/build/magicblocks-ui-cli render --width 320 --height 240 --output out.png
+./MagicBlocks/build/magicblocks-ui-cli stats  --width 320 --height 240 --frames 3
+./MagicBlocks/build/magicblocks-ui-cli present --width 320 --height 240 --frames 5
 
-python tools\check_ui_no_readback.py   --root MagicBlocks
-python tools\check_ui_single_submit.py --root MagicBlocks
-python -m unittest discover -s tools\tests -p "test_ui_check_scripts.py"
+python3 tools/check_ui_no_readback.py   --root MagicBlocks
+python3 tools/check_ui_single_submit.py --root MagicBlocks
+python3 -m unittest discover -s tools/tests -p "test_ui_check_scripts.py"
 ```
 
 测试纪律(与 L0 一致):**缺软件光栅设备是 FAIL,不是 SKIP**;绝不回退物理 GPU。
@@ -251,6 +252,7 @@ FrameLayout
 ### 10.3 资源管线
 
 `assets/res/` 与 `*.obj` 被 `assets/.gitignore` 排除。`tools/fetch-assets.ps1`
+（历史 Windows 脚本，依赖 PowerShell；当前环境未安装，迁移待补齐）
 按 `assets.lock.json`(sha256 校验)从本地 RayTracing 安装目录填充;
 `android/app/build.gradle` 增加了 `checkPresetModels` 任务并在 `preBuild` 前跑,
 缺 `.obj` 时**直接让构建失败**,不静默出一个没有模型的 APK。

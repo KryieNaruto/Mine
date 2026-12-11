@@ -56,17 +56,16 @@
 
 **只有在渲染逻辑有意变更后才重新生成**，且生成后必须确认左上角是纯红：
 
-```powershell
-MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
-    --frame-index 0 --output MagicBlocks\tests\data\golden_l0.png
+```bash
+./MagicBlocks/build/magicblocks-l0-cli render --width 320 --height 240 \
+    --frame-index 0 --output MagicBlocks/tests/data/golden_l0.png
 ```
 
 验证（不合格就别提交）：
 
-```powershell
-$py = "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe"
-& $py -c "import struct,zlib; ..."   # 或直接跑 ctest，结构化断言会拦住错基线
-ctest --test-dir MagicBlocks\build -R Offscreen
+```bash
+python3 -c "import struct,zlib; ..."   # 或直接跑 ctest，结构化断言会拦住错基线
+ctest --test-dir MagicBlocks/build -R Offscreen
 ```
 
 ### 跨驱动
@@ -81,9 +80,9 @@ UI 覆盖层（HUD）的 golden 基线，同样 **SwiftShader（历史环境）*
 
 生成命令：
 
-```powershell
-MagicBlocks\build\magicblocks-ui-cli.exe render --width 320 --height 240 `
-    --output MagicBlocks\tests\data\golden_ui.png
+```bash
+./MagicBlocks/build/magicblocks-ui-cli render --width 320 --height 240 \
+    --output MagicBlocks/tests/data/golden_ui.png
 ```
 
 被 `ui_Offscreen.MatchesGolden`（`tests/ui_test.cpp`）使用。与 `golden_l0.png` 不同，
@@ -107,12 +106,12 @@ MagicBlocks\build\magicblocks-ui-cli.exe render --width 320 --height 240 `
 
 重生成：
 
-```powershell
-MagicBlocks\build\magicblocks-l2-cli.exe record --scene demo --width 320 --height 240 \
-    --frame-index 0 --record s.mbl2 --output MagicBlocks\tests\data\golden_l2.png
+```bash
+./MagicBlocks/build/magicblocks-l2-cli record --scene demo --width 320 --height 240 \
+    --frame-index 0 --record s.mbl2 --output MagicBlocks/tests/data/golden_l2.png
 ```
 
-重生成后必须跑一遍 `magicblocks_test.exe --gtest_filter=L2Golden.*` 确认通过，
+重生成后必须跑一遍 `./MagicBlocks/build/magicblocks_test --gtest_filter=L2Golden.*` 确认通过，
 并核对左上角确实是纯绿、背景确实偏蓝。
 
 > **2026-11-12 重新签发过一次。**
@@ -158,9 +157,8 @@ MagicBlocks\build\magicblocks-l2-cli.exe record --scene demo --width 320 --heigh
 
 **只有渲染逻辑有意变更后才重新生成**，且必须走脚本（脚本里同时写着生成参数与结构断言）：
 
-```powershell
-$py = "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe"
-& $py MagicBlocks\scripts\fsk_golden.py all --cli MagicBlocks\build\magicblocks-fsk-cli.exe
+```bash
+python3 MagicBlocks/scripts/fsk_golden.py all --cli MagicBlocks/build/magicblocks-fsk-cli
 ```
 
 `gen` 重新出图；`check` 对 golden **自身**做结构断言 + 两两差异断言（退出码 0 才算合格）。
@@ -290,12 +288,12 @@ diff(flipV(实际), 旧golden)   =    0 px / 0.0000 / max_delta 0     <- 翻转�
 裁定七决定本轮**不重录** golden，所以这里做的只是「文档 ↔ 用例 ↔ 磁盘」三方对账，
 **没有动任何一个 `.png`**（`git status tests/data/` 无 `M`）。判据是三条命令的输出：
 
-```powershell
+```bash
 # 1) 磁盘上有哪些
-Get-ChildItem MagicBlocks\tests\data\golden_*.png
+ls MagicBlocks/tests/data/golden_*.png
 # 2) README 提到哪些 / 3) 用例引用哪些
-Select-String -Path MagicBlocks\tests\data\README.md -Pattern 'golden_[a-z0-9_]+\.png' -AllMatches …
-Get-ChildItem MagicBlocks\tests -Filter *.cpp | Select-String -Pattern 'golden_[a-z0-9_]+\.png' -AllMatches …
+grep -Eo 'golden_[a-z0-9_]+\.png' MagicBlocks/tests/data/README.md | sort -u
+grep -rEo 'golden_[a-z0-9_]+\.png' MagicBlocks/tests --include='*.cpp' | sort -u
 ```
 
 | golden | 磁盘 | README | 用例引用 | 结论 |
@@ -358,13 +356,13 @@ Get-ChildItem MagicBlocks\tests -Filter *.cpp | Select-String -Pattern 'golden_[
 
 **这三个问题现在是闸门，不再靠人自觉。** 2026-11-17 起：
 
-```powershell
+```bash
 # 判定(CTest 里也叫 magicblocks_gate_test_registry)
-python tools/check_test_registry.py --root MagicBlocks
+python3 tools/check_test_registry.py --root MagicBlocks
 # 看当前登记清单(行号 + 路径)
-python tools/check_test_registry.py --root MagicBlocks --list
+python3 tools/check_test_registry.py --root MagicBlocks --list
 # 唯一合法的改基线方式(改完必须重跑上面那条判定)
-python tools/check_test_registry.py --root MagicBlocks --update-baseline
+python3 tools/check_test_registry.py --root MagicBlocks --update-baseline
 ```
 
 判据以**落盘基线** `tools/test_registry_baseline.json` 为准，不拿磁盘现状当基准 ——
@@ -383,7 +381,7 @@ python tools/check_test_registry.py --root MagicBlocks --update-baseline
 
 手工查历史仍然有用，但只作为定位手段：
 
-```powershell
+```bash
 # 查某一条用例登记是哪个提交动的(-S 只看增删行里含该字符串的提交)
 git log --oneline -S "tests/magicblocks_l4_sketch_test.cpp" -- MagicBlocks/CMakeLists.txt
 ```
@@ -654,7 +652,7 @@ if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc),
    AssertionError: '消失' not found in '[G-TESTREG] ��\ufffd\ufffd …'
    ```
 
-   Windows 的 Python `sys.stdout` 默认按 **ACP** 编码（中文机 = GBK）。
+   历史 Windows 环境的 Python `sys.stdout` 默认按 **ACP** 编码（中文机 = GBK）。
    我在本地 shell 里设了 `PYTHONIOENCODING=utf-8` / `PYTHONUTF8=1`，
    这把这个事实**完美地盖住了**；ctest 起子进程时没有这两个变量，于是：
 
@@ -704,12 +702,12 @@ if (auto s = cmd->push_constants(cmd->push_constant_stage_mask(), 0, sizeof(pc),
 > 用**当前**的构建目录，且**先出图到临时目录**，别直接覆盖 golden ——
 > 结构不对时 golden 还没被污染：
 >
-> ```powershell
-> $sb  = "$env:TEMP\t37-golden"
-> $cli = "MagicBlocks\build\<你的构建目录>\magicblocks-l3-cli.exe"
-> & $cli stack --width 320 --height 200 --layers 8 --strokes 3 --output "$sb\basic.png"
+> ```bash
+> sb="$(mktemp -d)/t37-golden"; mkdir -p "$sb"
+> cli="MagicBlocks/build/magicblocks-l3-cli"
+> "$cli" stack --width 320 --height 200 --layers 8 --strokes 3 --output "$sb/basic.png"
 > # 每个案例跑两次，SHA256 必须相同；再核对背景占比 / 颜色种数 / 四角背景 / 中心有墨
-> # 全部通过后再 Copy-Item 覆盖到 tests/data/，最后跑 --gtest_filter=StackGolden.*
+> # 全部通过后再 cp 覆盖到 tests/data/，最后跑 --gtest_filter=StackGolden.*
 > ```
 >
 > 下面的 `build-fvx` 命令保留原样只为记录「当初是怎么生成的」，
@@ -727,7 +725,7 @@ MagicBlocks\build-fvx\magicblocks-l3-cli.exe stack --width 320 --height 200 --la
     --color-mode by-layer --output "$g\golden_l4_stack_by_layer.png"
 ```
 
-核对后跑 `magicblocks_test.exe --gtest_filter=StackGolden.*`。
+核对后跑 `./MagicBlocks/build/magicblocks_test --gtest_filter=StackGolden.*`。
 
 **重录记录（2026-11-17，t37）**
 
@@ -916,13 +914,13 @@ $ ctest --test-dir <build> -R blocks_sim
 
 重新生成：
 
-```powershell
+```bash
 # 先跑脚本并确认所有 expect 都过（不过就不会写 PNG），再覆盖 golden
-MagicBlocks\build\magicblocks-l3-cli.exe blocks-sim --width 640 --height 400 `
-    --script MagicBlocks\tests\data\golden_blocks_script.txt `
-    --output MagicBlocks\tests\data\golden_blocks.png
+./MagicBlocks/build/magicblocks-l3-cli blocks-sim --width 640 --height 400 \
+    --script MagicBlocks/tests/data/golden_blocks_script.txt \
+    --output MagicBlocks/tests/data/golden_blocks.png
 # 然后跑三条 CTest 验证
-ctest --test-dir MagicBlocks\build -R blocks_sim
+ctest --test-dir MagicBlocks/build -R blocks_sim
 ```
 
 > **⚠️ 一个需要留意的静默跳过**：`cmake/verify_blocks_sim.cmake:33` 的写法是

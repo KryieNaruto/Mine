@@ -58,18 +58,26 @@ tests/data/golden_ui.png        UI golden 基线
 tools/                          环境脚本
 ```
 
-## 构建
+## 构建（Ubuntu）
 
-需要 CMake ≥ 3.22、Ninja、C++20 编译器、Vulkan SDK（含 `glslc`）、Python 3，
+需要 CMake ≥ 3.22、Ninja、C++20 编译器（GCC/g++）、Vulkan SDK（含 `glslc`）、Python 3，
 以及**一块硬件 Vulkan 设备**。第三方依赖从 `third_party/_install/` 取（`googletest`、`vma`）。
 
-本项目**不做软件光栅回退**：没有硬件 Vulkan 设备时 `tools/run_tests.ps1` 与
-`tools/vulkan_env.ps1` 直接报错「未找到硬件 Vulkan 设备，本项目不提供软件光栅回退」。
+`cmake` 4.5.1 / `ninja` 1.13.2 已由 pipx 提供（`~/.local/bin`），版本兼容性以实测为准；
+当前环境**未安装 Vulkan SDK（迁移待补齐）**，先补齐：
 
-```powershell
-cmake -S MagicBlocks -B MagicBlocks\build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build MagicBlocks\build
-tools\run_tests.ps1 -BuildDir build
+```bash
+tools/setup-env.sh
+source .user-deps/env.sh    # 每个构建 shell 先 source，拿到 Vulkan SDK / glslc
+```
+
+本项目**不做软件光栅回退**：没有硬件 Vulkan 设备时 `tools/vulkan_env.sh` 直接报错
+「未找到硬件 Vulkan 设备，本项目不提供软件光栅回退」。
+
+```bash
+cmake -S MagicBlocks -B MagicBlocks/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build MagicBlocks/build
+ctest --test-dir MagicBlocks/build --output-on-failure
 ```
 
 ## CLI（无头离屏）
@@ -93,8 +101,8 @@ magicblocks-l0-cli render --width 320 --height 240 --frame-index 0 --output out.
 ## 测试
 
 ```bash
-MagicBlocks\build\magicblocks_test.exe          # 123 个用例（25 L0 + 20 L1 + 38 L2 + 40 UI/其它）
-ctest --test-dir MagicBlocks\build              # 145 项：123 用例 + 5 门控 + 17 CLI + 自测
+./MagicBlocks/build/magicblocks_test            # 123 个用例（25 L0 + 20 L1 + 38 L2 + 40 UI/其它）
+ctest --test-dir MagicBlocks/build              # 145 项：123 用例 + 5 门控 + 17 CLI + 自测
 ```
 
 门控（spec §7）：
@@ -124,11 +132,11 @@ python tools/check_scene_no_clock.py     --root MagicBlocks   # L2 场景层不�
 
 ## 设备选择
 
-设备选择不设软/硬筛：直接取枚举到的第一个可用设备。本机只有 `GPU0 = RTX 5060`，
-枚举顺序不受保证，但既然只有一台，顺序也就无从影响结果。
+设备选择不设软/硬筛：直接取枚举到的第一个可用设备。枚举顺序不受保证，
+本机 GPU 以 `vulkaninfo --summary`（或 `magicblocks-l0-cli device`）实测为准。
 
 > 本项目**不提供软件光栅后端**：`swiftshader` 依赖已从 `third_party/deps.yaml`
-> 移除，本机也不再注册它的 ICD。原先区分「软件光栅 / 物理 GPU」的那套强筛机制
+> 移除，本项目也不依赖软件光栅 ICD。原先区分「软件光栅 / 物理 GPU」的那套强筛机制
 > （请求项、能力项的标记位，连同识别设备名的辅助函数）已整体删除。
 
 `VK_EXT_memory_budget` 在 CPU 型 ICD 上**不存在**（实测扩展共 83 个，无此项），
@@ -137,15 +145,10 @@ python tools/check_scene_no_clock.py     --root MagicBlocks   # L2 场景层不�
 
 ### loader 的 ICD 发现
 
-Windows 上 Vulkan loader 的 ICD 来源有两条，本项目两条都不碰：
-
-- **驱动自带的 manifest**（`C:\Windows\System32\DriverStore\FileRepository\nvle.inf_*\nv-vk64.json`），
-  由显卡驱动安装器维护，与注册表无关；
-- 注册表 `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` 下显式登记的条目。
-
-`tools/vulkan_env.ps1` / `run_tests.ps1` **不设置** `VK_DRIVER_FILES` /
-`VK_ICD_FILENAMES`，也不写注册表：用哪块 GPU 交给 loader 的正常发现机制，
-脚本只负责校验「确实有硬件设备」，没有就失败退出。
+Ubuntu 上 Vulkan loader 从 `/usr/share/vulkan/icd.d/*.json` 发现 ICD
+（由 `mesa-vulkan-drivers` / 显卡驱动包安装）。`tools/vulkan_env.sh`
+**不设置** `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`：用哪块 GPU 交给 loader 的
+正常发现机制，脚本只负责校验「确实有硬件设备」，没有就失败退出。
 
 ## 图像朝向契约
 
@@ -164,7 +167,7 @@ Windows 上 Vulkan loader 的 ICD 来源有两条，本项目两条都不碰：
 `apt install mesa-vulkan-drivers`（提供 `lavapipe`），然后 `source tools/vulkan_env.sh`
 校验硬件设备。注意 `vulkan_env.sh` 只做校验、不设置 ICD 选择变量——本项目
 不把测试跑到 lavapipe 上。golden 基线跨驱动共享同一份（≤1% 像素差 + 上述结构化断言）。
-无 X11 时窗口用例由平台条件编译排除（GUI 通路由 Windows 覆盖）。
+无 X11 时窗口用例由平台条件编译排除（GUI 通路需有显示的 Linux 环境）。
 
 ## 与 L3 的衔接
 
@@ -233,7 +236,7 @@ magicblocks-l2-cli dump      --replay s.mbl2 --json     # 稳定 JSON 文本
 ### 测试
 
 ```bash
-MagicBlocks\build\magicblocks_test.exe --gtest_filter="Scene.*:SubmitQueue.*:RenderGraph.*:Stream.*:Recorder.*:FeatureRegistry.*:L2Golden.*"
+./MagicBlocks/build/magicblocks_test --gtest_filter="Scene.*:SubmitQueue.*:RenderGraph.*:Stream.*:Recorder.*:FeatureRegistry.*:L2Golden.*"
 ```
 
 38 条用例:Scene 6、SubmitQueue 5、RenderGraph 4、Stream 10、Recorder 9、

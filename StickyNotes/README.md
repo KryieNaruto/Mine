@@ -8,6 +8,9 @@ Qt 6 桌面便签（PC only）：无边框扁平 UI、边缘自动收齐、固�
 
 ## 构建 / 测试 / 运行
 
+> 当前 Ubuntu 环境 `cmake` 4.5.1（pipx，`~/.local/bin`）已可用；
+> **Qt 6 开发套件未安装（迁移待补齐）**。先运行 `tools/setup-env.sh` 补齐，再执行下面的命令。
+
 ```bash
 source /home/qiansenwei/workspace/Mine/.user-deps/env.sh
 cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug

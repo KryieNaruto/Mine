@@ -168,14 +168,14 @@ create_render_device(DeviceDesc) -> Result<unique_ptr<IRenderDevice>>   // 公�
 
 ### 4.5 设备选择：取枚举到的第一个设备
 
-设备选择不设软/硬筛：直接取枚举到的第一个可用设备。本机枚举顺序实测为
-`GPU0 = RTX 5060`，顺序无保证，但目前只有这一台。
+设备选择不设软/硬筛：直接取枚举到的第一个可用设备。枚举顺序无保证；
+本机设备以 `vulkaninfo --summary`（或 CLI `device`）实测为准。
 
 枚举过程中收集的设备名（`seen`）只用于诊断——选择失败时出现在错误消息里，
 不参与选择判定。测试钩子 `set_physical_device_override()` 仍保留，用于给选中的设备改名。
 
 > 本项目**不提供软件光栅后端**：`swiftshader` 依赖已从 `third_party/deps.yaml` 移除，
-> 本机也不再注册它的 ICD，枚举里不会出现 CPU 设备。原先区分「软件光栅 / 物理 GPU」
+> 本项目也不依赖软件光栅 ICD，枚举里不应出现 CPU 设备。原先区分「软件光栅 / 物理 GPU」
 > 的那套强筛机制（请求项、能力项的标记位，连同识别设备名的辅助函数）已整体删除。
 
 ### 4.6 内存预算双来源
@@ -317,32 +317,34 @@ L4 的玩法代码放 `src/features/`，不受此限。
 ## 8. 构建与验证（复制粘贴即可）
 
 ### 构建
-```powershell
-cmake -S MagicBlocks -B MagicBlocks\build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build MagicBlocks\build
+```bash
+cmake -S MagicBlocks -B MagicBlocks/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build MagicBlocks/build
 ```
-工具链：CMake ≥3.22 + Ninja + C++20（MSVC 19.51 / VS18）+ Vulkan SDK 1.4.357（含 `glslc`）+ Python 3，
+工具链：CMake ≥3.22 + Ninja + C++20（GCC/g++）+ Vulkan SDK 1.4.357（含 `glslc`）+ Python 3，
 外加**一块硬件 Vulkan 设备**（本项目不提供软件光栅回退）。
 依赖从 `third_party/_install/` 取（googletest-v1.15.2 / vma-v3.5.0 / glfw-3.4）。
 
-### 验证（全绿才算完）
-```powershell
-ctest --test-dir MagicBlocks\build --output-on-failure      # 必须 99/99，0 失败 0 跳过
+> 当前 Ubuntu 环境 `cmake` 4.5.1 / `ninja` 1.13.2 已由 pipx 提供（`~/.local/bin`），
+> 版本兼容性以实测为准；**未安装 Vulkan SDK（迁移待补齐）**，先运行 `tools/setup-env.sh`
+> 补齐，并在每个构建 shell 先 `source .user-deps/env.sh`。
 
-$py = "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe"
-& $py tools/check_no_geometry_shader.py --root MagicBlocks   # G1 rc=0
-& $py tools/check_layer_purity.py       --root MagicBlocks   # G3 rc=0
-& $py tools/check_no_raw_alloc.py       --root MagicBlocks   # G4 rc=0
-& $py tools/check_deps_tests.py                              # ran=191 failed=0 skipped=0
+### 验证（全绿才算完）
+```bash
+ctest --test-dir MagicBlocks/build --output-on-failure      # 必须 99/99，0 失败 0 跳过
+
+python3 tools/check_no_geometry_shader.py --root MagicBlocks   # G1 rc=0
+python3 tools/check_layer_purity.py       --root MagicBlocks   # G3 rc=0
+python3 tools/check_no_raw_alloc.py       --root MagicBlocks   # G4 rc=0
+python3 tools/check_deps_tests.py                              # ran=191 failed=0 skipped=0
 ```
 
-> PowerShell 有时对绿灯 Python 脚本报 `exit code: 1`（stderr 有输出所致）。
-> **判绿看打印的 `[Gx] OK` 行与 `rc=` 值**，不要只看 `$LASTEXITCODE`。
+> **判绿看打印的 `[Gx] OK` 行与 `rc=` 值**，不要只看 shell 的 `$?` 单点结果。
 
 ### CLI（无头离屏，C6 的证据）
-```powershell
-MagicBlocks\build\magicblocks-l0-cli.exe device
-MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
+```bash
+./MagicBlocks/build/magicblocks-l0-cli device
+./MagicBlocks/build/magicblocks-l0-cli render --width 320 --height 240 \
     --frame-index 0 --output out.png
 ```
 退出码：`0` 成功 · `1` 运行失败 · `2` 参数错误。
@@ -381,17 +383,18 @@ MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
 **74 项其余**：G1/G3/G4/G5 门控 ×4 + CLI 用例（`magicblocks_cli_*`）+ UI 用例 + 门控自测。
 
 平台条件：`HiddenWindowCreate`/`RebuildOnResize`/`DestroyThenRecreate` 在 `#if defined(_WIN32)` 下，
-无 X11 时由平台条件编译排除（GUI 通路由 Windows 覆盖）。`Golden.RequiresSwiftShaderDevice`
-在没有软件光栅设备时 **fail 而非 skip**，保证"0 跳过"不是靠跳过凑出来的——这条断言
-在本机（只有 RTX 5060、无软件光栅）因此是**预期红项**。
+无 X11 时由平台条件编译排除（GUI 通路需有显示的 Linux 环境）。`Golden.RequiresSwiftShaderDevice`
+在没有软件光栅设备时 **fail 而非 skip**，保证"0 跳过"不是靠跳过凑出来的——在无软件
+光栅设备的机器上因此是**预期红项**（当前 Ubuntu 环境按 `vulkaninfo --summary` 实测判断）。
 
 ---
 
 ## 10. 已知陷阱（血泪清单，改代码前扫一眼）
 
-1. **不要用 PowerShell `Get-Content`/`Set-Content` 改这些源文件。** 曾两次把 UTF-8 中文注释转成 GBK，
+1. **不要用会改变编码的批量文本命令改这些源文件。** 曾两次把 UTF-8 中文注释转成 GBK，
    其中一次导致 shader 编译静默用了旧内容、排查很久。用编辑器/写文件工具。
-2. **`.ps1` 文件必须带 UTF-8 BOM**，否则 Windows PowerShell 5.1 按 ANSI 读，中文注释会破坏解析。
+2. **历史 Windows 脚本（`.ps1`）必须带 UTF-8 BOM**，否则 PowerShell 5.1 按 ANSI 读，中文注释会破坏解析；
+   当前 Ubuntu 环境不维护 `.ps1`，此条仅用于历史脚本。
 3. **`half` 是保留字**（GLSL/HLSL），shader 里变量别叫 `half`（已改 `half_extent`）。
 4. **`namespace magicblocks` 会让 G3 的 `blocks` 永远误报** —— 已加豁免，但改门控时别把豁免删了。
    门控自测 `test_check_scripts.py` 会盯着这个行为。
@@ -428,8 +431,8 @@ MagicBlocks\build\magicblocks-l0-cli.exe render --width 320 --height 240 `
 | 项 | 内容 | 为什么 |
 |---|---|---|
 | 硬件 Vulkan 设备 | 一块支持 Vulkan 的 GPU，驱动正常安装 | 本项目不提供软件光栅回退，无硬件设备时脚本直接报错退出 |
-| ICD 发现 | 交给 loader 的正常机制（Windows 上是驱动自带的 `DriverStore\...\nv-vk64.json`） | 测试脚本**不设置** `VK_DRIVER_FILES`/`VK_ICD_FILENAMES`、不写注册表 |
-| 校验 | `source tools/vulkan_env.ps1`（Windows）/ `vulkan_env.sh`（Linux） | 只读检查有没有硬件设备，没有就失败 |
+| ICD 发现 | 交给 loader 的正常机制（Ubuntu 上是 `/usr/share/vulkan/icd.d/*.json`） | 测试脚本**不设置** `VK_DRIVER_FILES`/`VK_ICD_FILENAMES` |
+| 校验 | `source tools/vulkan_env.sh`（Ubuntu） | 只读检查有没有硬件设备，没有就失败 |
 
 这是**环境前提**，不是代码回退。设备强筛找不到硬件 GPU 就返回 `Unsupported`，
 **不会**把测试跑到 CPU 光栅上。

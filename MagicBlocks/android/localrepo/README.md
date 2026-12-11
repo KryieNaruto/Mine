@@ -28,14 +28,14 @@ Could not resolve ... androidx.ink:ink-rendering-android:1.1.0-alpha11
 
 ## 怎么补新的
 
-```powershell
-$g = "androidx/ink/ink-rendering-android/1.1.0-alpha11"
-$n = "ink-rendering-android-1.1.0-alpha11"
-$d = "localrepo/$g"
-New-Item -ItemType Directory -Force $d
-$base = "https://dl.google.com/dl/android/maven2/$g/$n"
-Invoke-WebRequest "$base.aar" -OutFile "$d/$n.aar" -UseBasicParsing
-Invoke-WebRequest "$base.pom" -OutFile "$d/$n.pom" -UseBasicParsing
+```bash
+g="androidx/ink/ink-rendering-android/1.1.0-alpha11"
+n="ink-rendering-android-1.1.0-alpha11"
+d="localrepo/$g"
+mkdir -p "$d"
+base="https://dl.google.com/dl/android/maven2/$g/$n"
+curl -fL -o "$d/$n.aar" "$base.aar"
+curl -fL -o "$d/$n.pom" "$base.pom"
 ```
 
 补进去之后，**等镜像同步完成**就可以把这份删掉 —— 它只是过渡措施，不是长久依赖。

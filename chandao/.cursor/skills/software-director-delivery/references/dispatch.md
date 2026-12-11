@@ -52,7 +52,7 @@
 执行记录：<workspace>/plan/execution-log.md
 
 默认验收（可被计划覆盖）：编译成功，且产物出现在约定 install 目录。
-本项目常见约定：构建 _build/，安装 _install/，产物例如 _install/main.exe。若计划另有命令，以计划为准。
+本项目常见约定：构建 _build/，安装 _install/，产物例如 _install/main。若计划另有命令，以计划为准。
 
 请实际运行构建/安装/检查命令，不要只看代码声称。
 把完整测试报告写入 plan/test-report.md（覆盖或按轮次追加，标明 round）。
@@ -60,7 +60,7 @@
 用中文写报告。
 ```
 
-Windows 上用 PowerShell；命令用计划里写死的为准。
+Ubuntu 上用 bash；命令用计划里写死的为准。
 
 ## 排查 Agent prompt 骨架
 

@@ -1,6 +1,6 @@
 # Mine 工作区全局规则
 
-本文件是 Mine 工作区的项目级全局规则，作用于 `E:\workspace\myspace\Mine` 及其所有子目录（HelloAndroid、MagicBlocks、EasyPainter、StickyNotes、chandao 等）。
+本文件是 Mine 工作区的项目级全局规则，作用于 `/home/qiansenwei/workspace/Mine` 及其所有子目录（HelloAndroid、MagicBlocks、EasyPainter、StickyNotes、chandao 等）。当前环境为 **Ubuntu 24.04.2 LTS（x86_64）**。
 具体目录下若有自己的 `AGENTS.md`，更具体的规则优先；这些规则不覆盖系统、开发者或用户当次直接下达的指令。
 
 ---
@@ -16,12 +16,17 @@
 - 设备被另一个进程或会话持有（同一条 USB/adb 通道上已有 `adb shell dumpsys` 卡住、`scrcpy` 占用等）；
 - 同一时刻已有其他任务在跑同一台真机（AgentTeams 成员/子任务正在占用）。
 
-**判定「空闲」的证据——必须用 `tools/check-device-free.ps1`，不要自己拼判据**：
+**判定「空闲」的证据——`tools/check-device-free.ps1`（当前不可运行，迁移阻塞）**：
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-device-free.ps1
-# exit 0 = FREE 可用；exit 1 = BUSY 有人在用；exit 2 = 设备不在线；exit 3 = LOCKED 锁屏/遮罩
+该脚本是历史 Windows/PowerShell 实现。当前 Ubuntu 环境**未安装 PowerShell（迁移待补齐）**，
+因此 `tools/check-device-free.ps1` 暂不能执行。脚本固化的判定契约不变：
+
+```text
+exit 0 = FREE 可用；exit 1 = BUSY 有人在用；exit 2 = 设备不在线；exit 3 = LOCKED 锁屏/遮罩
 ```
+
+在补齐 PowerShell 或把该脚本移植为原生 shell 之前，**设备空闲判定按阻塞上报**；
+不得用单次 `adb` 读数自行放行（规则 7：单点证据不得下结论）。
 
 **`exit 3` 同样必须停手**：锁屏/通知栏遮罩时机器没人在用，但**测不了渲染**——
 `NotificationShade` 遮住 Activity ⇒ `surfaceCreated` 从不触发 ⇒ 渲染线程不启动，
@@ -56,10 +61,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-device-free.ps
 **满足触发条件时执行以下动作**：
 1. **不要等真机、不要跳过验证**——改用 Android Studio 的 AVD 虚拟设备继续验证；
 2. 选择 AVD：
-   - 优先复用已有 AVD；没有可用 AVD 时，用命令行创建临时 AVD 并启动：
-     ```
+   - 优先复用已有 AVD；当前环境**未安装 `emulator` 与任何 system image（迁移待补齐）**，
+     补齐前无法创建/启动 AVD。补齐后按以下方式创建并启动：
+     ```bash
      # 列出可用的系统镜像（按本机 SDK 实际版本选择）
-     sdkmanager --list_installed | findstr system-images
+     sdkmanager --list_installed | grep system-images
      # 创建 AVD（<api> 与 <arch> 以本机已安装的 system image 为准，例如 35;google_apis;x86_64）
      avdmanager create avd -n dsh-verify-api<api> -k "system-images;android-<api>;google_apis;<arch>" -d pixel_6 --force
      # 启动（无需窗口时可加 -no-window；有窗口更便于截图确认）
@@ -68,13 +74,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-device-free.ps
      adb shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 1; done'
      ```
    - 虚拟设备一律**不复用真机序列号**，用 `adb -s emulator-5xxx` 显式指定，避免误操作真机；
-   - **AVD 的镜像与数据目录必须放在非 C 盘**（默认在 `%USERPROFILE%\.android\avd`，即 C 盘，会持续吞掉系统盘空间）。创建前先设 `ANDROID_AVD_HOME` 与 `ANDROID_EMULATOR_HOME` 到非系统盘，例如：
-     ```powershell
-     $env:ANDROID_AVD_HOME="E:\Android\avd"
-     $env:ANDROID_EMULATOR_HOME="E:\Android\emulator"
-     New-Item -ItemType Directory -Force -Path $env:ANDROID_AVD_HOME,$env:ANDROID_EMULATOR_HOME | Out-Null
+   - **AVD 的镜像与数据目录默认在 `$HOME/.android/avd`**（用户主目录分区）。如需放到大容量分区，创建前先设
+     `ANDROID_AVD_HOME` 与 `ANDROID_EMULATOR_HOME`：
+     ```bash
+     export ANDROID_AVD_HOME="$HOME/.android/avd"
+     export ANDROID_EMULATOR_HOME="$HOME/.android/emulator"
+     mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_EMULATOR_HOME"
      ```
-     已存在的 C 盘 AVD 若需继续使用，用 `avdmanager` 迁移或重建，**不要**用符号链接蒙混（emulator 对 AVD 目录做真实路径校验，链接会导致启动失败）；
+     已存在的 AVD 若需迁移，用 `avdmanager` 重建，**不要**用符号链接蒙混（emulator 对 AVD 目录做真实路径校验，链接会导致启动失败）；
 3. 在 AVD 上完成与真机等价的验证步骤：`adb install -r` → 启动 Activity → 用例/CLI 断言 → `adb exec-out screencap -p > shot.png` 截图留证；
 4. 汇报中**明确标注验证载体是虚拟设备（AVD）而非真机**，并给出：AVD 名称、system image、Android API/ABI、GPU 模式（`swiftshader_indirect` 等）；
 5. 如有已知的真机与虚拟设备差异（Vulkan 驱动、GPU 能力、权限弹窗、性能），**单独列出未覆盖项**，真机空闲后单独补验；
@@ -101,20 +108,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\check-device-free.ps
 
 ## 规则 6：桌面构建绿 ≠ 可上真机；改到 Android 专属分支必须跑 NDK 构建
 
-**适用范围**：`MagicBlocks` 等同时有「桌面（MSVC/CMake）」与「Android（NDK/Gradle）」两条构建链的目录。
+**适用范围**：`MagicBlocks` 等同时有「桌面（GCC/g++ + CMake）」与「Android（NDK/Gradle）」两条构建链的目录。
 
 **硬性要求**：
 - 任何改动涉及 `#if defined(__ANDROID__)` / `__ANDROID__` 块、`<android/log.h>`、
   `android/` 下的 Kotlin/Java、或 JNI 边界，**必须**额外执行：
 
-  ```powershell
-  cd MagicBlocks\android
-  .\gradlew.bat clean assembleDebug
+  ```bash
+  cd MagicBlocks/android
+  bash gradlew clean assembleDebug
   ```
 
 - **桌面 `EXITCODE=0` 不得作为"可上真机"的证据**，汇报里也不能这么写。
 
-**为什么**：桌面 MSVC 编译时 `#if defined(__ANDROID__)` 整块被预处理掉，
+**为什么**：桌面 GCC/g++ 编译时 `#if defined(__ANDROID__)` 整块被预处理掉，
 **里面写错的代码桌面根本编译不到**。实测事故：
 
 ```

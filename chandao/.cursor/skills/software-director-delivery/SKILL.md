@@ -67,7 +67,7 @@ disable-model-invocation: true
 
 - 先计划后执行。用户未确认 `plan/delivery-plan.md` 前，禁止大范围改代码。
 - 默认验收：**编译成功且产物出现在约定 install 目录**。用户覆盖则用用户标准。
-- 本仓库若已有约定：构建目录 `_build/`，安装目录 `_install/`，可执行产物例如 `_install/main.exe`。无约定则写进计划并请用户确认。
+- 本仓库若已有约定：构建目录 `_build/`，安装目录 `_install/`，可执行产物例如 `_install/main`。无约定则写进计划并请用户确认。
 - 失败闭环最多 **5** 轮（测 → 析 → 改 → 再测）。仍失败则汇总阻塞项交还用户，停止派工。
 - 不要提交密钥；不要提交 `.env`、`*.pem`、`*.key`。
 - 不要 git commit / push，除非用户明确要求。

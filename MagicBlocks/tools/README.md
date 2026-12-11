@@ -6,18 +6,22 @@
 
 | 文件 | 用途 |
 |---|---|
-| `build.ps1` | 构建入口（会导入 `vcvars64`，**必须用它构建**，裸 `cmake --build` 会因 `C1083 cstdint` 失败） |
-| `run_tests.ps1` | 测试入口 |
+| `build.ps1` | 历史 Windows 构建入口（导入 `vcvars64`）；当前 Ubuntu 环境不使用 |
+| `run_tests.ps1` | 历史 Windows 测试入口；当前 Ubuntu 用 `ctest --test-dir MagicBlocks/build` |
 | `png_inspect.py` | PNG 像素分析（纯标准库） |
 | `check_png_content.py` | PNG 内容检查 |
 | `verify_model_renders.py` | 模型渲染像素断言 |
-| `fetch-assets.ps1` | 资源获取 |
-| `vulkan_env.ps1` / `.sh` | 校验本机 Vulkan 硬件设备（无软件光栅回退） |
+| `fetch-assets.ps1` | 历史 Windows 资源获取脚本（依赖 PowerShell，当前未安装） |
+| `vulkan_env.sh` | Ubuntu：校验本机 Vulkan 硬件设备（无软件光栅回退） |
+| `vulkan_env.ps1` | 历史 Windows 校验脚本（依赖 PowerShell，当前未安装） |
+
+当前环境 `cmake` 4.5.1 / `ninja` 1.13.2 已由 pipx 提供（`~/.local/bin`），版本兼容性以实测为准；
+`pwsh` 未安装（迁移待补齐）。构建入口为 `cmake -S MagicBlocks -B MagicBlocks/build -G Ninja`。
 
 ## 门禁脚本在哪
 
-```powershell
-E:\workspace\myspace\Mine\tools\check_*.py
+```bash
+/home/qiansenwei/workspace/Mine/tools/check_*.py
 ```
 
 | 门禁 | 脚本 |
@@ -36,9 +40,9 @@ E:\workspace\myspace\Mine\tools\check_*.py
 
 运行方式（`--root` 默认就是 `Mine\MagicBlocks\`，即主树）：
 
-```powershell
-cd E:\workspace\myspace\Mine
-python tools\check_layer_purity.py
+```bash
+cd /home/qiansenwei/workspace/Mine
+python3 tools/check_layer_purity.py
 ```
 
 ## 为什么写这个文件

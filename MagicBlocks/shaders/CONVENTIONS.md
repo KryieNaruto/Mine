@@ -104,8 +104,8 @@ mul(v, A)  →  OpMatrixTimesVector %A %v   =  A·v   （正确）
 
 **判据不要用「装饰叫 Row 还是 Col」，要用「出厂产物能否复现」。** 正确的复现命令是：
 
-```powershell
-slangc <src>.slang -target spirv -profile spirv_1_3 -entry <entry> -stage <stage> `
+```bash
+slangc <src>.slang -target spirv -profile spirv_1_3 -entry <entry> -stage <stage> \
        -O2 -matrix-layout-column-major -fvk-use-entrypoint-name -o out.spv
 ```
 
@@ -580,10 +580,10 @@ vkCreateGraphicsPipelines(): pCreateInfos[0].pVertexInputState
 > **动了 header 之后，删光该目标的全部 `.obj`（或整个 build 目录）再重编，
 > 否则不要把测试数字写进任何汇报、任何文档、任何结论。**
 
-```powershell
+```bash
 # 唯一可信的测量姿势
-Get-ChildItem -Recurse MagicBlocks\build-slang -Filter *.obj | Remove-Item -Force
-cmd /c "call vcvars64.bat >nul 2>&1 && cmake --build MagicBlocks\build-slang"
+find MagicBlocks/build-slang -name '*.o' -delete
+cmake --build MagicBlocks/build-slang
 ```
 
 ### 附带一条：被撤回的基线不能复用
